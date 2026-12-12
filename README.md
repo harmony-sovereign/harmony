@@ -191,7 +191,7 @@ flowchart TB
     EMB --- S2
 ```
 
-For full protocol specifications — including `ASWT` zero-copy binary framing (`WIRE_VERSION = 5`), `DISCO` progressive speculation, `KVCompass`, P/D disaggregation, hot-swappable LoRA/DoRA streaming, sub-1.5s churn failover, and history-primed Byzantine execution audits — see [`ARCHITECTURE.md`](ARCHITECTURE.md) and [`crates/protocol`](crates/protocol).
+For full protocol specifications — including `ASWT` zero-copy binary framing (`WIRE_VERSION = 5`), `DISCO` progressive speculation, `KVCompass`, P/D disaggregation, hot-swappable LoRA/DoRA streaming, sub-1.5s churn failover, and history-primed Byzantine execution audits — see [`ARCHITECTURE.md`](doc/ARCHITECTURE.md) and [`crates/protocol`](crates/protocol).
 
 ---
 
