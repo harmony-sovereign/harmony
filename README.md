@@ -10,9 +10,9 @@
 
 ---
 
-  <p align="center">
-    <img src="docs/assets/github_animated_terminal.gif" alt="Two nodes joining a Harmony swarm over QUIC, splitting layers, and streaming tokens locally" width="100%" />
-  </p>
+<p align="center">
+  <img src="docs/assets/github_animated_terminal.gif" alt="Two nodes joining a Harmony swarm over QUIC, splitting layers, and streaming tokens locally" width="100%" />
+</p>
 
 ---
 
@@ -28,49 +28,39 @@
 
 ## Quick Start: 3-Minute Interactive Wizard
 
-### Step 1 — Download Release Binary (or Build from Source)
+### Step 1 — Download, Verify SHA-256 & Launch Machine 1 (Gateway + Worker)
 
-Download the pre-built standalone binary for your platform from [GitHub Releases](https://github.com/harmony-sovereign/harmony/releases):
-
-- **Windows (`x86_64`):** `harmony-windows-x86_64.exe` (CPU) or `harmony-windows-x86_64-cuda.exe` (NVIDIA CUDA)
-- **macOS (`arm64`):** `harmony-macos-arm64`
-- **Linux:** `harmony-linux-x86_64` (CPU), `harmony-linux-x86_64-cuda` (NVIDIA CUDA), or `harmony-linux-arm64`
-
-Or build from source:
-
-```bash
-cargo build --release --bin harmony
-```
-
-> The default pure-Rust CPU build requires only Rust and a standard C linker/compiler (`cc`/`gcc`/`clang` or MSVC) for `ring` — no `cmake`, `libclang`, or CUDA toolkit needed.
-
-### Step 2 — Start Machine 1 (Gateway + Worker)
-
-**Windows (PowerShell):**
-
-Run the downloaded release asset directly or rename it to `harmony.exe`:
+**Windows (`x86_64` PowerShell):**
 
 ```powershell
-# Run the downloaded release binary directly (or use .\harmony-windows-x86_64-cuda.exe for CUDA):
+curl.exe -fsSL -O [https://github.com/harmony-sovereign/harmony/releases/latest/download/harmony-windows-x86_64.exe](https://github.com/harmony-sovereign/harmony/releases/latest/download/harmony-windows-x86_64.exe) `
+  -O [https://github.com/harmony-sovereign/harmony/releases/latest/download/SHA256SUMS.txt](https://github.com/harmony-sovereign/harmony/releases/latest/download/SHA256SUMS.txt); `
+$expected = (Select-String "harmony-windows-x86_64.exe" SHA256SUMS.txt).Line.Split()[0]; `
+if ((Get-FileHash .\harmony-windows-x86_64.exe -Algorithm SHA256).Hash -ne $expected) { throw "SHA256 mismatch!" }; `
 .\harmony-windows-x86_64.exe --open
-
-# Or rename it to .\harmony.exe first:
-Rename-Item .\harmony-windows-x86_64.exe .\harmony.exe
-.\harmony.exe --open
-
-# If built from source:
-.\target\release\harmony.exe --open
 ```
 
-**macOS / Linux:**
+**macOS (`Apple Silicon / arm64`):**
 
 ```bash
-# Downloaded release binary (e.g. harmony-macos-arm64 or harmony-linux-x86_64):
-chmod +x ./harmony-linux-x86_64 && ./harmony-linux-x86_64 --open
-
-# Or if built from source:
-./target/release/harmony --open
+curl -fsSL -O [https://github.com/harmony-sovereign/harmony/releases/latest/download/harmony-macos-arm64](https://github.com/harmony-sovereign/harmony/releases/latest/download/harmony-macos-arm64) \
+  -O [https://github.com/harmony-sovereign/harmony/releases/latest/download/SHA256SUMS.txt](https://github.com/harmony-sovereign/harmony/releases/latest/download/SHA256SUMS.txt) && \
+shasum -a 256 --ignore-missing -c SHA256SUMS.txt && \
+chmod +x ./harmony-macos-arm64 && ./harmony-macos-arm64 --open
 ```
+
+**Linux (`x86_64`):**
+
+```bash
+curl -fsSL -O [https://github.com/harmony-sovereign/harmony/releases/latest/download/harmony-linux-x86_64](https://github.com/harmony-sovereign/harmony/releases/latest/download/harmony-linux-x86_64) \
+  -O [https://github.com/harmony-sovereign/harmony/releases/latest/download/SHA256SUMS.txt](https://github.com/harmony-sovereign/harmony/releases/latest/download/SHA256SUMS.txt) && \
+sha256sum --ignore-missing -c SHA256SUMS.txt && \
+chmod +x ./harmony-linux-x86_64 && ./harmony-linux-x86_64 --open
+```
+
+> *NVIDIA CUDA builds (`harmony-windows-x86_64-cuda.exe`, `harmony-linux-x86_64-cuda`) and Linux ARM64 (`harmony-linux-arm64`) are also available on [GitHub Releases](https://github.com/harmony-sovereign/harmony/releases/latest), or build from source with `cargo build --release --bin harmony` (requires only Rust and a standard C linker for `ring` — no `cmake`, `libclang`, or CUDA toolkit needed).*
+
+### Step 2 — Complete the 3-Prompt Hardware Wizard
 
 The interactive wizard probes your CPU, RAM, and GPUs, then walks through 3 prompts:
 
@@ -82,7 +72,8 @@ Once `/healthz` is ready, `harmony` opens your browser and prints the ready bann
 
 ```text
 === Harmony Sovereign Ready ===
-Dashboard: http://127.0.0.1:8787/dashboard
+Dashboard: [http://127.0.0.1:8787/dashboard](http://127.0.0.1:8787/dashboard)
+API Token: ••••••••5244
 QUIC Mesh: 0.0.0.0:7777
 Join URI:  swarm://<PEER_ID>@<LAN_IP>:7777?token=<SECRET>
 Next node: run `harmony` on another terminal/machine and choose [2] Join an existing Swarm.
@@ -95,6 +86,20 @@ Next node: run `harmony` on another terminal/machine and choose [2] Join an exis
 
 - **On a second machine:** Run `harmony`, choose **`[2] Join an existing Swarm (Worker only)`**, and paste the `swarm://<PEER_ID>@<LAN_IP>:7777?token=<SECRET>` Join URI.
 - **In a second terminal on the same PC:** Run `harmony` again — it automatically detects port `7777` is already in use, prompts you to press Enter to join the local swarm using an isolated state directory (e.g. `~/.harmony/nodes/port-7779/`), and automatically claims or live-splits the remaining transformer layers.
+
+### Step 4 — Verify the OpenAI-Compatible Endpoint
+
+Copy the `API Token` printed in your startup banner (or inspect `~/.harmony/node-profile.json`) and test `/v1/chat/completions`:
+
+```bash
+curl [http://127.0.0.1:8787/v1/chat/completions](http://127.0.0.1:8787/v1/chat/completions) \
+  -H "Authorization: Bearer <YOUR_API_TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "swarm-auto",
+    "messages": [{"role": "user", "content": "Explain QUIC in one sentence."}]
+  }'
+```
 
 ---
 
@@ -203,7 +208,7 @@ For full protocol specifications — including `ASWT` zero-copy binary framing (
 ### OpenAI Drop-In Quick Snippet
 
 ```bash
-export OPENAI_BASE_URL="http://127.0.0.1:8787/v1"
+export OPENAI_BASE_URL="[http://127.0.0.1:8787/v1](http://127.0.0.1:8787/v1)"
 export OPENAI_API_KEY="${HARMONY_API_KEY:-local-dev}"
 ```
 
@@ -216,7 +221,7 @@ pip install harmony-sovereign
 ```python
 import harmony_sovereign
 
-with harmony_sovereign.HarmonySovereignClient(base_url="http://127.0.0.1:8787") as client:
+with harmony_sovereign.HarmonySovereignClient(base_url="[http://127.0.0.1:8787](http://127.0.0.1:8787)") as client:
     print(client.cluster.status())
 ```
 
@@ -229,7 +234,7 @@ with harmony_sovereign.HarmonySovereignClient(base_url="http://127.0.0.1:8787") 
       "command": "npx",
       "args": ["-y", "@harmony-sovereign/mcp-server"],
       "env": {
-        "HARMONY_GATEWAY_URL": "http://127.0.0.1:8787"
+        "HARMONY_GATEWAY_URL": "[http://127.0.0.1:8787](http://127.0.0.1:8787)"
       }
     }
   }
@@ -259,24 +264,8 @@ Harmony Sovereign supports both **inbound** agent access (where IDE agents and m
 - **Opt-In External Integrations at the SDK/MCP Layer:** Outbound internet access, SaaS connectors, and external tool execution live exclusively in your opt-in SDK or MCP orchestrator layer.
 - **Verifiable Execution Audit Logs (`HARMONY_RECEIPTS_PATH`):** When the gateway runs with `--audit-log-path` (mirrored by `HARMONY_RECEIPTS_PATH`, default `./data/receipts/work_receipts.jsonl`), every verified decode round appends an Ed25519-signed `WorkReceipt` JSONL entry that SDK clients can verify offline.
 
-### MCP Client Configuration (`npx -y @harmony-sovereign/mcp-server`)
-
-```json
-{
-  "mcpServers": {
-    "harmony-sovereign": {
-      "command": "npx",
-      "args": ["-y", "@harmony-sovereign/mcp-server"],
-      "env": {
-        "HARMONY_GATEWAY_URL": "http://127.0.0.1:8787",
-        "HARMONY_API_KEY": "optional-bearer-token"
-      }
-    }
-  }
-}
-```
-
-### Outbound Tool-Calling + Private RAG Example
+<details>
+<summary><strong>Expand Full Outbound Tool-Calling + Private RAG + Receipt Verification Examples (Python & TypeScript)</strong></summary>
 
 #### Python (`openai` + `harmony-sovereign`) — Outbound `web_search` + Private RAG + Receipt Verification
 
@@ -286,7 +275,7 @@ import os
 from harmony_sovereign import HarmonySovereignClient
 from openai import OpenAI
 
-gateway_url = os.environ.get("HARMONY_GATEWAY_URL", "http://127.0.0.1:8787")
+gateway_url = os.environ.get("HARMONY_GATEWAY_URL", "[http://127.0.0.1:8787](http://127.0.0.1:8787)")
 api_key = os.environ.get("HARMONY_API_KEY", "local-dev")
 
 openai_client = OpenAI(base_url=f"{gateway_url.rstrip('/')}/v1", api_key=api_key)
@@ -339,33 +328,44 @@ import { existsSync, readFileSync } from "node:fs";
 import OpenAI from "openai";
 import { HarmonySovereignClient } from "@harmony-sovereign/sdk";
 
-const gatewayUrl = process.env["HARMONY_GATEWAY_URL"] ?? "http://127.0.0.1:8787";
+const gatewayUrl = process.env["HARMONY_GATEWAY_URL"] ?? "[http://127.0.0.1:8787](http://127.0.0.1:8787)";
 const apiKey = process.env["HARMONY_API_KEY"] ?? "local-dev";
 
-const openai = new OpenAI({ baseURL: `${gatewayUrl.replace(/\/+$/, "")}/v1`, apiKey });
+const openai = new OpenAI({
+  baseURL: `${gatewayUrl.replace(/\/+$/, "")}/v1`,
+  apiKey,
+});
 const harmony = new HarmonySovereignClient({
   baseUrl: gatewayUrl,
   apiKey: process.env["HARMONY_API_KEY"],
 });
 
-const tools: OpenAI.Chat.Completions.ChatCompletionTool[] = [{
-  type: "function",
-  function: {
-    name: "web_search",
-    description: "Search public web documentation (opt-in orchestrator tool).",
-    parameters: {
-      type: "object",
-      properties: { query: { type: "string" } },
-      required: ["query"],
+const tools: OpenAI.Chat.Completions.ChatCompletionTool[] = [
+  {
+    type: "function",
+    function: {
+      name: "web_search",
+      description: "Search public web documentation (opt-in orchestrator tool).",
+      parameters: {
+        type: "object",
+        properties: { query: { type: "string" } },
+        required: ["query"],
+      },
     },
   },
-}];
+];
 
 const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
-  { role: "user", content: "Compare public QUIC RFC 9000 defaults with our internal runbook." },
+  {
+    role: "user",
+    content: "Compare public QUIC RFC 9000 defaults with our internal runbook.",
+  },
 ];
 const first = await openai.chat.completions.create({
-  model: "swarm-auto", messages, tools, tool_choice: "auto",
+  model: "swarm-auto",
+  messages,
+  tools,
+  tool_choice: "auto",
 });
 
 const choice = first.choices[0];
@@ -373,7 +373,10 @@ if (choice?.finish_reason === "tool_calls" && choice.message.tool_calls?.[0]) {
   const call = choice.message.tool_calls[0];
   const args = JSON.parse(call.function.arguments) as { query: string };
   const publicHits = `[web_search:${args.query}] RFC 9000 initial max_udp_payload_size=1200, BBR pacing.`;
-  const privateRag = await harmony.rag.query({ query: "internal QUIC MTU and failover runbook", topK: 3 });
+  const privateRag = await harmony.rag.query({
+    query: "internal QUIC MTU and failover runbook",
+    topK: 3,
+  });
   const privateCtx = privateRag.chunks.map((c) => c.text).join("\n");
 
   messages.push(
@@ -388,18 +391,27 @@ if (choice?.finish_reason === "tool_calls" && choice.message.tool_calls?.[0]) {
       content: `${publicHits}\n\nPrivate RAG:\n${privateCtx}`,
     },
   );
-  const final = await openai.chat.completions.create({ model: "swarm-auto", messages });
+  const final = await openai.chat.completions.create({
+    model: "swarm-auto",
+    messages,
+  });
   console.log(final.choices[0]?.message.content);
 }
 
 const receiptsPath = process.env["HARMONY_RECEIPTS_PATH"] ?? "./data/receipts/work_receipts.jsonl";
 const pubkey = process.env["HARMONY_SIGNER_PUBKEY"];
 if (pubkey && existsSync(receiptsPath)) {
-  const lines = readFileSync(receiptsPath, "utf8").split(/\r?\n/).filter((l) => l.trim().length > 0);
+  const lines = readFileSync(receiptsPath, "utf8")
+    .split(/\r?\n/)
+    .filter((l) => l.trim().length > 0);
   const summary = await harmony.receipts.verifyStream(lines, pubkey);
-  console.log(`Verified ${summary.totalVerifiedTokens} tokens across ${summary.receipts.length} receipts.`);
+  console.log(
+    `Verified ${summary.totalVerifiedTokens} tokens across ${summary.receipts.length} receipts.`,
+  );
 }
 ```
+
+</details>
 
 ---
 
@@ -441,7 +453,8 @@ See [`deploy/k8s`](deploy/k8s) and [`deploy/scripts/tune-host-network.sh`](deplo
 | --- | --- | --- | --- |
 | `HARMONY_CLUSTER_SECRET` | `--cluster-secret` | Required in `.env` (Compose) / unset (CLI; non-loopback auto-generates `~/.harmony/cluster.secret`) | Shared secret deriving keyed BLAKE3 admission proofs on LAN discovery beacons and QUIC `PeerRegister` handshakes. **Override in production** (or mount via `HARMONY_CLUSTER_SECRET_FILE`). |
 
-### Optional (Runtime, Compose, SDK & MCP Variables)
+<details>
+<summary><strong>Expand Full Optional Environment Variables Table (Runtime, Compose, SDK & MCP)</strong></summary>
 
 | Variable | Component | Default | Valid Options & Description |
 | --- | --- | --- | --- |
@@ -469,6 +482,8 @@ See [`deploy/k8s`](deploy/k8s) and [`deploy/scripts/tune-host-network.sh`](deplo
 | `MCP_HTTP_HOST` / `MCP_HTTP_PORT` | `@harmony-sovereign/mcp-server` | `127.0.0.1` / `3333` | Bind host (IP/hostname without port) and TCP port when `MCP_TRANSPORT=http`. |
 | `HARMONY_RECEIPTS_PATH` | Smoke tests, TS example | `./data/receipts/work_receipts.jsonl` | Path to canonical JSONL `WorkReceipt` audit log emitted via `--audit-log-path`. |
 | `HARMONY_SIGNER_PUBKEY` | `examples/openai-typescript` | `""` | Optional 64-char hex or base64 Ed25519 gateway verifying key for offline receipt signature verification. |
+
+</details>
 
 ---
 
@@ -518,7 +533,8 @@ docker compose -f docker-compose.yml -f deploy/compose/docker-compose.gpu.yml co
 kubectl apply --dry-run=client -k deploy/k8s/
 ```
 
-#### Optional Real-Checkpoint Test Variables (Test Fixtures Only)
+<details>
+<summary><strong>Optional Real-Checkpoint Test Variables (Test Fixtures Only)</strong></summary>
 
 Real-model integration suites (`candle_swarm::real_checkpoint_end_to_end`, `qwen_inference_quality`, and optional `llama_backend_tests`) read the following test-only environment variables when present (kept out of `.env.example` so production deployments stay clean):
 
@@ -528,6 +544,8 @@ Real-model integration suites (`candle_swarm::real_checkpoint_end_to_end`, `qwen
 | `HARMONY_REAL_MODEL` | `crates/node-daemon/tests/{candle_swarm,qwen_inference_quality}.rs` | `<HARMONY_TEST_MODEL_DIR>/model.safetensors` |
 | `HARMONY_REAL_TOKENIZER` | `crates/node-daemon/tests/{candle_swarm,qwen_inference_quality}.rs` | `<HARMONY_TEST_MODEL_DIR>/tokenizer.json` |
 | `HARMONY_TEST_GGUF` | `crates/compute-plane/src/llama_backend_tests.rs` | Skips test when unset (requires `--features llama-cpp`) |
+
+</details>
 
 ### Dual Licensing & Contributions
 
