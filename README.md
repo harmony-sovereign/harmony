@@ -10,6 +10,12 @@
 
 ---
 
+  <p align="center">
+    <img src="docs/assets/github_animated_terminal.gif" alt="Two nodes joining a Harmony swarm over QUIC, splitting layers, and streaming tokens locally" width="100%" />
+  </p>
+
+---
+
 ## Why Harmony Sovereign?
 
 - **Pool Heterogeneous Hardware:** Slice open-weight models (`Qwen 2.5`, `Llama 3.3`, `Mistral`) layer-by-layer across laptops, desktops, and GPUs in pure Rust (`candle` — zero C++/CUDA toolchain required by default).
@@ -17,12 +23,6 @@
 - **Federated RAG & Deep Research:** Keep documents local with hybrid Tantivy BM25 + TurboQuant vector indexing, `RAGRoute` silo pruning, and recursive Starlark sub-query fan-out.
 - **Low-Latency QUIC Mesh:** Mutual-TLS QUIC transport (`ASWT` binary activation frames, `f16`/`bf16`/`int8` wire quantization, `DISCO` speculative decoding, and automatic churn failover).
 - **Drop-In Ecosystem:** OpenAI-compatible HTTP API (`/v1/chat/completions`, `/v1/models`), TypeScript & Python SDKs, MCP v2 server (`@harmony-sovereign/mcp-server`), Docker Compose, and Kubernetes Kustomize manifests.
-
----
-
-  <p align="center">
-    <img src="docs/assets/github_animated_terminal.gif" alt="Two nodes joining a Harmony swarm over QUIC, splitting layers, and streaming tokens locally" width="100%" />
-  </p>
 
 ---
 
@@ -400,8 +400,6 @@ if (pubkey && existsSync(receiptsPath)) {
   console.log(`Verified ${summary.totalVerifiedTokens} tokens across ${summary.receipts.length} receipts.`);
 }
 ```
-
-</details>
 
 ---
 
