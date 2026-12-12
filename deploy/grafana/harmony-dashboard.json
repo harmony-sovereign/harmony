@@ -1,0 +1,292 @@
+{
+  "id": null,
+  "uid": "harmony-observability",
+  "title": "Harmony Sovereign Gateway Telemetry",
+  "tags": ["harmony", "swarm", "quic", "rag"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 2,
+  "refresh": "2s",
+  "style": "dark",
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "peer",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "prometheus"
+        },
+        "query": "label_values(harmony_peer_rtt_ms, peer_id)",
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true,
+        "current": {
+          "selected": true,
+          "text": "All",
+          "value": "$__all"
+        }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "type": "stat",
+      "title": "Active Peers",
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "harmony_active_peers" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "green", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Model Total Layers",
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "harmony_total_layers" }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Live Throughput (tok/s)",
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "harmony_tokens_per_second" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "orange", "value": null },
+              { "color": "green", "value": 0.01 }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "Verified Tokens Total",
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "harmony_verified_tokens_total" }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Active KV Sessions",
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "harmony_active_kv_sessions" }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Failovers Total",
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "harmony_failovers_total" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 1 },
+              { "color": "red", "value": 3 }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Per-Peer QUIC RTT (ms)",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "harmony_peer_rtt_ms{peer_id=~\"$peer\"}",
+          "legendFormat": "{{peer_id}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 5 },
+              { "color": "red", "value": 50 }
+            ]
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Token Throughput & Gateway Request Rate",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "harmony_tokens_per_second",
+          "legendFormat": "tok/s"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(harmony_requests_total[1m])",
+          "legendFormat": "req/s"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Pipeline Stage Forward Steps Rate by Peer & Layer Range",
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 11 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(harmony_stage_forward_steps_total{peer_id=~\"$peer\"}[1m])",
+          "legendFormat": "{{peer_id}} {{layer_range}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Gateway Cache Hits & Early Exits",
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 11 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(harmony_cache_hits_total[1m])",
+          "legendFormat": "cache {{tier}}"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(harmony_early_exits_total[1m])",
+          "legendFormat": "early exits/s"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "KV Compression Ratio",
+      "gridPos": { "h": 5, "w": 4, "x": 0, "y": 18 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "harmony_kv_compression_ratio" }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "KV RAM Saved (bytes)",
+      "gridPos": { "h": 5, "w": 4, "x": 4, "y": 18 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "harmony_kv_saved_bytes" }
+      ],
+      "fieldConfig": {
+        "defaults": { "unit": "bytes" },
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "title": "RAG Silos",
+      "gridPos": { "h": 5, "w": 4, "x": 8, "y": 18 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "harmony_rag_silos" }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "RAG Indexed Documents",
+      "gridPos": { "h": 5, "w": 4, "x": 12, "y": 18 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "harmony_rag_indexed_documents" }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "RAG Indexed Chunks",
+      "gridPos": { "h": 5, "w": 4, "x": 16, "y": 18 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "harmony_rag_indexed_chunks" }
+      ]
+    },
+    {
+      "type": "stat",
+      "title": "Last RAGRoute Silo Fan-Out",
+      "gridPos": { "h": 5, "w": 4, "x": 20, "y": 18 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "harmony_rag_route_peers_count" }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Tit-for-Tat Queue Admissions by Tier",
+      "gridPos": { "h": 6, "w": 12, "x": 0, "y": 23 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(harmony_queue_requests_total[1m])",
+          "legendFormat": "{{queue_tier}}"
+        }
+      ]
+    },
+    {
+      "type": "table",
+      "title": "Active Stages, Models & Adapters",
+      "gridPos": { "h": 6, "w": 12, "x": 12, "y": 23 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "harmony_stage_forward_steps_total{peer_id=~\"$peer\"}" },
+        { "refId": "B", "expr": "harmony_model_info" },
+        { "refId": "C", "expr": "harmony_adapter_info" },
+        { "refId": "D", "expr": "harmony_last_early_exit_layer" }
+      ],
+      "options": {
+        "showHeader": true
+      }
+    }
+  ]
+}

@@ -1,0 +1,653 @@
+use super::*;
+use std::sync::Arc;
+
+const TENSOR: ExecutionMode = ExecutionMode::TensorSlice;
+const WHOLE: ExecutionMode = ExecutionMode::WholeModelToken;
+
+fn register_msg(id: &str, start: u16, end: u16) -> PeerRegister {
+    PeerRegister {
+        admission: None,
+        capability: PeerCapability {
+            peer_id: id.into(),
+            available_ram_mb: 4096,
+            available_vram_mb: 0,
+            compute_score: 1.0,
+            rtt_bucket_ms: 0,
+            layer_range: LayerRange { start, end },
+            quantization_capable: true,
+            uptime_pct: 100.0,
+            execution_mode: TENSOR,
+            listen_addr: "127.0.0.1:9".into(),
+            vocab_fingerprint: 0,
+            answers_subqueries: false,
+            token_input: false,
+            total_layers: Some(32),
+            advertised_models: Vec::new(),
+            specialization: protocol::ComputeSpecialization::default(),
+            advertised_adapters: Vec::new(),
+            activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+        },
+        role: NodeRole::ComputeWorker,
+        load: LoadMetrics::default(),
+        knowledge: None,
+        kv_prefix_bloom: Vec::new(),
+        kv_block_tokens: 0,
+    }
+}
+
+fn register_msg_total(id: &str, start: u16, end: u16, total: u16) -> PeerRegister {
+    let mut msg = register_msg(id, start, end);
+    msg.capability.total_layers = Some(total);
+    msg
+}
+
+fn whole_msg(id: &str, sessions: u32) -> PeerRegister {
+    let mut m = register_msg(id, 0, 32);
+    m.capability.execution_mode = WHOLE;
+    m.load.active_sessions = sessions;
+    m
+}
+
+fn ad(chunks: u32) -> PublishCentroids {
+    PublishCentroids {
+        embedder_id: "e1".into(),
+        bucket_keys: vec![1, 2],
+        num_chunks: chunks,
+        embedding_dim: 8,
+        centroid_sketches: Vec::new(),
+        token_bloom_filter: Vec::new(),
+        num_documents: 0,
+        corpus_epoch: 0,
+    }
+}
+
+#[test]
+fn claims_are_sequential_and_idempotent() {
+    let reg = PeerRegistry::new(LayerPlan::default());
+    let a = reg.claim_layers("a", 8192, TENSOR).range.unwrap();
+    let b = reg.claim_layers("b", 8192, TENSOR).range.unwrap();
+    assert_eq!((a.start, a.end), (0, 8));
+    assert_eq!((b.start, b.end), (8, 16));
+    assert_eq!(reg.claim_layers("a", 8192, TENSOR).range.unwrap(), a);
+}
+
+#[test]
+fn concurrent_claims_never_overlap() {
+    let reg = Arc::new(PeerRegistry::new(LayerPlan::default()));
+    let handles: Vec<_> = (0..4)
+        .map(|i| {
+            let reg = reg.clone();
+            std::thread::spawn(move || reg.claim_layers(&format!("p{i}"), 8192, TENSOR).range)
+        })
+        .collect();
+    let mut ranges: Vec<LayerRange> = handles.into_iter().filter_map(|h| h.join().ok()?).collect();
+    ranges.sort_by_key(|r| r.start);
+    assert_eq!(ranges.len(), 4);
+    for (i, r) in ranges.iter().enumerate() {
+        assert_eq!((r.start, r.end), (i as u16 * 8, (i as u16 + 1) * 8));
+    }
+}
+
+#[test]
+fn claim_fails_when_budget_too_small_and_fills_redundancy_when_full() {
+    let reg = PeerRegistry::new(LayerPlan::default());
+    assert!(reg.claim_layers("tiny", 100, TENSOR).range.is_none());
+    for i in 0..4 {
+        assert!(reg
+            .claim_layers(&format!("p{i}"), 8192, TENSOR)
+            .range
+            .is_some());
+    }
+    let late = reg.claim_layers("late", 8192, TENSOR).range.unwrap();
+    assert_eq!((late.start, late.end), (0, 8));
+}
+
+#[test]
+fn whole_model_claims_get_full_range_without_reserving_tensor_layers() {
+    let reg = PeerRegistry::new(LayerPlan::default());
+    let r = reg.claim_layers("w", 1, WHOLE).range.unwrap();
+    assert_eq!((r.start, r.end), (0, 32));
+    assert!(reg.infos().is_empty(), "no reservation is created");
+    // Tensor claimants still start at layer 0, even after the whole-model claim.
+    let t = reg.claim_layers("t", 8192, TENSOR).range.unwrap();
+    assert_eq!((t.start, t.end), (0, 8));
+}
+
+#[test]
+fn provisional_claims_are_not_routable_until_registered() {
+    let reg = PeerRegistry::new(LayerPlan::default());
+    reg.claim_layers("a", 8192, TENSOR);
+    assert!(reg.registered().is_empty());
+    reg.register("a", register_msg("a", 0, 8)).unwrap();
+    assert_eq!(reg.registered().len(), 1);
+    assert_eq!(reg.find_by_layer(0, 4).len(), 1);
+    assert!(reg.find_by_layer(8, 16).is_empty());
+}
+
+#[test]
+fn register_rejects_spoofed_identity_and_bad_ranges() {
+    let reg = PeerRegistry::new(LayerPlan::default());
+    assert!(reg.register("real", register_msg("fake", 0, 8)).is_err());
+    assert!(reg.register("a", register_msg("a", 0, 33)).is_err());
+    assert!(reg.register("a", register_msg("a", 9, 8)).is_err());
+    // Empty range = client-only peer.
+    assert!(reg.register("c", register_msg("c", 0, 0)).is_ok());
+}
+
+#[test]
+fn whole_model_workers_must_register_the_full_range() {
+    let reg = PeerRegistry::new(LayerPlan::default());
+    let mut partial = register_msg("w", 0, 16);
+    partial.capability.execution_mode = WHOLE;
+    assert!(reg.register("w", partial).is_err());
+    assert!(reg.register("w", whole_msg("w", 0)).is_ok());
+}
+
+#[test]
+fn unknown_plan_accepts_peer_advertised_total_layers() {
+    let reg = PeerRegistry::new(LayerPlan {
+        total_layers: 0,
+        ..LayerPlan::default()
+    });
+    let mut msg = register_msg("a", 0, 12);
+    msg.capability.total_layers = Some(48);
+    assert!(reg.register("a", msg).is_ok());
+}
+
+#[test]
+fn known_plan_rejects_conflicting_peer_total_layers() {
+    let reg = PeerRegistry::new(LayerPlan::default());
+    let mut msg = register_msg("a", 0, 8);
+    msg.capability.total_layers = Some(48);
+    let err = reg.register("a", msg).unwrap_err();
+    assert!(err.contains("total_layers"), "{err}");
+}
+#[test]
+fn heartbeat_requires_registration_and_keeps_local_facts() {
+    let reg = PeerRegistry::new(LayerPlan::default());
+    let hb = |id: &str| {
+        let mut cap = register_msg(id, 0, 8).capability;
+        cap.listen_addr = "6.6.6.6:1".into();
+        cap.execution_mode = WHOLE;
+        cap.layer_range = LayerRange { start: 0, end: 4 };
+        PeerHeartbeat {
+            capability: cap,
+            load: LoadMetrics::default(),
+            kv_prefix_bloom: Vec::new(),
+            kv_block_tokens: 0,
+        }
+    };
+    assert!(reg.heartbeat("a", hb("a")).is_err());
+    reg.register("a", register_msg("a", 0, 8)).unwrap();
+    reg.update_rtt("a", Duration::from_micros(300));
+    reg.heartbeat("a", hb("a")).unwrap();
+    let cap = &reg.registered()[0];
+    assert_eq!(cap.rtt_bucket_ms, 1);
+    assert_eq!(cap.listen_addr, "127.0.0.1:9", "address is not rewritten");
+    assert_eq!(cap.execution_mode, TENSOR, "mode is not rewritten");
+    assert_eq!(cap.layer_range.end, 8, "range is not rewritten");
+}
+
+#[test]
+fn stale_peers_are_evicted_and_touch_keeps_them_alive() {
+    let reg = PeerRegistry::new(LayerPlan::default());
+    reg.register("a", register_msg("a", 0, 8)).unwrap();
+    reg.register("b", register_msg("b", 8, 16)).unwrap();
+    assert!(reg.evict_stale(Duration::from_secs(60)).is_empty());
+    std::thread::sleep(Duration::from_millis(30));
+    reg.touch("b");
+    assert_eq!(
+        reg.evict_stale(Duration::from_millis(15)),
+        vec!["a".to_string()]
+    );
+    assert!(reg.contains("b") && !reg.contains("a"));
+}
+
+#[test]
+fn records_expose_authoritative_peers_with_knowledge() {
+    let reg = PeerRegistry::new(LayerPlan::default());
+    reg.claim_layers("reserved", 8192, TENSOR);
+    let mut m = register_msg("a", 0, 8);
+    m.knowledge = Some(ad(3));
+    reg.register("a", m).unwrap();
+    let records = reg.records();
+    assert_eq!(records.len(), 1, "reservations are not gossiped");
+    assert_eq!(records[0].capability.listen_addr, "127.0.0.1:9");
+    assert_eq!(records[0].knowledge, Some(ad(3)));
+}
+
+#[test]
+fn knowledge_ads_filter_by_embedder_and_require_registration() {
+    let reg = PeerRegistry::new(LayerPlan::default());
+    assert!(reg.set_knowledge("ghost", ad(1)).is_err());
+    reg.register("a", register_msg("a", 0, 0)).unwrap();
+    reg.register("b", register_msg("b", 0, 0)).unwrap();
+    reg.set_knowledge("a", ad(5)).unwrap();
+    let mut other = ad(5);
+    other.embedder_id = "e2".into();
+    reg.set_knowledge("b", other).unwrap();
+
+    let peers = reg.knowledge_peers("e1");
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].0, "a");
+    assert!(reg.knowledge_peers("nope").is_empty());
+    // Empty stores are not worth querying.
+    reg.set_knowledge("a", ad(0)).unwrap();
+    assert!(reg.knowledge_peers("e1").is_empty());
+}
+
+#[test]
+fn whole_model_selection_balances_by_sessions_then_rtt() {
+    let reg = PeerRegistry::new(LayerPlan::default());
+    assert!(reg.select_whole_model_peer().is_none());
+    reg.register("tensor", register_msg("tensor", 0, 32))
+        .unwrap();
+    assert!(
+        reg.select_whole_model_peer().is_none(),
+        "tensor peers never qualify"
+    );
+
+    reg.register("busy", whole_msg("busy", 5)).unwrap();
+    reg.register("idle_far", whole_msg("idle_far", 0)).unwrap();
+    reg.register("idle_near", whole_msg("idle_near", 0))
+        .unwrap();
+    reg.update_rtt("idle_far", Duration::from_millis(80));
+    reg.update_rtt("idle_near", Duration::from_millis(5));
+    reg.update_rtt("busy", Duration::from_millis(1));
+    assert_eq!(reg.select_whole_model_peer().unwrap().peer_id, "idle_near");
+}
+
+#[test]
+fn resolve_pipeline_route_prefers_lower_rtt_for_same_slice() {
+    let reg = PeerRegistry::new(LayerPlan::default());
+    let mut fast = register_msg("fast", 0, 8);
+    fast.load.active_sessions = 3;
+    reg.register("fast", fast).unwrap();
+
+    let mut slow = register_msg("slow", 0, 8);
+    slow.load.active_sessions = 0;
+    reg.register("slow", slow).unwrap();
+
+    reg.register("tail", register_msg("tail", 8, 32)).unwrap();
+    reg.update_rtt("fast", Duration::from_millis(10));
+    reg.update_rtt("slow", Duration::from_millis(250));
+    reg.update_rtt("tail", Duration::from_millis(20));
+
+    let route = reg.resolve_pipeline_route(32).unwrap();
+    assert_eq!(route[0].peer_id, "fast");
+    assert_eq!(route[1].peer_id, "tail");
+}
+
+#[test]
+fn resolve_pipeline_route_falls_back_when_fast_peer_is_unhealthy() {
+    let reg = PeerRegistry::new(LayerPlan::default());
+    reg.register("fast", register_msg("fast", 0, 8)).unwrap();
+    reg.register("slow", register_msg("slow", 0, 8)).unwrap();
+    reg.register("tail", register_msg("tail", 8, 32)).unwrap();
+
+    reg.update_rtt("fast", Duration::from_millis(10));
+    reg.update_rtt("slow", Duration::from_millis(250));
+    reg.update_rtt("tail", Duration::from_millis(20));
+
+    let route = reg.resolve_pipeline_route(32).unwrap();
+    assert_eq!(route[0].peer_id, "fast");
+
+    reg.mark_unhealthy("fast");
+    let fallback = reg.resolve_pipeline_route(32).unwrap();
+    assert_eq!(fallback[0].peer_id, "slow");
+    assert_eq!(fallback[1].peer_id, "tail");
+}
+
+fn plan_with_vocab(vocab: u64) -> LayerPlan {
+    LayerPlan {
+        vocab_fingerprint: vocab,
+        ..LayerPlan::default()
+    }
+}
+
+#[test]
+fn layer_hosts_must_share_the_swarm_vocabulary() {
+    let reg = PeerRegistry::new(plan_with_vocab(0xABCD));
+    let mut ok = register_msg("ok", 0, 16);
+    ok.capability.vocab_fingerprint = 0xABCD;
+    assert!(reg.register("ok", ok).is_ok());
+
+    let mut wrong = register_msg("wrong", 16, 32);
+    wrong.capability.vocab_fingerprint = 0x1234;
+    let err = reg.register("wrong", wrong).unwrap_err();
+    assert!(err.contains("vocabulary mismatch"), "{err}");
+    assert!(!reg.contains("wrong"));
+
+    // Layer hosts with no fingerprint are refused too...
+    assert!(reg
+        .register("blank", register_msg("blank", 16, 32))
+        .is_err());
+    // ...but text-only runtimes (no layers, no fingerprint) are exempt.
+    assert!(reg.register("text", register_msg("text", 0, 0)).is_ok());
+}
+
+#[test]
+fn unhealthy_peers_are_unroutable_until_they_register_again() {
+    let reg = PeerRegistry::new(LayerPlan::default());
+    reg.register("a", register_msg("a", 0, 32)).unwrap();
+    reg.mark_unhealthy("a");
+    assert!(reg.registered().is_empty());
+    assert!(reg.records().is_empty());
+    reg.register("a", register_msg("a", 0, 32)).unwrap();
+    assert_eq!(reg.registered().len(), 1);
+
+    reg.mark_unhealthy("a");
+    let hb = PeerHeartbeat {
+        capability: register_msg("a", 0, 32).capability,
+        load: LoadMetrics::default(),
+        kv_prefix_bloom: Vec::new(),
+        kv_block_tokens: 0,
+    };
+    reg.heartbeat("a", hb).unwrap();
+    assert_eq!(reg.registered().len(), 1, "a heartbeat proves liveness");
+}
+
+#[test]
+fn quarantined_peers_are_removed_and_cannot_return() {
+    let reg = PeerRegistry::new(LayerPlan::default());
+    reg.register("bad", register_msg("bad", 0, 32)).unwrap();
+    reg.quarantine("bad");
+    assert!(!reg.contains("bad"));
+    assert!(reg.is_quarantined("bad"));
+    assert!(reg.register("bad", register_msg("bad", 0, 32)).is_err());
+    assert!(reg.claim_layers("bad", 8192, TENSOR).range.is_none());
+    assert!(reg.claim_layers("bad", 8192, WHOLE).range.is_none());
+}
+
+#[test]
+fn subquery_peers_are_ordered_by_load_then_rtt() {
+    let reg = PeerRegistry::new(LayerPlan::default());
+    for (id, sessions, rtt) in [("busy", 3, 1), ("far", 0, 90), ("near", 0, 4)] {
+        let mut m = whole_msg(id, sessions);
+        m.capability.answers_subqueries = true;
+        reg.register(id, m).unwrap();
+        reg.update_rtt(id, Duration::from_millis(rtt));
+    }
+    reg.register("quiet", whole_msg("quiet", 0)).unwrap();
+    let ids: Vec<_> = reg
+        .subquery_peers()
+        .into_iter()
+        .map(|c| c.peer_id)
+        .collect();
+    assert_eq!(ids, ["near", "far", "busy"]);
+}
+
+#[test]
+fn recommend_layer_slice_initial_split_and_complementary_second() {
+    let reg = PeerRegistry::new(LayerPlan {
+        total_layers: 28,
+        layer_mem_mb: 512,
+        max_slice_layers: 14,
+        ..LayerPlan::default()
+    });
+
+    let first = reg.claim_layers("n1", 14 * 512, TENSOR).range.unwrap();
+    assert_eq!((first.start, first.end), (0, 14));
+
+    let second = reg.claim_layers("n2", 14 * 512, TENSOR).range.unwrap();
+    assert_eq!((second.start, second.end), (14, 28));
+}
+
+#[test]
+fn recommend_layer_slice_honors_memory_cap() {
+    let reg = PeerRegistry::new(LayerPlan {
+        total_layers: 28,
+        layer_mem_mb: 512,
+        max_slice_layers: 14,
+        ..LayerPlan::default()
+    });
+
+    let range = reg.recommend_layer_slice(28, 512, 6 * 512).unwrap();
+    assert_eq!((range.start, range.end), (0, 6));
+}
+
+#[test]
+fn recommend_layer_slice_third_node_fills_redundancy() {
+    let reg = PeerRegistry::new(LayerPlan {
+        total_layers: 28,
+        layer_mem_mb: 512,
+        max_slice_layers: 14,
+        ..LayerPlan::default()
+    });
+
+    reg.register("n1", register_msg_total("n1", 0, 14, 28))
+        .unwrap();
+    reg.register("n2", register_msg_total("n2", 14, 28, 28))
+        .unwrap();
+
+    let third = reg.recommend_layer_slice(28, 512, 14 * 512).unwrap();
+    assert_eq!((third.start, third.end), (0, 14));
+}
+
+#[test]
+fn verified_token_credits_accumulate_for_registered_peers() {
+    let reg = PeerRegistry::new(LayerPlan::default());
+    assert!(reg.credit_verified_tokens("ghost", 5).is_err());
+
+    reg.register("a", register_msg("a", 0, 8)).unwrap();
+    reg.credit_verified_tokens("a", 4).unwrap();
+    reg.credit_verified_tokens("a", 7).unwrap();
+    assert_eq!(reg.verified_tokens("a"), Some(11));
+}
+
+#[test]
+fn heartbeat_propagates_and_sanitizes_kv_prefix_bloom() {
+    let reg = PeerRegistry::new(LayerPlan::default());
+    reg.register("a", register_msg("a", 0, 8)).unwrap();
+
+    let bloom = vec![0xABCDu64; protocol::KV_COMPASS_BLOOM_WORDS];
+    reg.heartbeat(
+        "a",
+        PeerHeartbeat {
+            capability: register_msg("a", 0, 8).capability,
+            load: LoadMetrics::default(),
+            kv_prefix_bloom: bloom.clone(),
+            kv_block_tokens: 16,
+        },
+    )
+    .unwrap();
+    let info = reg.healthy_infos().into_iter().next().unwrap();
+    assert_eq!(info.kv_prefix_bloom, bloom);
+    assert_eq!(info.kv_block_tokens, 16);
+
+    // Malformed bloom word length is dropped safely.
+    reg.heartbeat(
+        "a",
+        PeerHeartbeat {
+            capability: register_msg("a", 0, 8).capability,
+            load: LoadMetrics::default(),
+            kv_prefix_bloom: vec![1, 2, 3],
+            kv_block_tokens: 16,
+        },
+    )
+    .unwrap();
+    let sanitized = reg.healthy_infos().into_iter().next().unwrap();
+    assert!(sanitized.kv_prefix_bloom.is_empty());
+    assert_eq!(sanitized.kv_block_tokens, 0);
+}
+
+#[test]
+fn test_risk_adaptive_audit_starts_at_100_pct_decays_to_min_rate_and_reverts_on_fault() {
+    let reg = PeerRegistry::new(LayerPlan::default());
+    reg.register("worker-a", register_msg("worker-a", 0, 8))
+        .unwrap();
+
+    // Brand-new peer (0 verified tokens) starts at 100% audit rate.
+    let rep_new = reg.reputation_of("worker-a");
+    assert_eq!(rep_new.verified_tokens, 0);
+    assert!(!rep_new.faulted);
+    assert!((rep_new.recommended_audit_rate(0.05, 1000) - 1.0).abs() < 1e-9);
+    assert!(reg.is_verified_contributor("worker-a"));
+
+    // Pure consumer (0..0 layers, no knowledge, no tokens) is not a verified contributor.
+    reg.register("consumer-1", register_msg("consumer-1", 0, 0))
+        .unwrap();
+    assert!(!reg.is_verified_contributor("consumer-1"));
+
+    // After 5000 verified tokens with half-life 1000, audit rate decays below 0.06.
+    reg.credit_verified_tokens("worker-a", 5000).unwrap();
+    reg.record_clean_audit("worker-a");
+    let rep_mature = reg.reputation_of("worker-a");
+    assert_eq!(rep_mature.verified_tokens, 5000);
+    assert_eq!(rep_mature.clean_audits, 1);
+    let decayed = rep_mature.recommended_audit_rate(0.05, 1000);
+    assert!(
+        (0.05..0.06).contains(&decayed),
+        "unexpected decayed rate {decayed}"
+    );
+
+    // Recording an audit fault immediately reverts recommended rate to 1.0 and quarantines.
+    reg.record_audit_fault("worker-a");
+    assert!(reg.is_quarantined("worker-a"));
+    assert!(!reg.is_verified_contributor("worker-a"));
+    let rep_faulted = reg.reputation_of("worker-a");
+    assert!(rep_faulted.faulted);
+    assert!((rep_faulted.recommended_audit_rate(0.05, 1000) - 1.0).abs() < 1e-9);
+}
+
+#[test]
+fn test_plan_overload_slice_split_halves_most_loaded_worker_when_cluster_100_pct_covered() {
+    let reg = PeerRegistry::new(LayerPlan {
+        total_layers: 28,
+        layer_mem_mb: 512,
+        max_slice_layers: 14,
+        ..LayerPlan::default()
+    });
+
+    let mut w1 = register_msg_total("worker-1", 0, 14, 28);
+    w1.load.queue_depth = 0;
+    w1.load.active_sessions = 1;
+    reg.register("worker-1", w1).unwrap();
+
+    let mut w2 = register_msg_total("worker-2", 14, 28, 28);
+    w2.load.queue_depth = 4;
+    w2.load.active_sessions = 5;
+    reg.register("worker-2", w2).unwrap();
+
+    // Legacy path (allow_rebalance_split = false) keeps standby replication without splitting.
+    let legacy = reg.claim_layers_with_rebalance("worker-legacy", 14 * 512, TENSOR, false);
+    assert_eq!(legacy.range, Some(LayerRange { start: 0, end: 14 }));
+    assert_eq!(legacy.split_donor_peer, None);
+    assert_eq!(legacy.split_donor_retained, None);
+    reg.remove("worker-legacy");
+
+    // Live rebalance split carves the upper half of worker-2 (14..28 -> 14..21 retained, 21..28 delegated).
+    let split = reg.claim_layers_with_rebalance("worker-3", 14 * 512, TENSOR, true);
+    assert_eq!(split.split_donor_peer.as_deref(), Some("worker-2"));
+    assert_eq!(
+        split.split_donor_retained,
+        Some(LayerRange { start: 14, end: 21 })
+    );
+    assert_eq!(split.range, Some(LayerRange { start: 21, end: 28 }));
+
+    // Effective queue depth takes max(heartbeat queue_depth, gateway_inflight) and decrements cleanly.
+    assert_eq!(reg.effective_queue_depth("worker-1"), 0);
+    reg.acquire_inflight(&["worker-1".to_string(), "worker-2".to_string()]);
+    assert_eq!(reg.effective_queue_depth("worker-1"), 1);
+    assert_eq!(reg.effective_queue_depth("worker-2"), 4);
+    reg.release_inflight(&["worker-1".to_string(), "worker-2".to_string()]);
+    assert_eq!(reg.effective_queue_depth("worker-1"), 0);
+}
+
+#[test]
+fn test_stage_health_snapshot_tracks_forward_steps_and_health_states() {
+    let reg = PeerRegistry::new(LayerPlan {
+        total_layers: 28,
+        layer_mem_mb: 512,
+        max_slice_layers: 14,
+        ..LayerPlan::default()
+    });
+
+    let mut r0 = register_msg_total("worker-0", 0, 14, 28);
+    r0.capability.listen_addr = "192.168.1.10:7777".into();
+    reg.register("worker-0", r0).unwrap();
+
+    let mut r1 = register_msg_total("worker-1", 14, 28, 28);
+    r1.capability.listen_addr = "192.168.1.11:7777".into();
+    reg.register("worker-1", r1).unwrap();
+
+    let r2 = register_msg_total("worker-2", 14, 28, 28);
+    reg.register("worker-2", r2).unwrap();
+
+    reg.record_stage_forward("worker-0", 5);
+    reg.credit_forwarded_tokens("worker-0", 40);
+    reg.credit_verified_tokens("worker-1", 40).unwrap();
+    reg.mark_unhealthy("worker-1");
+    reg.quarantine("worker-2");
+
+    assert_eq!(reg.forward_steps("worker-0"), 5);
+    assert_eq!(reg.peer_health_state("worker-0"), PeerHealthState::Healthy);
+    assert_eq!(reg.peer_health_state("worker-1"), PeerHealthState::Degraded);
+    assert_eq!(
+        reg.peer_health_state("worker-2"),
+        PeerHealthState::Quarantined
+    );
+    assert_eq!(reg.quarantined_peers(), vec!["worker-2".to_string()]);
+
+    let stages = reg.stage_health_snapshot(28);
+    assert_eq!(stages.len(), 2);
+    assert_eq!(stages[0].stage_index, 0);
+    assert_eq!(stages[0].peer_id, "worker-0");
+    assert_eq!(stages[0].listen_addr, "192.168.1.10:7777");
+    assert_eq!(stages[0].status, PeerHealthState::Healthy);
+    assert_eq!(stages[0].forward_steps, 5);
+    assert_eq!(stages[0].forwarded_tokens, 40);
+
+    assert_eq!(stages[1].stage_index, 1);
+    assert_eq!(stages[1].peer_id, "worker-1");
+    assert_eq!(stages[1].status, PeerHealthState::Degraded);
+    assert_eq!(stages[1].verified_tokens, 40);
+}
+
+#[test]
+fn test_healthy_pipeline_replicas_counts_full_and_degraded_pipelines() {
+    let reg = PeerRegistry::new(LayerPlan {
+        total_layers: 28,
+        layer_mem_mb: 512,
+        max_slice_layers: 14,
+        ..LayerPlan::default()
+    });
+    assert_eq!(reg.healthy_pipeline_replicas(28), 0);
+
+    reg.register("w0-a", register_msg_total("w0-a", 0, 14, 28))
+        .unwrap();
+    assert_eq!(reg.healthy_pipeline_replicas(28), 0);
+
+    reg.register("w1-a", register_msg_total("w1-a", 14, 28, 28))
+        .unwrap();
+    assert_eq!(reg.healthy_pipeline_replicas(28), 1);
+
+    reg.register("w0-b", register_msg_total("w0-b", 0, 14, 28))
+        .unwrap();
+    reg.register("w1-b", register_msg_total("w1-b", 14, 28, 28))
+        .unwrap();
+    assert_eq!(reg.healthy_pipeline_replicas(28), 2);
+
+    reg.mark_unhealthy("w1-b");
+    assert_eq!(reg.healthy_pipeline_replicas(28), 1);
+}
+
+#[test]
+fn recommend_layer_slice_absorbs_small_tail_only_within_memory_budget() {
+    let reg = PeerRegistry::new(LayerPlan {
+        total_layers: 28,
+        layer_mem_mb: 512,
+        max_slice_layers: 8,
+        ..LayerPlan::default()
+    });
+    reg.register("n1", register_msg_total("n1", 0, 18, 28))
+        .unwrap();
+
+    // Budget fits all 10 layers [18..28) -> absorbs the 2-layer tail past max_slice_layers (8).
+    let full_tail = reg.recommend_layer_slice(28, 512, 10 * 512).unwrap();
+    assert_eq!((full_tail.start, full_tail.end), (18, 28));
+
+    // Budget only fits 8 layers -> stops at [18..26).
+    let capped = reg.recommend_layer_slice(28, 512, 8 * 512).unwrap();
+    assert_eq!((capped.start, capped.end), (18, 26));
+}

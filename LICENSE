@@ -1,0 +1,22 @@
+# Harmony Sovereign Dual License
+
+Harmony Sovereign is dual-licensed under the following terms:
+
+## 1. Community / Home / Open-Source Edition (`AGPL-3.0-only`)
+
+Harmony Sovereign is free to use, modify, and distribute for **personal, home, educational, and open-source**
+purposes under the terms of the **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)**.
+See [LICENSE-AGPL](./LICENSE-AGPL) for the full license text.
+
+## 2. Commercial / Office / Enterprise Edition (`COMMERCIAL.md`)
+
+A **Commercial License** is required for **internal business, office, or commercial deployments**
+(including hosted services, OEM/appliance distribution, or internal organizational use) without
+AGPL-3.0 copyleft obligations.
+See [COMMERCIAL.md](./COMMERCIAL.md) for commercial licensing terms, enterprise capabilities, and
+contact details.
+
+## 3. Contributions (`CLA.md`)
+
+All external pull requests and contributions to Harmony Sovereign require agreeing to the Contributor
+License Agreement in [CLA.md](./CLA.md).

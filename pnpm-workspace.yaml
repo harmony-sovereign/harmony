@@ -1,0 +1,5 @@
+packages:
+  - "crates/node-daemon/web"
+  - "sdks/typescript"
+  - "sdks/mcp-server"
+  - "examples/openai-typescript"

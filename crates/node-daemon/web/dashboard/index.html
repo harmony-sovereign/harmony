@@ -1,0 +1,327 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Harmony Sovereign Telemetry</title>
+  <link rel="stylesheet" href="/assets/shared/theme.css" />
+  <link rel="stylesheet" href="/assets/dashboard/dashboard.css" />
+</head>
+<body class="dashboard-page dashboard-body">
+  <div class="dashboard-shell dash-shell">
+    <header class="panel dash-header">
+      <div class="title-row">
+        <h1 class="title">Harmony Sovereign Telemetry Dashboard</h1>
+        <span class="dash-badge ok" id="connection-badge">Live</span>
+      </div>
+      <div class="quick-links">
+        <a class="chip" href="/">Chat UI</a>
+        <a class="chip" href="/dashboard">Telemetry</a>
+        <a class="chip" href="/v1/swarm/status?format=json" target="_blank" rel="noreferrer">Raw Status JSON</a>
+        <a class="chip" href="/metrics?format=prom" target="_blank" rel="noreferrer">Raw Metrics</a>
+      </div>
+      <div class="controls">
+        <label class="mono" for="refresh-rate">Refresh</label>
+        <select class="select" id="refresh-rate">
+          <option value="1000">1s</option>
+          <option value="1500" selected>1.5s</option>
+          <option value="3000">3s</option>
+          <option value="5000">5s</option>
+        </select>
+        <button class="btn" id="toggle-refresh" type="button">Pause</button>
+        <button class="btn" id="set-token" type="button">Set API Token</button>
+        <button class="btn" id="open-credentials" type="button">Credentials &amp; Keys</button>
+        <button class="btn" id="open-setup-wizard" type="button">Setup &amp; Models</button>
+        <button class="btn" id="clear-token" type="button">Clear Token</button>
+        <span class="mono" id="last-refresh">Last refresh: --</span>
+      </div>
+    </header>
+
+    <section class="panel kpi-grid" id="kpis"></section>
+
+    <section class="panel credentials-panel" id="credentials-drawer">
+      <div class="credentials-header">
+        <div>
+          <h2 class="chart-title">Credentials &amp; Keys</h2>
+          <div class="mono" id="cred-status-line">Bearer auth status: waiting for telemetry...</div>
+        </div>
+        <div class="credentials-actions">
+          <button class="btn" id="cred-regenerate-btn" type="button">Regenerate Keys</button>
+        </div>
+      </div>
+      <div class="credentials-meta-grid">
+        <div class="cred-meta-item">
+          <span class="mono">Active API Token</span>
+          <strong class="mono" id="cred-masked-token">--</strong>
+        </div>
+        <div class="cred-meta-item">
+          <span class="mono">Peer ID</span>
+          <strong class="mono" id="cred-peer-id">--</strong>
+        </div>
+        <div class="cred-meta-item">
+          <span class="mono">Join Host</span>
+          <strong class="mono" id="cred-join-host">--</strong>
+        </div>
+      </div>
+      <div class="cred-rotate-confirm" id="cred-rotate-confirm" hidden>
+        <p class="mono">Regenerating keys immediately invalidates the current API token. Any MCP clients, SDKs, or workers using the old token will need the new one.</p>
+        <div class="credentials-actions">
+          <button class="btn" id="cred-rotate-cancel" type="button">Cancel</button>
+          <button class="btn-primary" id="cred-rotate-confirm-btn" type="button">Confirm Regeneration</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="main-grid">
+      <article class="panel stages">
+        <h2 class="chart-title">Cluster Topology, Machines &amp; Pipeline Stages</h2>
+        <div id="pipeline-meta" class="mono">Waiting for telemetry...</div>
+        <div class="coverage-bar" id="pipeline-coverage"></div>
+        <div id="pipeline-gaps"></div>
+        <svg class="topology-svg" id="pipeline-svg" viewBox="0 0 800 170" preserveAspectRatio="xMidYMid meet"></svg>
+        <div id="pipeline-machines" class="machine-grid"></div>
+        <div id="node-inspector" class="node-inspector">Select a stage or node card to inspect hardware, KV, and audit telemetry.</div>
+      </article>
+
+      <article class="panel chart-grid">
+        <div class="chart">
+          <h2 class="chart-title">Per-Peer QUIC RTT (ms)</h2>
+          <svg id="rtt-chart" viewBox="0 0 800 190" preserveAspectRatio="none"></svg>
+          <div class="legend" id="rtt-legend"></div>
+        </div>
+        <div class="chart">
+          <h2 class="chart-title">Throughput And KV Sessions</h2>
+          <svg id="throughput-chart" viewBox="0 0 800 190" preserveAspectRatio="none"></svg>
+          <div class="legend" id="throughput-legend"></div>
+        </div>
+      </article>
+    </section>
+
+    <section class="panel">
+      <h2 class="chart-title">Indexed Federated RAG Corpus</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Filename</th>
+              <th>BLAKE3 / ID</th>
+              <th>Chunks</th>
+              <th>Compressed Bytes</th>
+              <th>Owner Peer</th>
+              <th>Vectors Ready</th>
+              <th>Tags</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="corpus-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2 class="chart-title">Decoded Prometheus Metrics</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Metric</th>
+              <th>Labels</th>
+              <th>Value</th>
+              <th>Type</th>
+              <th>Help</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody id="metrics-body"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <div class="overlay" id="auth-overlay" aria-hidden="true">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
+      <h2 id="auth-modal-title">API Token Required</h2>
+      <p class="mono">This gateway requested a bearer token for telemetry and chat APIs (stored in localStorage for this port).</p>
+      <div class="token-input-row">
+        <input
+          id="token-input"
+          type="password"
+          autocomplete="one-time-code"
+          spellcheck="false"
+          data-1p-ignore
+          data-lpignore="true"
+          data-bwignore
+          placeholder="Paste Bearer token"
+        />
+        <button class="btn" id="token-toggle-vis" type="button" aria-label="Show token" aria-pressed="false">Show</button>
+        <button class="btn" id="token-copy" type="button" aria-label="Copy token">Copy</button>
+      </div>
+      <div id="token-error" class="token-error mono" role="alert" hidden></div>
+      <div class="modal-actions">
+        <button class="btn" id="token-cancel" type="button" hidden disabled>Cancel</button>
+        <button class="btn" id="token-save" type="button">Save Token</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="overlay" id="credentials-reveal-overlay" aria-hidden="true">
+    <div class="modal-card reveal-card" role="dialog" aria-modal="true" aria-labelledby="reveal-modal-title">
+      <h2 id="reveal-modal-title">Save Your Generated Credentials</h2>
+      <p class="reveal-warning mono">Save or download these keys now — they will not be displayed again unless rotated via --rotate-token or the Dashboard.</p>
+
+      <label class="mono" for="reveal-api-token">Dashboard API Token (HARMONY_API_KEY)</label>
+      <div class="token-input-row">
+        <input
+          id="reveal-api-token"
+          type="password"
+          readonly
+          autocomplete="one-time-code"
+          spellcheck="false"
+          data-1p-ignore
+          data-lpignore="true"
+          data-bwignore
+        />
+        <button class="btn" id="reveal-api-token-toggle" type="button" aria-label="Show API token" aria-pressed="false">Show</button>
+        <button class="btn" id="reveal-api-token-copy" type="button" aria-label="Copy API token">Copy</button>
+      </div>
+
+      <div id="reveal-cluster-secret-group" class="reveal-field-group" hidden>
+        <label class="mono" for="reveal-cluster-secret">Cluster Secret (HARMONY_CLUSTER_SECRET)</label>
+        <div class="token-input-row">
+          <input
+            id="reveal-cluster-secret"
+            type="password"
+            readonly
+            autocomplete="one-time-code"
+            spellcheck="false"
+            data-1p-ignore
+            data-lpignore="true"
+            data-bwignore
+          />
+          <button class="btn" id="reveal-cluster-secret-toggle" type="button" aria-label="Show Cluster Secret" aria-pressed="false">Show</button>
+          <button class="btn" id="reveal-cluster-secret-copy" type="button" aria-label="Copy Cluster Secret">Copy</button>
+        </div>
+      </div>
+
+      <div id="reveal-join-uri-group" class="reveal-field-group" hidden>
+        <label class="mono" for="reveal-join-uri">Cluster Join URI (HARMONY_JOIN_URI)</label>
+        <div class="token-input-row">
+          <input
+            id="reveal-join-uri"
+            type="password"
+            readonly
+            autocomplete="one-time-code"
+            spellcheck="false"
+            data-1p-ignore
+            data-lpignore="true"
+            data-bwignore
+          />
+          <button class="btn" id="reveal-join-uri-toggle" type="button" aria-label="Show Join URI" aria-pressed="false">Show</button>
+          <button class="btn" id="reveal-join-uri-copy" type="button" aria-label="Copy Join URI">Copy</button>
+        </div>
+      </div>
+
+      <div class="reveal-downloads">
+        <button class="btn" id="reveal-download-env" type="button">Download .env</button>
+        <button class="btn" id="reveal-download-json" type="button">Download .json</button>
+      </div>
+      <div id="reveal-status" class="token-error mono" role="alert" hidden></div>
+      <div class="modal-actions">
+        <button class="btn-primary" id="reveal-ack-btn" type="button">Done / I've Saved These Keys</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="overlay" id="setup-wizard-overlay" aria-hidden="true">
+    <div class="modal-card wizard-card">
+      <div class="wizard-header">
+        <div>
+          <h2>Swarm Setup &amp; Model Advisor</h2>
+          <div class="mono" id="wizard-status">Ready</div>
+        </div>
+        <div class="wizard-header-actions">
+          <div class="mode-switch" role="group" aria-label="Target Shell">
+            <button type="button" class="mode-btn active" id="wizard-os-posix" data-shell="posix">Linux / macOS</button>
+            <button type="button" class="mode-btn" id="wizard-os-windows" data-shell="windows">Windows (PowerShell)</button>
+          </div>
+          <div class="mode-switch">
+            <button type="button" class="mode-btn active" id="wizard-mode-simple">Simple</button>
+            <button type="button" class="mode-btn" id="wizard-mode-detailed">Detailed</button>
+          </div>
+          <button type="button" class="btn" id="wizard-close" aria-label="Close">&times;</button>
+        </div>
+      </div>
+
+      <div class="wizard-body">
+        <section id="wizard-simple-view" class="wizard-section">
+        <div class="workload-grid">
+          <button type="button" class="workload-card" data-workload="coding">
+            <strong>Coding</strong>
+            <span>Code synthesis, refactoring &amp; tests</span>
+          </button>
+          <button type="button" class="workload-card" data-workload="security">
+            <strong>Cyber Security</strong>
+            <span>CVE triage, IOC &amp; log analysis</span>
+          </button>
+          <button type="button" class="workload-card" data-workload="general">
+            <strong>General</strong>
+            <span>RAG Q&amp;A, writing &amp; summarization</span>
+          </button>
+          <button type="button" class="workload-card active" data-workload="all-rounder">
+            <strong>All-Rounder</strong>
+            <span>Balanced coding, RAG &amp; tools</span>
+          </button>
+        </div>
+        <div id="wizard-capacity-banner" class="capacity-banner">Loading hardware &amp; mesh recommendation...</div>
+        <div class="wizard-actions">
+          <button type="button" class="btn-primary" id="wizard-apply-simple">Apply Recommended Setup</button>
+        </div>
+        <div id="wizard-commands-output" class="wizard-output" hidden></div>
+      </section>
+
+      <section id="wizard-detailed-view" class="wizard-section" hidden>
+        <div id="wizard-hardware-table" class="wizard-subpanel"></div>
+        <div class="wizard-controls-grid">
+          <div class="wizard-subpanel">
+            <div class="mono">Resource Preset</div>
+            <div class="preset-switch">
+              <button type="button" class="mode-btn" data-preset="light">Light</button>
+              <button type="button" class="mode-btn active" data-preset="balanced">Balanced</button>
+              <button type="button" class="mode-btn" data-preset="dedicated">Dedicated</button>
+            </div>
+            <div class="slider-row">
+              <label for="wizard-ram-slider">RAM Pledge</label>
+              <input id="wizard-ram-slider" type="range" min="0.5" max="64" step="0.5" value="4" />
+              <span class="mono" id="wizard-ram-value">4.0 GB</span>
+            </div>
+            <div class="slider-row">
+              <label for="wizard-vram-slider">VRAM Pledge</label>
+              <input id="wizard-vram-slider" type="range" min="0" max="64" step="0.5" value="0" />
+              <span class="mono" id="wizard-vram-value">0.0 GB</span>
+            </div>
+          </div>
+          <div class="wizard-subpanel">
+            <label class="mono" for="wizard-rag-tokens">RAG Max Context Tokens</label>
+            <input id="wizard-rag-tokens" type="number" min="128" max="32768" value="2048" />
+            <label class="mono" for="wizard-layers-input">Layer Slice (`auto` or `START-END`)</label>
+            <input id="wizard-layers-input" type="text" value="auto" />
+          </div>
+        </div>
+        <div id="wizard-models-table" class="wizard-table-wrap"></div>
+        <div class="wizard-subpanel">
+          <div id="wizard-cmd-tabs" class="cmd-tabs"></div>
+          <div id="wizard-secret-hint" class="mono" hidden></div>
+          <pre id="wizard-cmd-preview" class="wizard-code"></pre>
+          <div id="wizard-endpoints-list" class="endpoint-pills"></div>
+        </div>
+        <div class="wizard-actions">
+          <button type="button" class="btn-primary" id="wizard-apply-detailed">Save Custom Setup</button>
+        </div>
+      </section>
+      </div>
+    </div>
+  </div>
+
+  <script defer src="/assets/dashboard.js"></script>
+</body>
+</html>

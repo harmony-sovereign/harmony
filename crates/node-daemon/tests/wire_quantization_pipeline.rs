@@ -1,0 +1,176 @@
+//! Multi-stage `CandleSliceBackend` QUIC integration tests verifying `--wire-dtype`
+//! (`f16`, `bf16`, `int8`, `f32`) across chained forward, wavefront prefill, and
+//! hub-relayed forward pipelines.
+
+use compute_plane::{CandleConfig, CandleDrafter, CandleSliceBackend};
+use node_daemon::client::{synthetic_prompt, GenerationTarget};
+use node_daemon::orchestrator::EngineKind;
+use node_daemon::{Config, NodeMode, Orchestrator};
+use protocol::{InferenceEngine, SessionId, TensorPayload, WireDType};
+use std::time::Duration;
+
+const SEED: u64 = 19;
+
+fn tiny_cfg() -> CandleConfig {
+    let mut cfg = CandleConfig::tiny();
+    cfg.n_layers = 8;
+    cfg
+}
+
+fn node_cfg(mode: NodeMode, layers: Option<(u16, u16)>, total_layers: u16) -> Config {
+    Config {
+        mode,
+        layers,
+        listen_addr: "127.0.0.1:0".into(),
+        ping_interval_ms: 100,
+        quic_timeout_ms: 3000,
+        probe_environment: false,
+        contribute_ram_gb: Some(1.0),
+        layer_mem_mb: 16,
+        total_layers: Some(total_layers),
+        generate_tokens: 0,
+        audit_rate: 0.0,
+        ..Config::default()
+    }
+}
+
+fn pinned(node: &Orchestrator) -> String {
+    format!("{}@{}", node.peer_id(), node.local_addr().expect("addr"))
+}
+
+async fn reference_tokens(cfg: &CandleConfig, prompt: &[u32], n: usize) -> Vec<u32> {
+    let mut full = CandleSliceBackend::from_tiny_config(cfg.clone(), SEED).expect("model");
+    full.load_layer_slice(0, cfg.n_layers).await.expect("load");
+    let session = SessionId(1);
+    let mut context = prompt.to_vec();
+    let mut fed = 0usize;
+    let mut out = Vec::new();
+    while out.len() < n {
+        let payload =
+            TensorPayload::from_token_ids(&context[fed..]).with_sequence_offset(fed as u32);
+        let logits = full
+            .forward_activations(payload, session)
+            .await
+            .expect("forward");
+        fed = context.len();
+        let values = logits.to_f32().expect("logits");
+        let row = &values[values.len() - cfg.vocab_size..];
+        let next = row
+            .iter()
+            .enumerate()
+            .fold(
+                (0usize, f32::MIN),
+                |best, (i, &v)| if v > best.1 { (i, v) } else { best },
+            )
+            .0 as u32;
+        out.push(next);
+        context.push(next);
+    }
+    out
+}
+
+#[tokio::test]
+async fn candle_quic_pipeline_parity_and_wire_reduction_across_all_wire_dtypes() {
+    let cfg = tiny_cfg();
+    let prompt = synthetic_prompt(24);
+    let target_tokens = 12usize;
+    let want = reference_tokens(&cfg, &prompt, target_tokens).await;
+
+    let mut workers = Vec::new();
+    for (start, end) in [(0u16, 4u16), (4, 8)] {
+        let mut wcfg = node_cfg(NodeMode::SwarmNode, Some((start, end)), cfg.n_layers);
+        if let Some(seed) = workers.first() {
+            wcfg.bootstrap_peers = vec![pinned(seed)];
+        }
+        let engine: Box<dyn InferenceEngine> =
+            Box::new(CandleSliceBackend::from_tiny_config(cfg.clone(), SEED).expect("tiny"));
+        workers.push(
+            Orchestrator::start_with_engine(wcfg, engine, EngineKind::Candle)
+                .await
+                .expect("start worker"),
+        );
+    }
+
+    let mut ccfg = node_cfg(NodeMode::Client, None, cfg.n_layers);
+    ccfg.bootstrap_peers = vec![pinned(&workers[0])];
+    let client_node = Orchestrator::start(ccfg).await.expect("start client");
+    let drafter = CandleDrafter::from_tiny_config(cfg.clone(), SEED)
+        .expect("drafter")
+        .with_miss_every(3);
+
+    for (idx, wire_dtype) in [
+        WireDType::F32,
+        WireDType::F16,
+        WireDType::Bf16,
+        WireDType::Int8PerToken,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut mode_tokens: Option<Vec<u32>> = None;
+        for (mode_idx, (direct_chaining, prefill_chunk)) in
+            [(true, 64usize), (false, 64usize), (false, 8usize)]
+                .into_iter()
+                .enumerate()
+        {
+            let cli = client_node.client_with(|c| {
+                c.wire_dtype = wire_dtype;
+                c.wire_dtype_explicit = true;
+                c.direct_chaining = direct_chaining;
+                c.prefill_chunk = prefill_chunk;
+                c.repetition_penalty = 1.0;
+                c.stop_tokens.clear();
+                c.draft_k = 4;
+            });
+            let GenerationTarget::Pipeline(route) = cli
+                .wait_for_target(Duration::from_secs(5))
+                .await
+                .expect("pipeline")
+            else {
+                panic!("expected tensor pipeline");
+            };
+            let session = SessionId(500 + (idx * 10 + mode_idx) as u64);
+            let report = cli
+                .generate_pipeline(&route, session, &prompt, target_tokens as u32, &drafter)
+                .await
+                .expect("generate");
+            assert_eq!(report.tokens.len(), target_tokens);
+            if let Some(prev) = &mode_tokens {
+                assert_eq!(
+                    &report.tokens, prev,
+                    "deterministic parity mismatch across dispatch modes for {wire_dtype:?}"
+                );
+            } else {
+                mode_tokens = Some(report.tokens.clone());
+            }
+            if matches!(
+                wire_dtype,
+                WireDType::F32 | WireDType::F16 | WireDType::Bf16
+            ) {
+                assert_eq!(
+                    report.tokens, want,
+                    "token mismatch vs FP32 whole-model for wire_dtype={wire_dtype:?} direct_chaining={direct_chaining} prefill_chunk={prefill_chunk}"
+                );
+            }
+
+            // On hub-relayed rounds (direct_chaining=false), client observes every hidden-state hop.
+            if !direct_chaining {
+                let red = report.activation_reduction();
+                match wire_dtype {
+                    WireDType::F32 => assert!(red.abs() < 1e-6, "F32 reduction={red}"),
+                    WireDType::F16 | WireDType::Bf16 => {
+                        assert!((red - 0.50).abs() < 0.05, "{wire_dtype:?} reduction={red}")
+                    }
+                    WireDType::Int8PerToken => {
+                        assert!(red > 0.70, "Int8PerToken reduction={red}")
+                    }
+                }
+            }
+        }
+    }
+
+    client_node.shutdown().await;
+    for w in workers {
+        w.shutdown().await;
+    }
+}

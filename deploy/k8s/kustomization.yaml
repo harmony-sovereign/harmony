@@ -1,0 +1,19 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - headless-service.yaml
+  - worker-statefulset.yaml
+  - gateway-deployment.yaml
+  - pdb.yaml
+  - secret.example.yaml
+  # Optional Prometheus Operator ServiceMonitor (requires monitoring.coreos.com/v1 CRDs):
+  # - servicemonitor.yaml
+
+generatorOptions:
+  disableNameSuffixHash: true
+
+configMapGenerator:
+  - name: harmony-allowed-peers
+    files:
+      - allowed-peers.txt=allowed-peers.example.txt

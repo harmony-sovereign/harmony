@@ -1,0 +1,21 @@
+[package]
+name = "latency-engine"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license = "AGPL-3.0-only"
+
+[dependencies]
+protocol = { path = "../protocol" }
+serde.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "quantize"
+harness = false

@@ -1,0 +1,25 @@
+[package]
+name = "knowledge-plane"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license = "AGPL-3.0-only"
+
+[dependencies]
+protocol = { path = "../protocol" }
+serde.workspace = true
+serde_json.workspace = true
+bincode.workspace = true
+reqwest.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+tantivy.workspace = true
+blake3.workspace = true
+zstd.workspace = true
+flate2.workspace = true
+lopdf.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]

@@ -1,0 +1,49 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "harmony-sovereign"
+version = "0.1.0"
+description = "Official Python SDK (sync + async) for Harmony Sovereign federated RAG, recursive Starlark deep research, cluster observability, and Ed25519 WorkReceipt verification."
+readme = "README.md"
+license = { text = "AGPL-3.0-only" }
+requires-python = ">=3.10"
+authors = [{ name = "Harmony Sovereign Contributors" }]
+dependencies = ["httpx>=0.27.0", "cryptography>=42.0.0"]
+
+[project.urls]
+Homepage = "https://harmonysovereign.com"
+Repository = "https://github.com/harmony-sovereign/harmony"
+Issues = "https://github.com/harmony-sovereign/harmony/issues"
+Documentation = "https://harmonysovereign.com/docs"
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0.0",
+  "pytest-asyncio>=0.24.0",
+  "respx>=0.21.1",
+  "mypy>=1.11.0",
+  "ruff>=0.6.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/harmony_sovereign"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+warn_unused_configs = true
+mypy_path = "src"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]

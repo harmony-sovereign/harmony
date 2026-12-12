@@ -1,0 +1,536 @@
+//! Transformer decoder configuration (`CandleConfig`) parsed from HuggingFace
+//! `config.json` or GGUF metadata, plus RoPE frequency scaling (`linear`,
+//! `llama3`, `yarn`).
+
+use super::{CResult, CandleError};
+use candle_core::quantized::gguf_file;
+
+#[derive(Debug, Clone, PartialEq)]
+enum RopeScaling {
+    Linear {
+        factor: f32,
+    },
+    Llama3 {
+        factor: f32,
+        low_freq_factor: f32,
+        high_freq_factor: f32,
+        original_max_position_embeddings: usize,
+    },
+    Yarn {
+        factor: f32,
+        original_max_position_embeddings: usize,
+        beta_fast: f32,
+        beta_slow: f32,
+        attention_factor: f32,
+    },
+}
+
+/// Architecture hyper-parameters of a Llama / Qwen2 style decoder.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CandleConfig {
+    pub vocab_size: usize,
+    pub hidden_size: usize,
+    pub intermediate_size: usize,
+    pub n_layers: u16,
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub rms_eps: f64,
+    pub rope_theta: f64,
+    pub max_positions: usize,
+    /// Q/K/V projections carry a bias (Qwen2).
+    pub attn_bias: bool,
+    /// Rotate adjacent pairs (llama.cpp's permuted Llama GGUF) instead of
+    /// the two halves (HuggingFace layout).
+    pub rope_interleaved: bool,
+    /// Optional RoPE scaling policy (`linear`, `llama3`, `yarn`).
+    rope_scaling: Option<RopeScaling>,
+}
+
+impl CandleConfig {
+    /// A deterministic miniature model: real dimensions, tiny sizes. The
+    /// vocabulary matches the byte-level tokenizer (260 ids).
+    pub fn tiny() -> Self {
+        Self {
+            vocab_size: 260,
+            hidden_size: 128,
+            intermediate_size: 256,
+            n_layers: 32,
+            n_heads: 4,
+            n_kv_heads: 2,
+            head_dim: 32,
+            rms_eps: 1e-5,
+            rope_theta: 10_000.0,
+            max_positions: 2048,
+            attn_bias: false,
+            rope_interleaved: false,
+            rope_scaling: None,
+        }
+    }
+
+    pub fn validate(&self) -> CResult<()> {
+        let bad = |what: &str| Err(CandleError::Config(what.to_string()));
+        if self.vocab_size == 0 || self.hidden_size == 0 || self.intermediate_size == 0 {
+            return bad("vocab, hidden and intermediate sizes must be non-zero");
+        }
+        if self.n_layers == 0 || self.n_heads == 0 || self.n_kv_heads == 0 || self.head_dim == 0 {
+            return bad("layer, head and head-dim counts must be non-zero");
+        }
+        if !self.n_heads.is_multiple_of(self.n_kv_heads) {
+            return bad("n_heads must be a multiple of n_kv_heads");
+        }
+        if !self.head_dim.is_multiple_of(2) {
+            return bad("head_dim must be even for RoPE");
+        }
+        if self.max_positions == 0 || !self.rms_eps.is_finite() || self.rms_eps <= 0.0 {
+            return bad("max_positions and rms_eps must be positive");
+        }
+        if !self.rope_theta.is_finite() || self.rope_theta <= 0.0 {
+            return bad("rope_theta must be positive");
+        }
+        if let Some(scaling) = &self.rope_scaling {
+            let valid = |x: f32| x.is_finite() && x > 0.0;
+            match scaling {
+                RopeScaling::Linear { factor } => {
+                    if !valid(*factor) {
+                        return bad("linear rope_scaling.factor must be positive");
+                    }
+                }
+                RopeScaling::Llama3 {
+                    factor,
+                    low_freq_factor,
+                    high_freq_factor,
+                    original_max_position_embeddings,
+                } => {
+                    if !valid(*factor) || !valid(*low_freq_factor) || !valid(*high_freq_factor) {
+                        return bad("llama3 rope_scaling factors must be positive");
+                    }
+                    if high_freq_factor <= low_freq_factor {
+                        return bad(
+                            "llama3 rope_scaling.high_freq_factor must exceed low_freq_factor",
+                        );
+                    }
+                    if *original_max_position_embeddings == 0 {
+                        return bad(
+                            "llama3 rope_scaling.original_max_position_embeddings must be positive",
+                        );
+                    }
+                }
+                RopeScaling::Yarn {
+                    factor,
+                    original_max_position_embeddings,
+                    beta_fast,
+                    beta_slow,
+                    attention_factor,
+                } => {
+                    if !valid(*factor)
+                        || !valid(*beta_fast)
+                        || !valid(*beta_slow)
+                        || !valid(*attention_factor)
+                    {
+                        return bad("yarn rope_scaling factors must be positive");
+                    }
+                    if beta_fast < beta_slow {
+                        return bad("yarn rope_scaling.beta_fast must be >= beta_slow");
+                    }
+                    if *original_max_position_embeddings == 0 {
+                        return bad(
+                            "yarn rope_scaling.original_max_position_embeddings must be positive",
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Parameters of one decoder layer.
+    pub fn layer_params(&self) -> usize {
+        let h = self.hidden_size;
+        let q = self.n_heads * self.head_dim;
+        let kv = self.n_kv_heads * self.head_dim;
+        2 * h * q + 2 * h * kv + 3 * h * self.intermediate_size + 2 * h
+    }
+
+    /// Memory one layer needs as `f32`, in MB (rounded up): feeds the layer
+    /// planner's `--layer-mem-mb`.
+    pub fn estimated_layer_mb(&self) -> u32 {
+        (self.layer_params() * 4).div_ceil(1024 * 1024) as u32
+    }
+    /// Parse a HuggingFace `config.json` (`llama`, `mistral` or `qwen2`).
+    pub fn from_hf_json(text: &str) -> CResult<Self> {
+        let v: serde_json::Value = serde_json::from_str(text)
+            .map_err(|e| CandleError::Config(format!("config.json is not valid JSON: {e}")))?;
+        let model_type = v["model_type"].as_str().unwrap_or("llama");
+        if !matches!(model_type, "llama" | "mistral" | "qwen2") {
+            return Err(CandleError::Config(format!(
+                "unsupported non-decoder architecture/model_type '{model_type}' (llama, mistral and qwen2 are supported)"
+            )));
+        }
+        let uint = |key: &str| -> CResult<usize> {
+            v[key]
+                .as_u64()
+                .map(|n| n as usize)
+                .ok_or_else(|| CandleError::Config(format!("config.json lacks integer '{key}'")))
+        };
+        let hidden_size = uint("hidden_size")?;
+        let n_heads = uint("num_attention_heads")?;
+        let n_layers = u16::try_from(uint("num_hidden_layers")?)
+            .map_err(|_| CandleError::Config("num_hidden_layers does not fit in u16".into()))?;
+        let rope_scaling = Self::parse_hf_rope_scaling(&v)?;
+        let cfg = Self {
+            vocab_size: uint("vocab_size")?,
+            hidden_size,
+            intermediate_size: uint("intermediate_size")?,
+            n_layers,
+            n_heads,
+            n_kv_heads: v["num_key_value_heads"]
+                .as_u64()
+                .map_or(n_heads, |n| n as usize),
+            head_dim: v["head_dim"]
+                .as_u64()
+                .map_or(hidden_size / n_heads.max(1), |n| n as usize),
+            rms_eps: v["rms_norm_eps"].as_f64().unwrap_or(1e-5),
+            rope_theta: v["rope_theta"].as_f64().unwrap_or(10_000.0),
+            max_positions: v["max_position_embeddings"].as_u64().unwrap_or(4096) as usize,
+            attn_bias: v["attention_bias"]
+                .as_bool()
+                .unwrap_or(model_type == "qwen2"),
+            rope_interleaved: false,
+            rope_scaling,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Read the hyper-parameters from GGUF metadata (`llama` or `qwen2`).
+    pub(super) fn from_gguf(content: &gguf_file::Content) -> CResult<Self> {
+        let md = &content.metadata;
+        let arch = md
+            .get("general.architecture")
+            .and_then(|v| v.to_string().ok())
+            .ok_or_else(|| CandleError::Config("GGUF has no general.architecture".into()))?
+            .clone();
+        if !matches!(arch.as_str(), "llama" | "qwen2") {
+            return Err(CandleError::Config(format!(
+                "unsupported GGUF architecture '{arch}' (llama and qwen2 are supported)"
+            )));
+        }
+        let get = |key: &str| md.get(&format!("{arch}.{key}"));
+        let uint = |key: &str| -> CResult<usize> {
+            get(key)
+                .and_then(|v| v.to_u32().ok())
+                .map(|n| n as usize)
+                .ok_or_else(|| CandleError::Config(format!("GGUF lacks {arch}.{key}")))
+        };
+        let n_heads = uint("attention.head_count")?;
+        let hidden_size = uint("embedding_length")?;
+        let embed = content
+            .tensor_infos
+            .get("token_embd.weight")
+            .ok_or_else(|| CandleError::Config("GGUF has no token_embd.weight".into()))?;
+        let cfg = Self {
+            vocab_size: embed.shape.dims().first().copied().unwrap_or(0),
+            hidden_size,
+            intermediate_size: uint("feed_forward_length")?,
+            n_layers: u16::try_from(uint("block_count")?)
+                .map_err(|_| CandleError::Config("block_count does not fit in u16".into()))?,
+            n_heads,
+            n_kv_heads: uint("attention.head_count_kv").unwrap_or(n_heads),
+            head_dim: uint("attention.key_length").unwrap_or(hidden_size / n_heads.max(1)),
+            rms_eps: get("attention.layer_norm_rms_epsilon")
+                .and_then(|v| v.to_f32().ok())
+                .map_or(1e-5, f64::from),
+            rope_theta: get("rope.freq_base")
+                .and_then(|v| v.to_f32().ok())
+                .map_or(10_000.0, f64::from),
+            max_positions: uint("context_length").unwrap_or(4096),
+            attn_bias: content.tensor_infos.contains_key("blk.0.attn_q.bias"),
+            // llama.cpp permutes Llama q/k weights for interleaved RoPE; Qwen2 is not permuted.
+            rope_interleaved: arch == "llama",
+            rope_scaling: Self::parse_gguf_rope_scaling(content, &arch)?,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+    fn parse_hf_rope_scaling(v: &serde_json::Value) -> CResult<Option<RopeScaling>> {
+        let Some(rope) = v.get("rope_scaling") else {
+            return Ok(None);
+        };
+        if rope.is_null() {
+            return Ok(None);
+        }
+        let obj = rope.as_object().ok_or_else(|| {
+            CandleError::Config("rope_scaling must be an object when provided".into())
+        })?;
+        let rope_type = obj
+            .get("rope_type")
+            .or_else(|| obj.get("type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("default");
+        let get_f32 = |key: &str| -> CResult<f32> {
+            obj.get(key)
+                .and_then(|v| v.as_f64())
+                .map(|x| x as f32)
+                .ok_or_else(|| CandleError::Config(format!("rope_scaling lacks float '{key}'")))
+        };
+        let get_u64 = |key: &str| -> CResult<u64> {
+            obj.get(key)
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| CandleError::Config(format!("rope_scaling lacks integer '{key}'")))
+        };
+
+        let scaling = match rope_type {
+            "default" => None,
+            "linear" => Some(RopeScaling::Linear {
+                factor: get_f32("factor")?,
+            }),
+            "llama3" => Some(RopeScaling::Llama3 {
+                factor: get_f32("factor")?,
+                low_freq_factor: get_f32("low_freq_factor")?,
+                high_freq_factor: get_f32("high_freq_factor")?,
+                original_max_position_embeddings: usize::try_from(get_u64(
+                    "original_max_position_embeddings",
+                )?)
+                .map_err(|_| {
+                    CandleError::Config(
+                        "rope_scaling.original_max_position_embeddings does not fit in usize"
+                            .into(),
+                    )
+                })?,
+            }),
+            "yarn" => {
+                let factor = get_f32("factor")?;
+                let attention_factor = obj
+                    .get("attention_factor")
+                    .and_then(|v| v.as_f64())
+                    .map(|x| x as f32)
+                    .unwrap_or_else(|| {
+                        if factor <= 1.0 {
+                            1.0
+                        } else {
+                            0.1 * factor.ln() + 1.0
+                        }
+                    });
+                Some(RopeScaling::Yarn {
+                    factor,
+                    original_max_position_embeddings: usize::try_from(get_u64(
+                        "original_max_position_embeddings",
+                    )?)
+                    .map_err(|_| {
+                        CandleError::Config(
+                            "rope_scaling.original_max_position_embeddings does not fit in usize"
+                                .into(),
+                        )
+                    })?,
+                    beta_fast: obj
+                        .get("beta_fast")
+                        .and_then(|v| v.as_f64())
+                        .map(|x| x as f32)
+                        .unwrap_or(32.0),
+                    beta_slow: obj
+                        .get("beta_slow")
+                        .and_then(|v| v.as_f64())
+                        .map(|x| x as f32)
+                        .unwrap_or(1.0),
+                    attention_factor,
+                })
+            }
+            other => {
+                return Err(CandleError::Config(format!(
+                    "unsupported rope_type '{other}' (supported: default, linear, llama3, yarn)"
+                )))
+            }
+        };
+        Ok(scaling)
+    }
+
+    fn parse_gguf_rope_scaling(
+        content: &gguf_file::Content,
+        arch: &str,
+    ) -> CResult<Option<RopeScaling>> {
+        let md = &content.metadata;
+        let key = |suffix: &str| format!("{arch}.rope.scaling.{suffix}");
+        let rope_type = md
+            .get(&key("rope_type"))
+            .or_else(|| md.get(&key("type")))
+            .and_then(|v| v.to_string().ok())
+            .map(|s| s.to_string());
+        let Some(rope_type) = rope_type else {
+            return Ok(None);
+        };
+        let get_f32 =
+            |suffix: &str| -> Option<f32> { md.get(&key(suffix)).and_then(|v| v.to_f32().ok()) };
+        let get_u32 =
+            |suffix: &str| -> Option<u32> { md.get(&key(suffix)).and_then(|v| v.to_u32().ok()) };
+
+        let scaling = match rope_type.as_str() {
+            "default" => None,
+            "linear" => Some(RopeScaling::Linear {
+                factor: get_f32("factor").ok_or_else(|| {
+                    CandleError::Config(format!("GGUF lacks {}", key("factor")))
+                })?,
+            }),
+            "llama3" => Some(RopeScaling::Llama3 {
+                factor: get_f32("factor").ok_or_else(|| {
+                    CandleError::Config(format!("GGUF lacks {}", key("factor")))
+                })?,
+                low_freq_factor: get_f32("low_freq_factor").ok_or_else(|| {
+                    CandleError::Config(format!("GGUF lacks {}", key("low_freq_factor")))
+                })?,
+                high_freq_factor: get_f32("high_freq_factor").ok_or_else(|| {
+                    CandleError::Config(format!("GGUF lacks {}", key("high_freq_factor")))
+                })?,
+                original_max_position_embeddings: usize::try_from(
+                    get_u32("original_max_position_embeddings")
+                        .or_else(|| get_u32("original_context_length"))
+                        .ok_or_else(|| {
+                            CandleError::Config(format!(
+                                "GGUF lacks {}",
+                                key("original_max_position_embeddings")
+                            ))
+                        })?,
+                )
+                .map_err(|_| {
+                    CandleError::Config(
+                        "GGUF rope scaling context length does not fit in usize".into(),
+                    )
+                })?,
+            }),
+            "yarn" => {
+                let factor = get_f32("factor").ok_or_else(|| {
+                    CandleError::Config(format!("GGUF lacks {}", key("factor")))
+                })?;
+                let attention_factor = get_f32("attention_factor").unwrap_or_else(|| {
+                    if factor <= 1.0 {
+                        1.0
+                    } else {
+                        0.1 * factor.ln() + 1.0
+                    }
+                });
+                Some(RopeScaling::Yarn {
+                    factor,
+                    original_max_position_embeddings: usize::try_from(
+                        get_u32("original_max_position_embeddings")
+                            .or_else(|| get_u32("original_context_length"))
+                            .ok_or_else(|| {
+                                CandleError::Config(format!(
+                                    "GGUF lacks {}",
+                                    key("original_max_position_embeddings")
+                                ))
+                            })?,
+                    )
+                    .map_err(|_| {
+                        CandleError::Config(
+                            "GGUF rope scaling context length does not fit in usize".into(),
+                        )
+                    })?,
+                    beta_fast: get_f32("beta_fast").unwrap_or(32.0),
+                    beta_slow: get_f32("beta_slow").unwrap_or(1.0),
+                    attention_factor,
+                })
+            }
+            other => {
+                return Err(CandleError::Config(format!(
+                    "unsupported rope_type '{other}' in GGUF metadata (supported: default, linear, llama3, yarn)"
+                )))
+            }
+        };
+        Ok(scaling)
+    }
+
+    fn base_inv_freq(&self) -> Vec<f32> {
+        let half = self.head_dim / 2;
+        (0..half)
+            .map(|i| (self.rope_theta.powf(-2.0 * i as f64 / self.head_dim as f64)) as f32)
+            .collect()
+    }
+
+    pub(super) fn scaled_inv_freq(&self) -> CResult<(Vec<f32>, f32)> {
+        let inv = self.base_inv_freq();
+        let Some(scaling) = &self.rope_scaling else {
+            return Ok((inv, 1.0));
+        };
+
+        match scaling {
+            RopeScaling::Linear { factor } => {
+                let scaled = inv.into_iter().map(|x| x / *factor).collect();
+                Ok((scaled, 1.0))
+            }
+            RopeScaling::Llama3 {
+                factor,
+                low_freq_factor,
+                high_freq_factor,
+                original_max_position_embeddings,
+            } => {
+                let old_ctx = *original_max_position_embeddings as f32;
+                let low_wavelen = old_ctx / *low_freq_factor;
+                let high_wavelen = old_ctx / *high_freq_factor;
+                let scaled = inv
+                    .into_iter()
+                    .map(|base_inv| {
+                        let wavelen = 2.0 * std::f32::consts::PI / base_inv;
+                        let mut inv_llama = if wavelen > low_wavelen {
+                            base_inv / *factor
+                        } else {
+                            base_inv
+                        };
+                        let is_medium = wavelen >= high_wavelen && wavelen <= low_wavelen;
+                        if is_medium {
+                            let smooth = (old_ctx / wavelen - *low_freq_factor)
+                                / (*high_freq_factor - *low_freq_factor);
+                            let smoothed =
+                                (1.0 - smooth) * inv_llama / *factor + smooth * inv_llama;
+                            inv_llama = smoothed;
+                        }
+                        inv_llama
+                    })
+                    .collect();
+                Ok((scaled, 1.0))
+            }
+            RopeScaling::Yarn {
+                factor,
+                original_max_position_embeddings,
+                beta_fast,
+                beta_slow,
+                attention_factor,
+            } => {
+                let dim = self.head_dim as f32;
+                let base = self.rope_theta as f32;
+                let old_ctx = *original_max_position_embeddings as f32;
+
+                let find_correction_dim = |rotations: f32| -> f32 {
+                    (dim * (old_ctx / (rotations * 2.0 * std::f32::consts::PI)).ln())
+                        / (2.0 * base.ln())
+                };
+                let low = find_correction_dim(*beta_fast)
+                    .floor()
+                    .max(0.0)
+                    .min(dim - 1.0) as usize;
+                let high = find_correction_dim(*beta_slow)
+                    .ceil()
+                    .max(0.0)
+                    .min(dim - 1.0) as usize;
+                let denom = ((high as isize - low as isize).max(1)) as f32;
+
+                let half = self.head_dim / 2;
+                let scaled: Vec<f32> = inv
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, inv_extrapolation)| {
+                        let inv_interpolation = inv_extrapolation / *factor;
+                        let mut ramp = ((idx as f32 - low as f32) / denom).clamp(0.0, 1.0);
+                        if low == high {
+                            ramp = if idx < low { 0.0 } else { 1.0 };
+                        }
+                        let extrapolation_factor = 1.0 - ramp;
+                        inv_interpolation * (1.0 - extrapolation_factor)
+                            + inv_extrapolation * extrapolation_factor
+                    })
+                    .take(half)
+                    .collect();
+                Ok((scaled, *attention_factor))
+            }
+        }
+    }
+}

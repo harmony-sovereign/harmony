@@ -1,0 +1,637 @@
+use super::pipeline::verify_route;
+use super::*;
+use protocol::ExecutionMode;
+
+fn stage(id: &str, start: u16, end: u16) -> PeerCapability {
+    PeerCapability {
+        peer_id: id.into(),
+        available_ram_mb: 0,
+        available_vram_mb: 0,
+        compute_score: 0.0,
+        rtt_bucket_ms: 0,
+        layer_range: LayerRange { start, end },
+        quantization_capable: true,
+        uptime_pct: 100.0,
+        execution_mode: ExecutionMode::TensorSlice,
+        listen_addr: String::new(),
+        vocab_fingerprint: 0,
+        answers_subqueries: false,
+        token_input: false,
+        total_layers: Some(32),
+        advertised_models: Vec::new(),
+        specialization: protocol::ComputeSpecialization::default(),
+        advertised_adapters: Vec::new(),
+        activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+    }
+}
+
+#[test]
+fn route_validation_catches_gaps_and_short_pipelines() {
+    let good = [stage("a", 0, 16), stage("b", 16, 32)];
+    assert!(verify_route(&good, 32).is_ok());
+    assert!(verify_route(&[stage("a", 0, 8), stage("b", 16, 32)], 32).is_err());
+    assert!(verify_route(&[stage("a", 1, 32)], 32).is_err());
+    assert!(verify_route(&[stage("a", 0, 16)], 32).is_err());
+}
+
+#[test]
+fn synthetic_activations_are_deterministic_and_bounded() {
+    let a = synth_activations(&[3, 9], 16);
+    assert_eq!(a, synth_activations(&[3, 9], 16));
+    assert_eq!(a.len(), 32);
+    assert!(a.iter().all(|v| (-1.0..=1.0).contains(v)));
+}
+
+#[test]
+fn synthetic_prompt_is_deterministic_and_never_empty() {
+    assert_eq!(synthetic_prompt(0).len(), 1);
+    assert_eq!(synthetic_prompt(16), synthetic_prompt(16));
+    assert_eq!(synthetic_prompt(3), vec![1, 8, 15]);
+}
+
+#[test]
+fn report_math() {
+    let r = GenerationReport {
+        tokens: vec![0; 40],
+        rounds: 8,
+        drafted: 40,
+        accepted: 30,
+        ttft: Duration::from_millis(10),
+        elapsed: Duration::from_secs(2),
+        round_latencies: vec![Duration::from_millis(100), Duration::from_millis(300)],
+        activation_bytes_wire: 250,
+        activation_bytes_fp32: 1000,
+        stages: 4,
+        kv_rollbacks: 2,
+        prefill_chunks: 3,
+        ..GenerationReport::default()
+    };
+    assert_eq!(r.tokens_per_sec(), 20.0);
+    assert_eq!(r.acceptance_rate(), 0.75);
+    assert_eq!(r.activation_reduction(), 0.75);
+    assert_eq!(r.mean_round_latency(), Duration::from_millis(200));
+    assert!(r.summary().contains("75.0% saved"));
+    assert!(r.summary().contains("3 prefill chunks"));
+    assert!(!r.summary().contains("failover"));
+}
+
+#[test]
+fn summary_mentions_failovers_chaining_and_audits() {
+    let r = GenerationReport {
+        chained_rounds: 7,
+        failovers: vec![FailoverEvent {
+            failed: vec!["a".into()],
+            replacements: vec!["b".into()],
+            cause: "gone".into(),
+            recovered_in: Duration::from_millis(420),
+            replayed_tokens: 20,
+        }],
+        audits: 3,
+        ..GenerationReport::default()
+    };
+    let s = r.summary();
+    assert!(s.contains("7 direct-chained"), "{s}");
+    assert!(s.contains("1 failover(s)") && s.contains("420"), "{s}");
+    assert!(s.contains("3 audited round(s), 0 fault(s)"), "{s}");
+}
+
+#[tokio::test]
+async fn kv_compass_optimize_target_prefers_cached_stage_zero_replica() {
+    use async_trait::async_trait;
+    use control_plane::{LayerPlan, NetworkConfig, RequestHandler};
+    use protocol::{
+        compute_kv_block_chain_hashes, kv_bloom_from_hashes, LoadMetrics, Message, NodeRole,
+        PeerRegister, RpcErrorCode,
+    };
+
+    struct DummyHandler;
+    #[async_trait]
+    impl RequestHandler for DummyHandler {
+        async fn handle(&self, _from: &PeerId, _request: Message) -> Message {
+            Message::error(RpcErrorCode::Unsupported, "dummy")
+        }
+    }
+
+    let cfg = NetworkConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        plan: LayerPlan {
+            total_layers: 32,
+            layer_mem_mb: 16,
+            max_slice_layers: 16,
+            vocab_fingerprint: 0xABCD,
+        },
+        lan_discovery: false,
+        dns_seeds: Vec::new(),
+        ..NetworkConfig::default()
+    };
+    let net = ControlPlaneNetwork::start(cfg, Arc::new(DummyHandler))
+        .await
+        .unwrap();
+
+    let prompt: Vec<u32> = (1..=260).collect();
+    let hashes = compute_kv_block_chain_hashes(0xABCD, 16, &prompt[..256]);
+    let bloom = kv_bloom_from_hashes(&hashes);
+
+    let mut cap_a = stage("peer-a", 0, 16);
+    cap_a.vocab_fingerprint = 0xABCD;
+    net.registry()
+        .register(
+            "peer-a",
+            PeerRegister {
+                admission: None,
+                capability: cap_a.clone(),
+                role: NodeRole::ComputeWorker,
+                load: LoadMetrics::default(),
+                knowledge: None,
+                kv_prefix_bloom: Vec::new(),
+                kv_block_tokens: 0,
+            },
+        )
+        .unwrap();
+    net.registry()
+        .update_rtt("peer-a", Duration::from_millis(5));
+
+    let mut cap_b = stage("peer-b", 0, 16);
+    cap_b.vocab_fingerprint = 0xABCD;
+    net.registry()
+        .register(
+            "peer-b",
+            PeerRegister {
+                admission: None,
+                capability: cap_b,
+                role: NodeRole::ComputeWorker,
+                load: LoadMetrics::default(),
+                knowledge: None,
+                kv_prefix_bloom: bloom,
+                kv_block_tokens: 16,
+            },
+        )
+        .unwrap();
+    net.registry()
+        .update_rtt("peer-b", Duration::from_millis(25));
+
+    let mut tail = stage("peer-tail", 16, 32);
+    tail.vocab_fingerprint = 0xABCD;
+
+    let client = SwarmClient::new(net.clone(), ClientConfig::default(), None);
+    let optimized = client.optimize_target_for_prompt(
+        GenerationTarget::Pipeline(vec![cap_a, tail]),
+        0xABCD,
+        &prompt,
+    );
+    match optimized {
+        GenerationTarget::Pipeline(route) => {
+            assert_eq!(route[0].peer_id, "peer-b");
+            assert_eq!(route[1].peer_id, "peer-tail");
+        }
+        GenerationTarget::WholeModel(_) => panic!("expected pipeline"),
+    }
+
+    net.shutdown().await;
+}
+
+#[test]
+fn skipped_layer_kv_buffer_concatenates_missed_hidden_states_at_downstream_offset() {
+    use super::early_exit_sync::SkippedLayerKvBuffer;
+
+    let mut sync = SkippedLayerKvBuffer::new(2, 4);
+    assert_eq!(sync.stage_offsets, vec![4, 4]);
+    assert!(!sync.has_pending_catchup());
+
+    // Two consecutive early exits at Stage 0 (offsets 4 and 5).
+    let h4 = TensorPayload::from_f32(vec![1, 1, 2], &[1.0, 2.0]).with_sequence_offset(4);
+    sync.record_early_exit(0, 5, h4).unwrap();
+    let h5 = TensorPayload::from_f32(vec![1, 1, 2], &[3.0, 4.0]).with_sequence_offset(5);
+    sync.record_early_exit(0, 6, h5).unwrap();
+
+    assert_eq!(sync.stage_offsets, vec![6, 4]);
+    assert!(sync.has_pending_catchup());
+    assert_eq!(sync.pending_count_from(0), 2);
+
+    // Next full-depth round at offset 6 emits [1, 2, 2] from Stage 0 -> concatenated for Stage 1 at offset 4.
+    let current =
+        TensorPayload::from_f32(vec![1, 2, 2], &[5.0, 6.0, 7.0, 8.0]).with_sequence_offset(6);
+    let (stage1_offset, combined) = sync.prepare_stage_input(1, current).unwrap();
+    assert_eq!(stage1_offset, 4);
+    assert_eq!(combined.sequence_offset, 4);
+    assert_eq!(combined.shape, vec![1, 4, 2]);
+    assert_eq!(
+        combined.to_f32().unwrap(),
+        vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    );
+
+    sync.set_all_offsets(8);
+    assert!(!sync.has_pending_catchup());
+    assert_eq!(sync.stage_offsets, vec![8, 8]);
+}
+
+#[tokio::test]
+async fn test_synthetic_mock_drafter_never_proposes_multi_token_drafts_against_candle_worker() {
+    use crate::cli::{Config, NodeMode};
+    use crate::orchestrator::{EngineKind, Orchestrator};
+    use compute_plane::{CandleConfig, CandleSliceBackend, MockBackend};
+
+    let mut model_cfg = CandleConfig::tiny();
+    model_cfg.n_layers = 4;
+
+    let stage0 = CandleSliceBackend::from_tiny_config(model_cfg.clone(), 41).unwrap();
+    let stage1 = CandleSliceBackend::from_tiny_config(model_cfg, 41).unwrap();
+
+    let n0 = Orchestrator::start_with_engine(
+        Config {
+            mode: NodeMode::SwarmNode,
+            layers: Some((0, 2)),
+            listen_addr: "127.0.0.1:0".into(),
+            total_layers: Some(4),
+            probe_environment: false,
+            generate_tokens: 0,
+            ..Config::default()
+        },
+        Box::new(stage0),
+        EngineKind::Candle,
+    )
+    .await
+    .unwrap();
+
+    let n1 = Orchestrator::start_with_engine(
+        Config {
+            mode: NodeMode::SwarmNode,
+            layers: Some((2, 4)),
+            listen_addr: "127.0.0.1:0".into(),
+            bootstrap_peers: vec![format!("{}@{}", n0.peer_id(), n0.local_addr().unwrap())],
+            total_layers: Some(4),
+            probe_environment: false,
+            generate_tokens: 0,
+            ..Config::default()
+        },
+        Box::new(stage1),
+        EngineKind::Candle,
+    )
+    .await
+    .unwrap();
+
+    let client_node = Orchestrator::start(Config {
+        mode: NodeMode::Client,
+        listen_addr: "127.0.0.1:0".into(),
+        bootstrap_peers: vec![
+            format!("{}@{}", n0.peer_id(), n0.local_addr().unwrap()),
+            format!("{}@{}", n1.peer_id(), n1.local_addr().unwrap()),
+        ],
+        total_layers: Some(4),
+        probe_environment: false,
+        generate_tokens: 0,
+        ..Config::default()
+    })
+    .await
+    .unwrap();
+
+    let client = client_node.client_with(|c| {
+        c.draft_k = 6;
+        c.adaptive_draft = true;
+        c.specu_progressive = true;
+    });
+    let route = client
+        .wait_for_coverage(Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(route.len(), 2);
+    assert!(route[0].token_input);
+
+    let drafter = MockBackend::new();
+    assert!(drafter.is_synthetic_mock());
+    let report = client
+        .generate_pipeline(&route, SessionId(909), &[1, 2, 3, 4], 4, &drafter)
+        .await
+        .unwrap();
+    assert_eq!(report.drafted, report.rounds);
+    assert_eq!(report.tokens.len(), 4);
+
+    client_node.shutdown().await;
+    n1.shutdown().await;
+    n0.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_kv_control_evict_timeout_is_at_least_30s_and_recovers_slow_cpu_worker() {
+    use async_trait::async_trait;
+    use control_plane::{
+        ControlPlaneNetwork, LayerPlan, NetworkConfig, NetworkDiscovery, RequestHandler,
+        TransportConfig,
+    };
+    use protocol::{Ack, LayerRange, Message, PeerId, RpcErrorCode};
+
+    assert!(
+        CONTROL_KV_RPC_TIMEOUT >= Duration::from_secs(30),
+        "CONTROL_KV_RPC_TIMEOUT must be >= 30s to accommodate busy CPU workers"
+    );
+
+    struct SlowEvictHandler;
+    #[async_trait]
+    impl RequestHandler for SlowEvictHandler {
+        async fn handle(&self, _from: &PeerId, msg: Message) -> Message {
+            match msg {
+                Message::EvictCacheRequest(_) => {
+                    // Exceeds TransportConfig.request_timeout (80ms) to prove evict uses CONTROL_KV_RPC_TIMEOUT.
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    Message::Ack(Ack)
+                }
+                _ => Message::error(RpcErrorCode::Unsupported, "unsupported"),
+            }
+        }
+    }
+
+    struct NoopHandler;
+    #[async_trait]
+    impl RequestHandler for NoopHandler {
+        async fn handle(&self, _from: &PeerId, _msg: Message) -> Message {
+            Message::Ack(Ack)
+        }
+    }
+
+    let worker = ControlPlaneNetwork::start(
+        NetworkConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            plan: LayerPlan {
+                total_layers: 4,
+                layer_mem_mb: 16,
+                max_slice_layers: 4,
+                vocab_fingerprint: 1,
+            },
+            lan_discovery: false,
+            dns_seeds: Vec::new(),
+            transport: TransportConfig {
+                request_timeout: Duration::from_millis(80),
+                ..TransportConfig::default()
+            },
+            ..NetworkConfig::default()
+        },
+        Arc::new(SlowEvictHandler),
+    )
+    .await
+    .unwrap();
+    let mut client = ControlPlaneNetwork::start(
+        NetworkConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            plan: LayerPlan {
+                total_layers: 4,
+                layer_mem_mb: 16,
+                max_slice_layers: 4,
+                vocab_fingerprint: 1,
+            },
+            lan_discovery: false,
+            dns_seeds: Vec::new(),
+            transport: TransportConfig {
+                request_timeout: Duration::from_millis(80),
+                ..TransportConfig::default()
+            },
+            ..NetworkConfig::default()
+        },
+        Arc::new(NoopHandler),
+    )
+    .await
+    .unwrap();
+
+    client
+        .bootstrap(vec![format!(
+            "{}@{}",
+            worker.local_peer_id(),
+            worker.local_addr().unwrap()
+        )])
+        .await
+        .unwrap();
+
+    // Verify normal call_stage (80ms request_timeout) times out, while call_kv_control_stage succeeds!
+    let evict = Message::EvictCacheRequest(protocol::EvictCacheRequest {
+        session_id: SessionId(7),
+        before_offset: 0,
+    });
+    assert!(
+        call_stage(&client, None, worker.local_peer_id(), evict.clone())
+            .await
+            .is_err(),
+        "default short request_timeout should time out on slow CPU evict"
+    );
+    let reply = call_kv_control_stage(&client, None, worker.local_peer_id(), evict)
+        .await
+        .expect("call_kv_control_stage must wait >= 30s and succeed without failover");
+    assert!(matches!(reply, Message::Ack(_)));
+
+    let _ = LayerRange { start: 0, end: 4 };
+    client.shutdown().await;
+    worker.shutdown().await;
+}
+
+#[test]
+fn pipeline_timeouts_default_to_60s_chained_and_45s_single_stage_and_respect_stage_timeout() {
+    use super::pipeline::{resolve_chained_forward_timeout, resolve_single_stage_timeout};
+
+    let cfg = ClientConfig::default();
+    assert!(cfg.stage_timeout.is_none());
+    assert!(
+        resolve_chained_forward_timeout(&cfg, Duration::from_secs(5), 2) >= Duration::from_secs(60)
+    );
+    assert!(resolve_single_stage_timeout(&cfg, Duration::from_secs(5)) >= Duration::from_secs(45));
+
+    let custom = ClientConfig {
+        stage_timeout: Some(Duration::from_secs(90)),
+        ..ClientConfig::default()
+    };
+    assert_eq!(
+        resolve_chained_forward_timeout(&custom, Duration::from_secs(5), 2),
+        Duration::from_secs(90)
+    );
+    assert_eq!(
+        resolve_single_stage_timeout(&custom, Duration::from_secs(5)),
+        Duration::from_secs(90)
+    );
+}
+
+#[test]
+fn cpu_backed_pipeline_slices_256_token_prompt_into_64_token_chunks_while_gpu_retains_larger_chunks(
+) {
+    use super::pipeline::effective_prefill_chunk;
+    use latency_engine::AsyncPrefillScheduler;
+
+    let cfg = ClientConfig::default();
+
+    let mut cpu0 = stage("cpu-0", 0, 16);
+    cpu0.token_input = true;
+    cpu0.available_vram_mb = 0;
+    let mut cpu1 = stage("cpu-1", 16, 32);
+    cpu1.available_vram_mb = 0;
+
+    let cpu_chunk = effective_prefill_chunk(&cfg, &[cpu0.clone(), cpu1.clone()], 256);
+    assert_eq!(cpu_chunk, 64);
+    let cpu_plan = AsyncPrefillScheduler::new(cpu_chunk).plan_prefill_chunks(256);
+    assert_eq!(cpu_plan, vec![(0, 64), (64, 128), (128, 192), (192, 256)]);
+
+    let mut gpu0 = stage("gpu-0", 0, 16);
+    gpu0.token_input = true;
+    gpu0.available_vram_mb = 8192;
+    let mut gpu1 = stage("gpu-1", 16, 32);
+    gpu1.available_vram_mb = 8192;
+
+    let gpu_chunk = effective_prefill_chunk(&cfg, &[gpu0.clone(), gpu1], 256);
+    assert!((128..=256).contains(&gpu_chunk));
+    assert_eq!(
+        AsyncPrefillScheduler::new(gpu_chunk).plan_prefill_chunks(256),
+        vec![(0, 256)]
+    );
+
+    // Hybrid GPU + CPU pipeline still caps to 64-token chunks because CPU stage is in route.
+    assert_eq!(effective_prefill_chunk(&cfg, &[gpu0, cpu1], 256), 64);
+}
+
+#[tokio::test]
+async fn prefill_failure_with_zero_committed_tokens_allocates_fresh_session_without_evict() {
+    use async_trait::async_trait;
+    use control_plane::{
+        ControlPlaneNetwork, LayerPlan, NetworkConfig, NetworkDiscovery, RequestHandler,
+    };
+    use protocol::{Ack, ForwardResponse, Message, PeerId, RpcErrorCode, TensorPayload};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let evict_called = Arc::new(AtomicUsize::new(0));
+    let fail_first_prefill = Arc::new(AtomicBool::new(true));
+    let seen_sessions = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    struct PrefillRetryHandler {
+        evict_called: Arc<AtomicUsize>,
+        fail_first_prefill: Arc<AtomicBool>,
+        seen_sessions: Arc<std::sync::Mutex<Vec<u64>>>,
+    }
+
+    #[async_trait]
+    impl RequestHandler for PrefillRetryHandler {
+        async fn handle(&self, _from: &PeerId, msg: Message) -> Message {
+            match msg {
+                Message::EvictCacheRequest(_) => {
+                    self.evict_called.fetch_add(1, Ordering::SeqCst);
+                    Message::Ack(Ack)
+                }
+                Message::DiscoCommitRequest(_) => Message::Ack(Ack),
+                Message::ForwardRequest(req) => {
+                    self.seen_sessions.lock().unwrap().push(req.session_id.0);
+                    if self.fail_first_prefill.swap(false, Ordering::SeqCst) {
+                        return Message::error(RpcErrorCode::Internal, "busy CPU prefill");
+                    }
+                    let verif =
+                        req.verify_draft_tokens
+                            .as_ref()
+                            .map(|d| protocol::VerificationResult {
+                                accepted_count: d.len() as u32,
+                                batch_size: d.len() as u32,
+                                correction_token: Some(77),
+                                output_activations: None,
+                            });
+                    Message::ForwardResponse(ForwardResponse {
+                        session_id: req.session_id,
+                        sequence_offset: req.sequence_offset,
+                        layer_range: req.layer_range,
+                        activations: TensorPayload::from_f32(vec![1, 1, 4], &[0.0; 4]),
+                        compute_micros: 10,
+                        verification: verif,
+                        early_exit: None,
+                        stage_kv_stored_bytes: 0,
+                        stage_kv_fp16_bytes: 0,
+                    })
+                }
+                _ => Message::error(RpcErrorCode::Unsupported, "unsupported"),
+            }
+        }
+    }
+
+    struct NoopHandler;
+    #[async_trait]
+    impl RequestHandler for NoopHandler {
+        async fn handle(&self, _from: &PeerId, _msg: Message) -> Message {
+            Message::Ack(Ack)
+        }
+    }
+
+    let net_cfg = || NetworkConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        plan: LayerPlan {
+            total_layers: 8,
+            layer_mem_mb: 16,
+            max_slice_layers: 8,
+            vocab_fingerprint: 1,
+        },
+        lan_discovery: false,
+        dns_seeds: Vec::new(),
+        ..NetworkConfig::default()
+    };
+
+    let worker = ControlPlaneNetwork::start(
+        net_cfg(),
+        Arc::new(PrefillRetryHandler {
+            evict_called: evict_called.clone(),
+            fail_first_prefill,
+            seen_sessions: seen_sessions.clone(),
+        }),
+    )
+    .await
+    .unwrap();
+    let mut client_net = ControlPlaneNetwork::start(net_cfg(), Arc::new(NoopHandler))
+        .await
+        .unwrap();
+    client_net
+        .bootstrap(vec![format!(
+            "{}@{}",
+            worker.local_peer_id(),
+            worker.local_addr().unwrap()
+        )])
+        .await
+        .unwrap();
+
+    let mut w_cap = stage(worker.local_peer_id(), 0, 8);
+    w_cap.total_layers = Some(8);
+    w_cap.vocab_fingerprint = 1;
+    w_cap.listen_addr = worker.local_addr().unwrap().to_string();
+    client_net
+        .registry()
+        .register(
+            worker.local_peer_id(),
+            protocol::PeerRegister {
+                admission: None,
+                capability: w_cap.clone(),
+                role: protocol::NodeRole::ComputeWorker,
+                load: protocol::LoadMetrics::default(),
+                knowledge: None,
+                kv_prefix_bloom: Vec::new(),
+                kv_block_tokens: 0,
+            },
+        )
+        .unwrap();
+
+    let client = SwarmClient::new(
+        client_net.clone(),
+        ClientConfig {
+            total_layers: 8,
+            hidden_dim: 4,
+            draft_k: 1,
+            quantize: false,
+            direct_chaining: false,
+            fused_verify: true,
+            ..ClientConfig::default()
+        },
+        None,
+    );
+    let report = client
+        .generate_pipeline(
+            &[w_cap],
+            SessionId(100),
+            &[10, 11, 12],
+            1,
+            &compute_plane::MockBackend::new(),
+        )
+        .await
+        .expect("retry after zero-commit prefill failure should succeed");
+    assert_eq!(report.tokens.len(), 1);
+    assert_eq!(evict_called.load(Ordering::SeqCst), 0);
+    let sessions = seen_sessions.lock().unwrap().clone();
+    assert!(sessions.len() >= 2 && sessions[0] == 100 && sessions[1] != 100);
+
+    client_net.shutdown().await;
+    worker.shutdown().await;
+}

@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Harmony Sovereign Console</title>
+  <style>
+    :root {
+      --bg: #0b0f14;
+      --panel: #11161d;
+      --card: #161d26;
+      --ink: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #10b981;
+      --accent-2: #06b6d4;
+      --stroke: #1e293b;
+    }
+  </style>
+  <link rel="stylesheet" href="/assets/shared/theme.css" />
+  <link rel="stylesheet" href="/assets/chat/chat.css" />
+</head>
+<body class="chat-page chat-body"
+      data-storage-key="harmony.console.sessions.v1"
+      data-persist-engine="localStorage"
+      data-rag-endpoint="/v1/rag/documents"
+      data-empty-rag-label="0 matching knowledge chunks"
+      data-telemetry-metrics="TTFT">
+  <section class="shell">
+    <header>
+      <div class="header-top">
+        <button type="button" class="btn-ghost sidebar-toggle-btn" id="sidebar-toggle-btn" aria-label="Toggle conversation history" aria-controls="chat-sidebar" aria-expanded="true">History</button>
+        <h1>Harmony Sovereign Console</h1>
+        <div class="header-actions">
+          <button type="button" class="btn-ghost" id="chat-token-btn">API Token</button>
+          <a class="nav-link" href="/dashboard">Telemetry Dashboard</a>
+        </div>
+      </div>
+      <div class="meta">
+        <span class="badge" id="model">model: loading...</span>
+        <span class="badge" id="peers">peers: -</span>
+        <span class="badge" id="layers">layers: -</span>
+        <span class="badge badge-tq" id="kv-badge">KV: TurboQuant</span>
+      </div>
+    </header>
+    <div class="console-layout">
+      <div class="sidebar-backdrop" id="sidebar-backdrop" hidden></div>
+      <aside class="chat-sidebar" id="chat-sidebar" aria-label="Conversation History">
+        <div class="sidebar-header">
+          <button type="button" class="btn-primary sidebar-new-chat-btn" id="new-chat-btn">+ New Chat</button>
+          <div class="sidebar-controls">
+            <label class="ephemeral-toggle" for="ephemeral-mode-toggle">
+              <input type="checkbox" id="ephemeral-mode-toggle" />
+              <span>Ephemeral Mode (No Disk History)</span>
+            </label>
+            <button type="button" class="btn-ghost sidebar-clear-btn" id="clear-history-btn">Clear All History</button>
+            <div class="clear-history-confirm" id="clear-history-confirm" hidden>
+              <span>Delete all saved chats from storage?</span>
+              <div class="clear-history-confirm-actions">
+                <button type="button" class="btn-danger-sm" id="clear-history-confirm-btn">Confirm</button>
+                <button type="button" class="btn-ghost-sm" id="clear-history-cancel-btn">Cancel</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="session-list" id="session-list" role="list" aria-label="Saved conversations"></div>
+      </aside>
+      <main class="chat-main">
+        <div class="toolbar">
+          <div class="toolbar-left">
+            <div class="mode-switch" role="tablist" aria-label="Query Mode">
+              <button type="button" class="mode-btn active" data-mode="chat">Chat</button>
+              <button type="button" class="mode-btn" data-mode="rag">Federated RAG</button>
+              <button type="button" class="mode-btn" data-mode="research">Deep Research</button>
+            </div>
+            <button type="button" class="btn-ghost" id="attach-context-btn">Attach Context</button>
+          </div>
+          <div class="toolbar-right">
+            <span class="compaction-pill" id="compaction-pill" hidden></span>
+            <span class="budget-pill" id="context-budget-pill">~0 / 1500 tok · 0 deduplicated</span>
+            <span class="meta" id="mode-hint">Streaming speculative chat via /v1/chat/completions</span>
+          </div>
+        </div>
+
+        <section class="context-drawer" id="context-drawer" hidden>
+          <div class="context-dropzone" id="context-dropzone" tabindex="0" role="button" aria-label="Upload documents or paste screenshots">
+            <span>Drop PDF, Markdown, CSV, JSON, code, or image/audio files here — or click to browse, or press Ctrl+V to upload clipboard images</span>
+            <div class="context-actions">
+              <button type="button" class="btn-ghost" id="paste-snippet-btn">Paste Snippet</button>
+            </div>
+            <input id="context-file-input" type="file" multiple hidden />
+          </div>
+          <div class="doc-pills" id="context-doc-pills"></div>
+          <div class="meta" id="context-upload-status"></div>
+        </section>
+
+        <div class="messages" id="messages"></div>
+
+        <div class="chat-attachment-chips" id="chat-attachment-chips" aria-label="Chat attachments" hidden></div>
+
+        <form id="chat-form">
+          <textarea id="prompt" placeholder="Ask the swarm... (Enter to send, Shift+Enter for newline, Ctrl+V image to ingest)"></textarea>
+          <div class="actions">
+            <button id="stop-btn" class="btn-stop" type="button" data-abort-controller="AbortController">Stop</button>
+            <button id="send" class="btn-primary" type="submit">Send</button>
+          </div>
+        </form>
+      </main>
+    </div>
+  </section>
+
+  <div class="modal-backdrop" id="snippet-modal" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="snippet-modal-title">
+      <h2 id="snippet-modal-title">Paste Knowledge Snippet</h2>
+      <input id="snippet-filename" type="text" placeholder="Filename (e.g. architecture-notes.md)" />
+      <textarea id="snippet-content" rows="7" placeholder="Paste text, Markdown, JSON, CSV, or code snippet..."></textarea>
+      <input id="snippet-tags" type="text" placeholder="Optional comma-separated tags (e.g. runbook, quic)" />
+      <div class="modal-actions">
+        <button type="button" class="btn-ghost" id="snippet-cancel">Cancel</button>
+        <button type="button" class="btn-primary" id="snippet-submit">Ingest Snippet</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop chat-auth-overlay" id="chat-auth-overlay" hidden aria-hidden="true">
+    <section class="modal-card chat-auth-banner chat-auth-modal" id="chat-auth-banner" role="dialog" aria-modal="true" aria-labelledby="chat-auth-title" hidden>
+      <div class="chat-auth-copy">
+        <h2 id="chat-auth-title">API Token Required</h2>
+        <span class="meta" id="chat-auth-message">Enter your gateway API token (HARMONY_API_KEY) to unlock chat, RAG, and research.</span>
+      </div>
+      <div class="chat-auth-controls">
+        <input
+          id="chat-token-input"
+          type="password"
+          autocomplete="one-time-code"
+          spellcheck="false"
+          data-1p-ignore
+          data-lpignore="true"
+          data-bwignore
+          placeholder="Paste Bearer token (HARMONY_API_KEY)"
+        />
+        <button type="button" class="btn-ghost" id="chat-token-toggle-vis" aria-label="Show token" aria-pressed="false">Show</button>
+        <button type="button" class="btn-ghost" id="chat-token-clear">Clear</button>
+      </div>
+      <div id="chat-token-error" class="chat-token-error" role="alert" hidden></div>
+      <div class="modal-actions">
+        <button type="button" class="btn-ghost" id="chat-token-dismiss" aria-label="Cancel token entry" hidden disabled>Cancel</button>
+        <button type="button" class="btn-primary" id="chat-token-save">Save Token</button>
+      </div>
+    </section>
+  </div>
+
+  <script defer src="/assets/chat.js"></script>
+</body>
+</html>

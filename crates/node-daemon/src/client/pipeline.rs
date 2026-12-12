@@ -1,0 +1,1495 @@
+//! Tensor-slice pipeline speculative-decoding driver: direct stage chaining,
+//! wavefront prefill, fused or decoupled verification, shadow audits, and
+//! sub-1.5s churn failover with KV replay.
+
+use super::early_exit_sync::SkippedLayerKvBuffer;
+use super::{
+    call_kv_control_stage, call_stage, call_stage_within, short, ClientConfig, CommitHook,
+    FailoverEvent, GenerationReport, SwarmClient, Tally,
+};
+use crate::audit::{self, AuditEnv, AuditFault, AuditLane, AuditSampler, StageTrace};
+use anyhow::{anyhow, bail, Context, Result};
+use compute_plane::{ProgressiveSpeculationPolicy, SpeculationContext, SpeculationPolicy};
+use latency_engine::{AdaptiveDraftController, AsyncPrefillScheduler, SpeculativeCoordinator};
+use protocol::{
+    DataType, DiscoCommitRequest, DraftGenerator, DraftId, EarlyExitDecision, EvictCacheRequest,
+    ForwardRequest, LayerRange, Message, PeerCapability, PeerId, PipelineHop, SequenceOffset,
+    SessionId, SpeculativeBatch, TensorPayload, VerificationResult, VerifyBatchRequest,
+};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use tokio::task::JoinSet;
+use tracing::{debug, warn};
+
+const DEFAULT_CHAINED_STAGE_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_SINGLE_STAGE_TIMEOUT: Duration = Duration::from_secs(45);
+const CPU_PREFILL_CHUNK_TOKENS: usize = 64;
+
+static RECOVERY_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Resolve the chained forward timeout (CPU-safe 60s default, configurable via `--stage-timeout-secs`).
+pub(super) fn resolve_chained_forward_timeout(
+    cfg: &ClientConfig,
+    transport_timeout: Duration,
+    route_len: usize,
+) -> Duration {
+    match cfg.stage_timeout {
+        Some(explicit) => explicit,
+        None => DEFAULT_CHAINED_STAGE_TIMEOUT
+            .max(transport_timeout.saturating_mul(u32::try_from(route_len.max(1)).unwrap_or(1))),
+    }
+}
+
+/// Resolve the non-chained single-stage forward / wavefront prefill timeout (45s default, configurable via `--stage-timeout-secs`).
+pub(super) fn resolve_single_stage_timeout(
+    cfg: &ClientConfig,
+    transport_timeout: Duration,
+) -> Duration {
+    match cfg.stage_timeout {
+        Some(explicit) => explicit,
+        None => DEFAULT_SINGLE_STAGE_TIMEOUT.max(transport_timeout),
+    }
+}
+
+/// Choose prefill chunk size dynamically: `64` tokens for `>= 256`-token prompts when any real stage
+/// runs on CPU (so large RAG contexts never stall a single hop), and `128..=256` when GPU-backed.
+pub(super) fn effective_prefill_chunk(
+    cfg: &ClientConfig,
+    route: &[PeerCapability],
+    prompt_len: usize,
+) -> usize {
+    if cfg.prefill_chunk != 256 {
+        return cfg.prefill_chunk.max(1);
+    }
+    let has_cpu_candle_stage = route.first().is_some_and(|s| s.token_input)
+        && route.iter().any(|s| s.available_vram_mb == 0);
+    if has_cpu_candle_stage && prompt_len >= 256 {
+        CPU_PREFILL_CHUNK_TOKENS
+    } else {
+        cfg.prefill_chunk.clamp(128, 256)
+    }
+}
+
+fn next_recovery_session_id(previous: SessionId) -> SessionId {
+    let seq = RECOVERY_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+    let candidate = previous.0 ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x517C_C1B7_2722_0A95;
+    if candidate == previous.0 {
+        SessionId(previous.0.wrapping_add(1))
+    } else {
+        SessionId(candidate)
+    }
+}
+
+/// Result of running activations through every stage.
+pub(super) struct PipelineOut {
+    pub(super) activations: TensorPayload,
+    /// Set when the terminal stage verified drafts in the same call.
+    pub(super) verification: Option<VerificationResult>,
+    /// Set when a non-terminal stage exited early with a high-confidence token decision.
+    pub(super) early_exit: Option<EarlyExitDecision>,
+    /// Index of the stage in `route` that exited early.
+    pub(super) exited_stage: Option<usize>,
+}
+
+/// A failure being recovered from; completed once the new route is primed.
+pub(super) struct PendingFailover {
+    started: Instant,
+    failed: Vec<PeerId>,
+    replacements: Vec<PeerId>,
+    cause: String,
+}
+
+/// Why a pipeline step failed.
+pub(super) enum StepError {
+    /// A stage, link or verifier misbehaved: recover and carry on.
+    Stage(anyhow::Error),
+    /// The local draft model failed; no peer can fix that.
+    Fatal(anyhow::Error),
+}
+
+/// Everything a pipeline generation mutates, so one step can be retried.
+pub(super) struct PipelineRun {
+    session: SessionId,
+    route: Vec<PeerCapability>,
+    chain: bool,
+    /// Prompt plus committed tokens; the last one is the uncached `p`-th.
+    context: Vec<u32>,
+    /// Prefix tokens already present in the stage KV cache for this session.
+    cached_prefix_tokens: usize,
+    /// Stage caches hold exactly `context.len() - 1` tokens.
+    synced: bool,
+    /// Stage caches may hold stale state and must be emptied before replay.
+    needs_reset: bool,
+    recoveries: u32,
+    pending: Option<PendingFailover>,
+    coordinator: SpeculativeCoordinator,
+    draft_ctrl: AdaptiveDraftController,
+    speculation_policy: ProgressiveSpeculationPolicy,
+    round_index: u32,
+    sampler: AuditSampler,
+    lane: AuditLane,
+    early_exit_sync: SkippedLayerKvBuffer,
+    tally: Tally,
+    hit_stop: bool,
+    run: super::RunState,
+}
+
+pub(super) fn penalty_tail(context: &[u32], penalty: f32) -> Vec<u32> {
+    if !penalty.is_finite() || penalty <= 0.0 || (penalty - 1.0).abs() <= 1e-6 {
+        return Vec::new();
+    }
+    const MAX_PENALTY_WINDOW: usize = 256;
+    let start = context.len().saturating_sub(MAX_PENALTY_WINDOW);
+    context[start..].to_vec()
+}
+
+fn verification_context_tail(
+    context: &[u32],
+    penalty: f32,
+    has_grammar: bool,
+    prompt_token_len: u32,
+) -> Vec<u32> {
+    if !has_grammar {
+        return penalty_tail(context, penalty);
+    }
+    let gen_len = context.len().saturating_sub(prompt_token_len as usize);
+    let use_penalty = penalty.is_finite() && penalty > 0.0 && (penalty - 1.0).abs() > 1e-6;
+    let win = if use_penalty {
+        256.max(gen_len)
+    } else {
+        gen_len
+    };
+    context[context.len().saturating_sub(win)..].to_vec()
+}
+
+/// A route must be contiguous, start at 0 and end at `total_layers`.
+pub(super) fn verify_route(route: &[PeerCapability], total_layers: u16) -> Result<()> {
+    let mut next = 0u16;
+    for stage in route {
+        let LayerRange { start, end } = stage.layer_range;
+        if start != next {
+            bail!("route is not contiguous: expected a stage starting at layer {next}, got {start}..{end}");
+        }
+        next = end;
+    }
+    if next != total_layers {
+        bail!("route ends at layer {next}, model has {total_layers}");
+    }
+    Ok(())
+}
+
+impl SwarmClient {
+    /// Send activations through every stage: one hop at a time via this node
+    /// (`chained == false`, also what audits need), or in a single call that
+    /// the stages relay to each other. With `verify`, the terminal stage also
+    /// checks those draft tokens and answers with a [`VerificationResult`].
+    #[allow(clippy::too_many_arguments)]
+    async fn run_pipeline(
+        &self,
+        route: &[PeerCapability],
+        session: SessionId,
+        offset: u32,
+        activations: TensorPayload,
+        tally: &mut Tally,
+        chained: bool,
+        mut trace: Option<&mut Vec<StageTrace>>,
+        verify: Option<&[u32]>,
+        discard: bool,
+        repetition_penalty: f32,
+        penalty_tokens: &[u32],
+        draft_id: Option<DraftId>,
+        draft_probs: &[f32],
+        early_exit_sync: Option<&SkippedLayerKvBuffer>,
+        early_exit_threshold: f32,
+    ) -> Result<PipelineOut> {
+        let can_chain = chained
+            && route.len() > 1
+            && !early_exit_sync.is_some_and(SkippedLayerKvBuffer::has_pending_catchup);
+        if can_chain {
+            return self
+                .run_chained(
+                    route,
+                    session,
+                    offset,
+                    activations,
+                    tally,
+                    verify,
+                    discard,
+                    repetition_penalty,
+                    penalty_tokens,
+                    draft_id,
+                    draft_probs,
+                    early_exit_threshold,
+                )
+                .await;
+        }
+        let mut activations = activations;
+        let mut verification = None;
+        for (i, stage) in route.iter().enumerate() {
+            let (stage_offset, stage_input) = if let Some(sync) = early_exit_sync {
+                let (off, prepared) = sync.prepare_stage_input(i, activations)?;
+                let prepared =
+                    if off < offset && self.cfg.quantize && prepared.dtype == DataType::Fp32 {
+                        let quantizer = self.input.quantizer.clone();
+                        let rtt_ms = self.net.effective_wan_rtt_ms(&stage.peer_id);
+                        tokio::task::spawn_blocking(move || {
+                            quantizer.quantize_adaptive(&prepared, rtt_ms)
+                        })
+                        .await
+                        .context("quantize catch-up task panicked")??
+                    } else {
+                        prepared
+                    };
+                (off, prepared)
+            } else {
+                (offset, activations)
+            };
+            let remote = self.is_remote(&stage.peer_id);
+            if remote {
+                tally.add(&stage_input);
+            }
+            let input = trace.is_some().then(|| stage_input.clone());
+            let is_last = i + 1 == route.len();
+            let verify_here = is_last.then(|| verify.map(<[u32]>::to_vec)).flatten();
+            let rep_pen = if verify_here.is_some() {
+                repetition_penalty
+            } else {
+                1.0
+            };
+            let pen_toks = if verify_here.is_some()
+                && ((rep_pen - 1.0).abs() > 1e-6 || self.cfg.grammar.is_some())
+            {
+                penalty_tokens.to_vec()
+            } else {
+                Vec::new()
+            };
+            let req_wire_dtype = self.effective_request_wire_dtype(route);
+            let request = Message::ForwardRequest(ForwardRequest {
+                session_id: session,
+                sequence_offset: SequenceOffset(stage_offset),
+                layer_range: stage.layer_range,
+                activations: stage_input,
+                remaining_hops: Vec::new(),
+                verify_draft_tokens: verify_here.clone(),
+                discard_output: discard && is_last,
+                repetition_penalty: rep_pen,
+                penalty_tokens: pen_toks.clone(),
+                draft_id,
+                draft_probs: if is_last && verify_here.is_some() {
+                    draft_probs.to_vec()
+                } else {
+                    Vec::new()
+                },
+                adapter_id: self.cfg.adapter_id.clone(),
+                early_exit_threshold,
+                grammar: if is_last && verify_here.is_some() {
+                    self.cfg.grammar.clone()
+                } else {
+                    None
+                },
+                prompt_token_len: self.cfg.prompt_token_len,
+                wire_dtype: req_wire_dtype,
+            });
+            let stage_timeout =
+                resolve_single_stage_timeout(&self.cfg, self.net.transport().request_timeout());
+            let reply = call_stage_within(
+                &self.net,
+                self.local.as_ref(),
+                &stage.peer_id,
+                request,
+                stage_timeout,
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "forward through layers {:?} on {}",
+                    stage.layer_range,
+                    short(&stage.peer_id)
+                )
+            })?;
+            let Message::ForwardResponse(resp) = reply else {
+                bail!(
+                    "stage {} answered a forward with {:?}",
+                    short(&stage.peer_id),
+                    reply.message_type()
+                );
+            };
+            self.net.registry().record_stage_forward(&stage.peer_id, 1);
+            if resp.stage_kv_fp16_bytes > 0 || resp.stage_kv_stored_bytes > 0 {
+                self.net.registry().record_gateway_kv_snapshot(
+                    resp.stage_kv_stored_bytes,
+                    resp.stage_kv_fp16_bytes,
+                );
+            }
+            if remote {
+                tally.add(&resp.activations);
+            }
+            if let Some(decision) = resp.early_exit {
+                return Ok(PipelineOut {
+                    activations: resp.activations,
+                    verification: None,
+                    early_exit: Some(decision),
+                    exited_stage: Some(i),
+                });
+            }
+            if verify_here.is_some() && resp.verification.is_none() {
+                bail!(
+                    "stage {} did not verify the drafts it was sent",
+                    short(&stage.peer_id)
+                );
+            }
+            if let (Some(trace), Some(input)) = (trace.as_deref_mut(), input) {
+                trace.push(StageTrace {
+                    peer: stage.peer_id.clone(),
+                    range: stage.layer_range,
+                    input,
+                    output: resp.activations.clone(),
+                    verify_tokens: verify_here,
+                    verification: resp.verification.clone(),
+                    repetition_penalty: rep_pen,
+                    penalty_tokens: pen_toks,
+                });
+            }
+            verification = resp.verification;
+            activations = resp.activations;
+        }
+        Ok(PipelineOut {
+            activations,
+            verification,
+            early_exit: None,
+            exited_stage: None,
+        })
+    }
+
+    /// One call to the first stage; every stage forwards to the next and the
+    /// last one's response comes back along the same path.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_chained(
+        &self,
+        route: &[PeerCapability],
+        session: SessionId,
+        offset: u32,
+        activations: TensorPayload,
+        tally: &mut Tally,
+        verify: Option<&[u32]>,
+        discard: bool,
+        repetition_penalty: f32,
+        penalty_tokens: &[u32],
+        draft_id: Option<DraftId>,
+        draft_probs: &[f32],
+        early_exit_threshold: f32,
+    ) -> Result<PipelineOut> {
+        let first = &route[0];
+        let hops: Vec<PipelineHop> = route[1..]
+            .iter()
+            .map(|s| PipelineHop {
+                peer_id: s.peer_id.clone(),
+                listen_addr: s.listen_addr.clone(),
+                layer_range: s.layer_range,
+            })
+            .collect();
+        let remote = self.is_remote(&first.peer_id);
+        if remote {
+            tally.add(&activations);
+        }
+        let rep_pen = if verify.is_some() {
+            repetition_penalty
+        } else {
+            1.0
+        };
+        let pen_toks =
+            if verify.is_some() && ((rep_pen - 1.0).abs() > 1e-6 || self.cfg.grammar.is_some()) {
+                penalty_tokens.to_vec()
+            } else {
+                Vec::new()
+            };
+        let req_wire_dtype = self.effective_request_wire_dtype(route);
+        let request = Message::ForwardRequest(ForwardRequest {
+            session_id: session,
+            sequence_offset: SequenceOffset(offset),
+            layer_range: first.layer_range,
+            activations,
+            remaining_hops: hops,
+            verify_draft_tokens: verify.map(<[u32]>::to_vec),
+            discard_output: discard,
+            repetition_penalty: rep_pen,
+            penalty_tokens: pen_toks,
+            draft_id,
+            draft_probs: if verify.is_some() {
+                draft_probs.to_vec()
+            } else {
+                Vec::new()
+            },
+            adapter_id: self.cfg.adapter_id.clone(),
+            early_exit_threshold,
+            grammar: if verify.is_some() {
+                self.cfg.grammar.clone()
+            } else {
+                None
+            },
+            prompt_token_len: self.cfg.prompt_token_len,
+            wire_dtype: req_wire_dtype,
+        });
+        // The nested exchange crosses every stage, so it gets a hop budget each.
+        let timeout = resolve_chained_forward_timeout(
+            &self.cfg,
+            self.net.transport().request_timeout(),
+            route.len(),
+        );
+        let reply = call_stage_within(
+            &self.net,
+            self.local.as_ref(),
+            &first.peer_id,
+            request,
+            timeout,
+        )
+        .await
+        .with_context(|| format!("chained forward starting at {}", short(&first.peer_id)))?;
+        let Message::ForwardResponse(resp) = reply else {
+            bail!("chained forward answered with {:?}", reply.message_type());
+        };
+        for stage in route {
+            self.net.registry().record_stage_forward(&stage.peer_id, 1);
+        }
+        if resp.stage_kv_fp16_bytes > 0 || resp.stage_kv_stored_bytes > 0 {
+            self.net
+                .registry()
+                .record_gateway_kv_snapshot(resp.stage_kv_stored_bytes, resp.stage_kv_fp16_bytes);
+        }
+        if remote {
+            tally.add(&resp.activations);
+        }
+        if let Some(decision) = resp.early_exit {
+            let exited_stage = route.iter().position(|s| s.layer_range == resp.layer_range);
+            return Ok(PipelineOut {
+                activations: resp.activations,
+                verification: None,
+                early_exit: Some(decision),
+                exited_stage,
+            });
+        }
+        if verify.is_some() && resp.verification.is_none() {
+            bail!("the terminal stage did not verify the drafts it was sent");
+        }
+        Ok(PipelineOut {
+            activations: resp.activations,
+            verification: resp.verification,
+            early_exit: None,
+            exited_stage: None,
+        })
+    }
+
+    /// Roll every stage's KV cache back to `to_len` tokens (0 forgets the session).
+    async fn rollback(
+        &self,
+        route: &[PeerCapability],
+        session: SessionId,
+        to_len: u32,
+    ) -> Result<()> {
+        let mut evictions = JoinSet::new();
+        for stage in route {
+            let (net, local, peer) = (self.net.clone(), self.local.clone(), stage.peer_id.clone());
+            evictions.spawn(async move {
+                let evict = Message::EvictCacheRequest(EvictCacheRequest {
+                    session_id: session,
+                    before_offset: to_len,
+                });
+                call_kv_control_stage(&net, local.as_ref(), &peer, evict)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| anyhow!("evict on {}: {e}", short(&peer)))
+            });
+        }
+        while let Some(done) = evictions.join_next().await {
+            done.context("evict task panicked")??;
+        }
+        Ok(())
+    }
+
+    /// Idempotently settle every stage's KV cache length for `(session, draft_id)`.
+    async fn commit_disco_kv(
+        &self,
+        route: &[PeerCapability],
+        session: SessionId,
+        draft_id: DraftId,
+        committed_kv_len: u32,
+    ) -> Result<()> {
+        let mut commits = JoinSet::new();
+        for stage in route {
+            let (net, local, peer) = (self.net.clone(), self.local.clone(), stage.peer_id.clone());
+            commits.spawn(async move {
+                let commit = Message::DiscoCommitRequest(DiscoCommitRequest {
+                    session_id: session,
+                    draft_id,
+                    committed_kv_len,
+                });
+                call_stage(&net, local.as_ref(), &peer, commit)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| anyhow!("disco commit on {}: {e}", short(&peer)))
+            });
+        }
+        while let Some(done) = commits.join_next().await {
+            done.context("disco commit task panicked")??;
+        }
+        Ok(())
+    }
+    /// Feed `tokens` through the route as chunked prefill starting at offset 0.
+    /// When relaying unchained across multiple stages with multiple chunks, overlaps
+    /// micro-batches in wavefront order (`Stage s` handles `B+1` while `Stage s+1`
+    /// handles `B`).
+    async fn prefill(
+        &self,
+        route: &[PeerCapability],
+        session: SessionId,
+        tokens: &[u32],
+        prefix_offset: u32,
+        chained: bool,
+        tally: &mut Tally,
+    ) -> Result<(u32, u32)> {
+        let chunk_size = effective_prefill_chunk(&self.cfg, route, tokens.len());
+        let stage_timeout =
+            resolve_single_stage_timeout(&self.cfg, self.net.transport().request_timeout());
+        let scheduler = AsyncPrefillScheduler::new(chunk_size);
+        let chunk_ranges = scheduler.plan_prefill_chunks(tokens.len());
+        let token_input = route.first().is_some_and(|s| s.token_input);
+        let rtt_ms = self.first_hop_rtt_ms(route);
+
+        if !chained && route.len() > 1 && chunk_ranges.len() > 1 {
+            let num_chunks = chunk_ranges.len();
+            let mut stage_inputs: Vec<Option<TensorPayload>> = vec![None; num_chunks];
+            for (c_idx, &(start, end)) in chunk_ranges.iter().enumerate() {
+                let offset = prefix_offset
+                    .checked_add(u32::try_from(start).context("prompt too long")?)
+                    .ok_or_else(|| anyhow!("prompt too long"))?;
+                stage_inputs[c_idx] = Some(
+                    self.input
+                        .build_for_rtt(token_input, &tokens[start..end], offset, rtt_ms)
+                        .await?,
+                );
+            }
+
+            let wavefront = scheduler.plan_wavefront_steps(tokens.len(), route.len());
+            for step_ops in wavefront {
+                let mut tasks: JoinSet<Result<(usize, usize, Option<TensorPayload>)>> =
+                    JoinSet::new();
+                for op in step_ops {
+                    let stage = &route[op.stage_idx];
+                    let acts = stage_inputs[op.chunk_idx]
+                        .take()
+                        .ok_or_else(|| anyhow!("missing activation for chunk {}", op.chunk_idx))?;
+                    if self.is_remote(&stage.peer_id) {
+                        tally.add(&acts);
+                    }
+                    let offset = prefix_offset
+                        .checked_add(u32::try_from(op.start).context("prompt too long")?)
+                        .ok_or_else(|| anyhow!("prompt too long"))?;
+                    let is_terminal = op.stage_idx + 1 == route.len();
+                    let req_wire_dtype = self.effective_request_wire_dtype(route);
+                    let req = Message::ForwardRequest(ForwardRequest {
+                        session_id: session,
+                        sequence_offset: SequenceOffset(offset),
+                        layer_range: stage.layer_range,
+                        activations: acts,
+                        remaining_hops: Vec::new(),
+                        verify_draft_tokens: None,
+                        discard_output: is_terminal,
+                        repetition_penalty: 1.0,
+                        penalty_tokens: Vec::new(),
+                        draft_id: None,
+                        draft_probs: Vec::new(),
+                        adapter_id: self.cfg.adapter_id.clone(),
+                        early_exit_threshold: 1.0,
+                        grammar: None,
+                        prompt_token_len: 0,
+                        wire_dtype: req_wire_dtype,
+                    });
+                    let (net, local, peer, range) = (
+                        self.net.clone(),
+                        self.local.clone(),
+                        stage.peer_id.clone(),
+                        stage.layer_range,
+                    );
+                    let remote = self.is_remote(&peer);
+                    tasks.spawn(async move {
+                        let reply =
+                            call_stage_within(&net, local.as_ref(), &peer, req, stage_timeout)
+                                .await
+                                .with_context(|| {
+                                    format!(
+                                        "wavefront prefill chunk {}..{} through layers {:?} on {}",
+                                        op.start,
+                                        op.end,
+                                        range,
+                                        short(&peer)
+                                    )
+                                })?;
+                        let Message::ForwardResponse(resp) = reply else {
+                            bail!(
+                                "stage {} answered prefill with {:?}",
+                                short(&peer),
+                                reply.message_type()
+                            );
+                        };
+                        net.registry().record_stage_forward(&peer, 1);
+                        Ok((
+                            op.chunk_idx,
+                            usize::from(remote),
+                            (!is_terminal).then_some(resp.activations),
+                        ))
+                    });
+                }
+
+                while let Some(done) = tasks.join_next().await {
+                    let (chunk_idx, was_remote, next_acts) =
+                        done.context("prefill task panicked")??;
+                    if let Some(acts) = next_acts {
+                        if was_remote != 0 {
+                            tally.add(&acts);
+                        }
+                        stage_inputs[chunk_idx] = Some(acts);
+                    }
+                }
+            }
+            return Ok((num_chunks as u32, 0));
+        }
+        let (mut chunks, mut chained_chunks) = (0, 0);
+        // Stages need their cache offset to match, so chunks run in order.
+        for (start, end) in chunk_ranges {
+            let offset = prefix_offset
+                .checked_add(u32::try_from(start).context("prompt too long")?)
+                .ok_or_else(|| anyhow!("prompt too long"))?;
+            let acts = self
+                .input
+                .build_for_rtt(token_input, &tokens[start..end], offset, rtt_ms)
+                .await?;
+            // Prefill output is never used, so the terminal stage need not send it.
+            self.run_pipeline(
+                route,
+                session,
+                offset,
+                acts,
+                tally,
+                chained,
+                None,
+                None,
+                true,
+                1.0,
+                &[],
+                None,
+                &[],
+                None,
+                1.0,
+            )
+            .await
+            .with_context(|| format!("prefill chunk {start}..{end}"))?;
+            chunks += 1;
+            if chained && route.len() > 1 {
+                chained_chunks += 1;
+            }
+        }
+        Ok((chunks, chained_chunks))
+    }
+
+    fn audit_env<'a>(&'a self, route: &[PeerCapability]) -> AuditEnv<'a> {
+        AuditEnv {
+            net: &self.net,
+            local: self.local.as_ref(),
+            input: &self.input,
+            token_input: route.first().is_some_and(|s| s.token_input),
+            prefill_chunk: self.cfg.prefill_chunk,
+        }
+    }
+
+    /// Stages of the current route that have a warm standby.
+    fn standby_stages(&self) -> usize {
+        let Ok(total_layers) = self.total_layers() else {
+            return 0;
+        };
+        self.net
+            .route_with_backups(total_layers)
+            .map(|stages| stages.iter().filter(|s| !s.backups.is_empty()).count())
+            .unwrap_or(0)
+    }
+
+    /// Speculative decoding through a tensor-slice pipeline, surviving the
+    /// loss of stage peers (see the module docs).
+    pub async fn generate_pipeline(
+        &self,
+        route: &[PeerCapability],
+        session: SessionId,
+        prompt: &[u32],
+        target_tokens: u32,
+        drafter: &dyn DraftGenerator,
+    ) -> Result<GenerationReport> {
+        self.generate_pipeline_with_commit_hook(
+            route,
+            session,
+            prompt,
+            0,
+            target_tokens,
+            drafter,
+            &mut None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn generate_pipeline_with_commit_hook(
+        &self,
+        route: &[PeerCapability],
+        session: SessionId,
+        prompt: &[u32],
+        cached_prefix_tokens: usize,
+        target_tokens: u32,
+        drafter: &dyn DraftGenerator,
+        on_commit: &mut CommitHook<'_>,
+    ) -> Result<GenerationReport> {
+        if prompt.is_empty() {
+            bail!("prompt must contain at least one token");
+        }
+        let total_layers = self.total_layers()?;
+        verify_route(route, total_layers)?;
+
+        let mut active_route = route.to_vec();
+        let mut pre_synced = false;
+        let mut pre_cached_prefix = cached_prefix_tokens;
+        let mut pre_prefill_chunks = 0u32;
+        let mut pre_chained_rounds = 0u32;
+        let mut pre_tally = Tally { wire: 0, fp32: 0 };
+
+        if cached_prefix_tokens == 0
+            && self.cfg.prefill_disagg_threshold > 0
+            && prompt.len() >= self.cfg.prefill_disagg_threshold
+        {
+            if let Some(pd_plan) = self.plan_disagg_for_swarm(total_layers, prompt.len()) {
+                if pd_plan.disaggregated
+                    && verify_route(&pd_plan.prefill_route, total_layers).is_ok()
+                    && verify_route(&pd_plan.decode_route, total_layers).is_ok()
+                {
+                    let replay = prompt.len() - 1;
+                    let prefill_chain = self.cfg.direct_chaining && pd_plan.prefill_route.len() > 1;
+                    if replay > 0 {
+                        if let Ok((chunks, chained_chunks)) = self
+                            .prefill(
+                                &pd_plan.prefill_route,
+                                session,
+                                &prompt[..replay],
+                                0,
+                                prefill_chain,
+                                &mut pre_tally,
+                            )
+                            .await
+                        {
+                            match self
+                                .migrate_pd_kv_state(
+                                    &pd_plan.prefill_route,
+                                    &pd_plan.decode_route,
+                                    session,
+                                )
+                                .await
+                            {
+                                Ok(true) => {
+                                    active_route = pd_plan.decode_route;
+                                    pre_synced = true;
+                                    pre_cached_prefix = replay;
+                                    pre_prefill_chunks = chunks;
+                                    pre_chained_rounds = chained_chunks;
+                                }
+                                Ok(false) => {
+                                    let _ = self.rollback(&pd_plan.prefill_route, session, 0).await;
+                                    active_route = pd_plan.decode_route;
+                                }
+                                Err(e) => {
+                                    warn!(error = %format!("{e:#}"), "P/D KV snapshot handoff failed; falling back to decode route prefill");
+                                    let _ = self.rollback(&pd_plan.prefill_route, session, 0).await;
+                                    active_route = pd_plan.decode_route;
+                                }
+                            }
+                        }
+                    } else {
+                        active_route = pd_plan.decode_route;
+                    }
+                }
+            }
+        }
+
+        let mut run = self.begin(active_route.len());
+        let _inflight_route = super::InflightRouteGuard::new(
+            self.net.clone(),
+            active_route.iter().map(|p| p.peer_id.clone()).collect(),
+        );
+        run.report.standby_stages = self.standby_stages();
+        run.report.prefill_chunks += pre_prefill_chunks;
+        run.report.chained_rounds += pre_chained_rounds;
+        let mut st = PipelineRun {
+            session,
+            route: active_route.clone(),
+            chain: self.cfg.direct_chaining && active_route.len() > 1,
+            context: prompt.to_vec(),
+            cached_prefix_tokens: pre_cached_prefix,
+            synced: pre_synced,
+            needs_reset: false,
+            recoveries: 0,
+            pending: None,
+            coordinator: SpeculativeCoordinator::new(session),
+            draft_ctrl: AdaptiveDraftController::new(self.cfg.draft_k.max(1)),
+            speculation_policy: ProgressiveSpeculationPolicy::new(
+                self.cfg.specu_max_lookahead,
+                self.cfg.specu_min_draft_prob,
+                0.10,
+            ),
+            round_index: 0,
+            sampler: AuditSampler::new(session, self.cfg.audit_rate),
+            lane: AuditLane::new(session),
+            early_exit_sync: SkippedLayerKvBuffer::new(
+                active_route.len(),
+                pre_cached_prefix as u32,
+            ),
+            tally: pre_tally,
+            hit_stop: false,
+            run,
+        };
+
+        loop {
+            match self.step(&mut st, target_tokens, drafter, on_commit).await {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(StepError::Fatal(e)) => return Err(e),
+                Err(StepError::Stage(e)) => self.recover(&mut st, e).await?,
+            }
+        }
+        if st.run.report.audits > 0 {
+            st.lane.release(&self.audit_env(&st.route)).await;
+        }
+        Ok(self.finish(st.run, &st.coordinator, target_tokens, st.tally))
+    }
+    /// One unit of progress: re-establish stage state if needed, then run one
+    /// decode round. `Ok(true)` once enough tokens are committed.
+    async fn step(
+        &self,
+        st: &mut PipelineRun,
+        target_tokens: u32,
+        drafter: &dyn DraftGenerator,
+        on_commit: &mut CommitHook<'_>,
+    ) -> Result<bool, StepError> {
+        if !st.synced {
+            let replay = st.context.len() - 1;
+            let mut cached_prefix = st.cached_prefix_tokens.min(replay);
+            if st.needs_reset {
+                self.rollback(&st.route, st.session, 0)
+                    .await
+                    .context("resetting stage caches")
+                    .map_err(StepError::Stage)?;
+                st.needs_reset = false;
+                cached_prefix = 0;
+                st.cached_prefix_tokens = 0;
+                st.early_exit_sync.reset(0);
+            }
+            let prefix_offset = u32::try_from(cached_prefix)
+                .context("prompt too long")
+                .map_err(StepError::Fatal)?;
+            let (chunks, chained_chunks) = self
+                .prefill(
+                    &st.route,
+                    st.session,
+                    &st.context[cached_prefix..replay],
+                    prefix_offset,
+                    st.chain,
+                    &mut st.tally,
+                )
+                .await
+                .map_err(StepError::Stage)?;
+            st.run.report.prefill_chunks += chunks;
+            st.run.report.chained_rounds += chained_chunks;
+            st.synced = true;
+            st.cached_prefix_tokens = replay;
+            st.early_exit_sync.set_all_offsets(replay as u32);
+            if let Some(pending) = st.pending.take() {
+                let event = FailoverEvent {
+                    failed: pending.failed,
+                    replacements: pending.replacements,
+                    cause: pending.cause,
+                    recovered_in: pending.started.elapsed(),
+                    replayed_tokens: replay as u32,
+                };
+                warn!(
+                    failed = ?event.failed.iter().map(|p| short(p)).collect::<Vec<_>>(),
+                    replacements = ?event.replacements.iter().map(|p| short(p)).collect::<Vec<_>>(),
+                    recovered_ms = event.recovered_in.as_millis() as u64,
+                    replayed = event.replayed_tokens,
+                    "pipeline recovered"
+                );
+                st.run.report.failovers.push(event);
+            }
+        }
+        if st.hit_stop || st.coordinator.total_verified() >= target_tokens {
+            return Ok(true);
+        }
+        self.round(st, target_tokens, drafter, on_commit).await?;
+        Ok(st.hit_stop)
+    }
+
+    /// One speculative round: draft, forward through the stages, verify,
+    /// commit, and roll rejected positions out of every cache.
+    async fn round(
+        &self,
+        st: &mut PipelineRun,
+        target_tokens: u32,
+        drafter: &dyn DraftGenerator,
+        on_commit: &mut CommitHook<'_>,
+    ) -> Result<(), StepError> {
+        let round_started = Instant::now();
+        let p = u32::try_from(st.context.len() - 1)
+            .context("context too long")
+            .map_err(StepError::Fatal)?;
+        let last_committed = st.context[st.context.len() - 1];
+        let token_input = st.route.first().is_some_and(|s| s.token_input);
+        let gamma_override = if drafter.is_synthetic_mock() && token_input {
+            Some(1)
+        } else {
+            (self.cfg.adaptive_draft && self.cfg.draft_k > 1).then(|| {
+                let rtt = self.path_rtt_ms(&st.route);
+                if self.cfg.specu_progressive {
+                    st.speculation_policy
+                        .recommend_lookahead(SpeculationContext {
+                            round_index: st.round_index,
+                            ewma_rtt_ms: rtt,
+                            rolling_acceptance: st.speculation_policy.rolling_acceptance(),
+                            max_gamma: self.cfg.specu_max_lookahead,
+                        })
+                } else {
+                    st.draft_ctrl.recommend_gamma(rtt)
+                }
+            })
+        };
+        let draft_batch = self
+            .next_draft_batch(drafter, &mut st.coordinator, &st.context, gamma_override)
+            .await
+            .map_err(StepError::Fatal)?;
+        let draft = draft_batch.tokens;
+        let draft_probs = draft_batch.probs;
+        let draft_id = self.next_draft_id();
+
+        let mut batch_tokens = Vec::with_capacity(draft.len() + 1);
+        batch_tokens.push(last_committed);
+        batch_tokens.extend_from_slice(&draft);
+        let acts = self
+            .input
+            .build_for_rtt(
+                token_input,
+                &batch_tokens,
+                p,
+                self.first_hop_rtt_ms(&st.route),
+            )
+            .await
+            .map_err(StepError::Fatal)?;
+
+        // Audited rounds go hop by hop so this node sees every stage's I/O.
+        let has_shadow = st.route.iter().any(|stage| {
+            self.net
+                .replacement_for(stage.layer_range, &[stage.peer_id.as_str()])
+                .is_some()
+        });
+        let audited = if has_shadow {
+            let min_rate = self.cfg.audit_min_sample_rate;
+            let dynamic_rate = st
+                .route
+                .iter()
+                .map(|stage| {
+                    self.net
+                        .registry()
+                        .reputation_of(&stage.peer_id)
+                        .recommended_audit_rate(min_rate, 1000)
+                })
+                .fold(min_rate, f64::max);
+            st.sampler.sample_with_rate(dynamic_rate)
+        } else {
+            st.sampler.sample()
+        };
+        let chained = st.chain && !audited && !st.early_exit_sync.has_pending_catchup();
+        let fused = self.cfg.fused_verify;
+        let pen_tokens = verification_context_tail(
+            &st.context,
+            self.cfg.repetition_penalty,
+            self.cfg.grammar.is_some(),
+            self.cfg.prompt_token_len,
+        );
+        let early_exit_threshold = if self.cfg.grammar.is_some() {
+            1.0
+        } else {
+            self.cfg.early_exit_threshold
+        };
+        let mut trace = Vec::new();
+        let out = self
+            .run_pipeline(
+                &st.route,
+                st.session,
+                p,
+                acts,
+                &mut st.tally,
+                chained,
+                audited.then_some(&mut trace),
+                fused.then_some(draft.as_slice()),
+                false,
+                self.cfg.repetition_penalty,
+                &pen_tokens,
+                Some(draft_id),
+                &draft_probs,
+                Some(&st.early_exit_sync),
+                early_exit_threshold,
+            )
+            .await
+            .with_context(|| format!("round {}", st.run.report.rounds))
+            .map_err(StepError::Stage)?;
+        if let Some(decision) = out.early_exit {
+            let exited_stage = out.exited_stage.unwrap_or(0);
+            let new_stage_offset = p.saturating_add(1);
+            if exited_stage > 0 {
+                self.rollback(&st.route[..exited_stage], st.session, new_stage_offset)
+                    .await
+                    .context("early-exit upstream rollback")
+                    .map_err(StepError::Stage)?;
+            }
+            st.early_exit_sync
+                .record_early_exit(exited_stage, new_stage_offset, out.activations)
+                .map_err(StepError::Stage)?;
+            let outcome = st
+                .coordinator
+                .complete_round(0, decision.token_id)
+                .map_err(|e| StepError::Stage(e.into()))?;
+            st.round_index += 1;
+
+            let stop_pos = (!self.cfg.stop_tokens.is_empty())
+                .then(|| {
+                    outcome
+                        .committed
+                        .iter()
+                        .position(|t| self.cfg.stop_tokens.contains(t))
+                })
+                .flatten();
+            let committed_slice = match stop_pos {
+                Some(pos) => {
+                    st.hit_stop = true;
+                    &outcome.committed[..=pos]
+                }
+                None => outcome.committed.as_slice(),
+            };
+            if let Some(stage_peer) = st.route.get(exited_stage) {
+                let _ = self.net.record_work_receipt(
+                    &stage_peer.peer_id,
+                    st.session,
+                    stage_peer.layer_range,
+                    committed_slice.len() as u32,
+                );
+            }
+            if let Some(hook) = on_commit.as_deref_mut() {
+                if !committed_slice.is_empty() {
+                    hook(committed_slice);
+                }
+            }
+            st.context.extend_from_slice(committed_slice);
+            let report = &mut st.run.report;
+            if report.rounds == 0 {
+                report.ttft = st.run.started.elapsed();
+            }
+            report.rounds += 1;
+            report.early_exits += 1;
+            report.last_early_exit_layer = Some(decision.exited_at_layer);
+            report.round_latencies.push(round_started.elapsed());
+            debug!(
+                round = report.rounds,
+                exited_at_layer = decision.exited_at_layer,
+                confidence = decision.confidence,
+                "early-exit round complete"
+            );
+            return Ok(());
+        }
+        if chained {
+            st.run.report.chained_rounds += 1;
+        }
+        let result = if fused {
+            // The terminal stage already verified: no extra hop.
+            st.run.report.fused_rounds += 1;
+            let result = out.verification.ok_or_else(|| {
+                StepError::Stage(anyhow!("the terminal stage returned no verification"))
+            })?;
+            if audited {
+                let audits = {
+                    let env = self.audit_env(&st.route);
+                    st.lane.audit_round(&env, p, &st.context, trace).await
+                };
+                st.run.report.audits += 1;
+                let faults = audit::faults_from(&audits, None);
+                for audit in &audits {
+                    if !faults.iter().any(|f| f.peer == audit.primary)
+                        && audit.verdicts.iter().any(|(_, v)| *v == Some(true))
+                    {
+                        self.net.registry().record_clean_audit(&audit.primary);
+                    }
+                }
+                self.handle_faults(st, faults)?;
+            }
+            result
+        } else {
+            let hidden_out = out.activations;
+            let last_stage = st
+                .route
+                .last()
+                .map(|s| s.peer_id.clone())
+                .ok_or_else(|| StepError::Fatal(anyhow!("empty route")))?;
+            if self.is_remote(&last_stage) {
+                st.tally.add(&hidden_out);
+            }
+            let verify_req = VerifyBatchRequest {
+                batch: SpeculativeBatch {
+                    tokens: draft.clone(),
+                    session_id: st.session,
+                    sequence_offset: p,
+                },
+                activations: hidden_out,
+                repetition_penalty: self.cfg.repetition_penalty,
+                penalty_tokens: pen_tokens,
+                adapter_id: self.cfg.adapter_id.clone(),
+                grammar: self.cfg.grammar.clone(),
+                prompt_token_len: self.cfg.prompt_token_len,
+            };
+            let verify_timeout =
+                resolve_single_stage_timeout(&self.cfg, self.net.transport().request_timeout());
+            let verify = call_stage_within(
+                &self.net,
+                self.local.as_ref(),
+                &last_stage,
+                Message::VerifyBatchRequest(verify_req.clone()),
+                verify_timeout,
+            );
+            let (reply, audits) = if audited {
+                let env = self.audit_env(&st.route);
+                let audits = st.lane.audit_round(&env, p, &st.context, trace);
+                let (reply, audits) = tokio::join!(verify, audits);
+                (reply, Some(audits))
+            } else {
+                (verify.await, None)
+            };
+            let Message::VerifyBatchResponse(resp) =
+                reply.context("verify").map_err(StepError::Stage)?
+            else {
+                return Err(StepError::Stage(anyhow!(
+                    "verifier answered with an unexpected message"
+                )));
+            };
+
+            if let Some(audits) = audits {
+                st.run.report.audits += 1;
+                let shadows: Vec<PeerId> = audits
+                    .last()
+                    .map(|a| a.verdicts.iter().map(|(p, _)| p.clone()).collect())
+                    .unwrap_or_default();
+                let verify_verdicts = if shadows.is_empty() {
+                    None
+                } else {
+                    Some(
+                        audit::audit_verify(
+                            &self.net,
+                            self.local.as_ref(),
+                            &shadows,
+                            &verify_req,
+                            &resp.result,
+                        )
+                        .await,
+                    )
+                };
+                let faults = audit::faults_from(&audits, verify_verdicts.as_deref());
+                for audit in &audits {
+                    if !faults.iter().any(|f| f.peer == audit.primary)
+                        && audit.verdicts.iter().any(|(_, v)| *v == Some(true))
+                    {
+                        self.net.registry().record_clean_audit(&audit.primary);
+                    }
+                }
+                self.handle_faults(st, faults)?;
+            }
+            resp.result
+        };
+
+        let (accepted, correction) = (result.accepted_count, result.correction_token);
+        let correction = correction
+            .ok_or_else(|| StepError::Stage(anyhow!("verifier returned no correction token")))?;
+        let prev_verified = st.coordinator.total_verified();
+        let outcome = st
+            .coordinator
+            .complete_round(accepted, correction)
+            .map_err(|e| StepError::Stage(e.into()))?;
+        st.speculation_policy
+            .observe_round(draft.len() as u32, accepted, &draft_probs);
+        st.draft_ctrl.observe_round(draft.len() as u32, accepted);
+        st.round_index += 1;
+
+        let stop_pos = (!self.cfg.stop_tokens.is_empty())
+            .then(|| {
+                outcome
+                    .committed
+                    .iter()
+                    .position(|t| self.cfg.stop_tokens.contains(t))
+            })
+            .flatten();
+        let remaining_target = (target_tokens as usize).saturating_sub(prev_verified as usize);
+        let committed_slice = match stop_pos {
+            Some(pos) => {
+                st.hit_stop = true;
+                let end = (pos + 1).min(remaining_target.max(1));
+                &outcome.committed[..end]
+            }
+            None if outcome.committed.len() > remaining_target => {
+                &outcome.committed[..remaining_target]
+            }
+            None => outcome.committed.as_slice(),
+        };
+
+        if let Some(verifier) = st.route.last() {
+            let committed_len = committed_slice.len() as u32;
+            for stage in st.route.iter().take(st.route.len().saturating_sub(1)) {
+                self.net
+                    .registry()
+                    .credit_forwarded_tokens(&stage.peer_id, committed_len);
+            }
+            let _ = self.net.record_work_receipt(
+                &verifier.peer_id,
+                st.session,
+                verifier.layer_range,
+                committed_len,
+            );
+        }
+
+        if let Some(hook) = on_commit.as_deref_mut() {
+            if !committed_slice.is_empty() {
+                hook(committed_slice);
+            }
+        }
+
+        // From here the round is committed: `(context, p)` is the source of
+        // truth, so a failed rollback is recovered by replaying it.
+        st.context.extend_from_slice(committed_slice);
+        let report = &mut st.run.report;
+        if report.rounds == 0 {
+            report.ttft = st.run.started.elapsed();
+        }
+        report.rounds += 1;
+        report.drafted += draft.len() as u32;
+        report.accepted += accepted;
+        report.round_latencies.push(round_started.elapsed());
+        debug!(round = report.rounds, accepted, "round complete");
+
+        // Caches hold `old p + K + 1` tokens, which is the new `p` only when
+        // every draft was accepted and no stop token truncated the committed tail.
+        let truncated_by_stop = committed_slice.len() < outcome.committed.len();
+        let new_len = u32::try_from(st.context.len() - 1)
+            .context("context too long")
+            .map_err(StepError::Fatal)?;
+        if outcome.rejected > 0 || truncated_by_stop {
+            st.synced = false;
+            self.commit_disco_kv(&st.route, st.session, draft_id, new_len)
+                .await
+                .context("disco kv settlement")
+                .map_err(StepError::Stage)?;
+            st.synced = true;
+            st.run.report.kv_rollbacks += 1;
+        }
+        st.early_exit_sync.set_all_offsets(new_len);
+        Ok(())
+    }
+
+    /// Quarantine peers caught by an audit. If one of them is on the current
+    /// route the round is discarded so recovery can reroute and replay.
+    fn handle_faults(
+        &self,
+        st: &mut PipelineRun,
+        faults: Vec<AuditFault>,
+    ) -> Result<(), StepError> {
+        let mut route_hit = None;
+        for fault in faults {
+            warn!(
+                target: "security",
+                peer = %short(&fault.peer),
+                layers = ?fault.layers,
+                reason = %fault.reason,
+                "audit failed: quarantining peer"
+            );
+            if &fault.peer != self.net.local_peer_id() {
+                self.net.quarantine_peer(&fault.peer);
+            }
+            if st.route.iter().any(|s| s.peer_id == fault.peer) {
+                route_hit = Some(fault.clone());
+            }
+            st.run.report.audit_faults.push(fault);
+        }
+        match route_hit {
+            Some(f) => Err(StepError::Stage(anyhow!(
+                "audit failed for {} serving layers {:?}: {}",
+                short(&f.peer),
+                f.layers,
+                f.reason
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Find which stages are gone, drop them from routing, and pick a new
+    /// route. The next step resets the stage caches and replays the context
+    /// (or resumes seamlessly at `sequence_offset` on a live slice split).
+    async fn recover(&self, st: &mut PipelineRun, cause: anyhow::Error) -> Result<()> {
+        st.recoveries += 1;
+        if st.recoveries > self.cfg.max_failovers {
+            return Err(cause.context(format!(
+                "giving up after {} failovers",
+                self.cfg.max_failovers
+            )));
+        }
+        let detected = st.pending.as_ref().map_or_else(Instant::now, |p| p.started);
+        let is_layer_mismatch = format!("{cause:#}").contains("LayerMismatch");
+
+        let dead = self.probe_stages(&st.route).await;
+        for peer in &dead {
+            self.net.mark_peer_unhealthy(peer);
+            self.net.transport().disconnect(peer);
+        }
+        // Everyone answered: the fault is in a stage-to-stage link, so stop
+        // depending on it and relay through this node instead.
+        let audit_removed = st
+            .route
+            .iter()
+            .any(|s| self.net.registry().is_quarantined(&s.peer_id));
+        if !is_layer_mismatch && st.chain && dead.is_empty() && !audit_removed {
+            warn!("direct stage chaining failed with all stages alive; relaying via the client");
+            st.chain = false;
+        }
+
+        let new_route = if is_layer_mismatch {
+            self.wait_for_updated_route(&st.route).await
+        } else {
+            self.wait_for_route().await
+        }
+        .map_err(|e| anyhow!("failover impossible: {e} (after: {cause:#})"))?;
+
+        if is_layer_mismatch && dead.is_empty() && st.synced {
+            let committed_len =
+                u32::try_from(st.context.len().saturating_sub(1)).unwrap_or(u32::MAX);
+            st.route = new_route;
+            st.chain = self.cfg.direct_chaining && st.route.len() > 1;
+            st.needs_reset = false;
+            st.synced = true;
+            st.cached_prefix_tokens = st.context.len().saturating_sub(1);
+            st.early_exit_sync = SkippedLayerKvBuffer::new(st.route.len(), committed_len);
+            st.pending = None;
+            return Ok(());
+        }
+
+        let replacements: Vec<PeerId> = new_route
+            .iter()
+            .filter(|s| !st.route.iter().any(|old| old.peer_id == s.peer_id))
+            .map(|s| s.peer_id.clone())
+            .collect();
+        warn!(
+            cause = %format!("{cause:#}"),
+            dead = ?dead.iter().map(|p| short(p)).collect::<Vec<_>>(),
+            "stage failure detected; rebuilding the pipeline"
+        );
+
+        let mut pending = st.pending.take().unwrap_or(PendingFailover {
+            started: detected,
+            failed: Vec::new(),
+            replacements: Vec::new(),
+            cause: format!("{cause:#}"),
+        });
+        pending.failed.extend(dead);
+        pending.replacements.extend(replacements);
+        st.pending = Some(pending);
+        st.route = new_route;
+        st.synced = false;
+        if st.coordinator.total_verified() == 0 {
+            st.session = next_recovery_session_id(st.session);
+            st.coordinator = SpeculativeCoordinator::new(st.session);
+            st.cached_prefix_tokens = 0;
+            st.early_exit_sync = SkippedLayerKvBuffer::new(st.route.len(), 0);
+            st.needs_reset = false;
+        } else {
+            st.needs_reset = true;
+        }
+        Ok(())
+    }
+
+    /// Ping every remote stage in parallel; returns the ones that did not answer.
+    async fn probe_stages(&self, route: &[PeerCapability]) -> Vec<PeerId> {
+        let mut probes = JoinSet::new();
+        for stage in route.iter().filter(|s| self.is_remote(&s.peer_id)) {
+            let (net, peer) = (self.net.clone(), stage.peer_id.clone());
+            let timeout = self.cfg.probe_timeout;
+            probes.spawn(async move {
+                let ping = Message::Ping(protocol::Ping { nonce: 0 });
+                let alive = matches!(
+                    net.transport()
+                        .request_with_timeout(&peer, &ping, timeout)
+                        .await,
+                    Ok(Message::Pong(_))
+                );
+                (peer, alive)
+            });
+        }
+        let mut dead = Vec::new();
+        while let Some(done) = probes.join_next().await {
+            if let Ok((peer, false)) = done {
+                dead.push(peer);
+            }
+        }
+        dead.sort();
+        dead
+    }
+
+    async fn wait_for_route(&self) -> Result<Vec<PeerCapability>> {
+        let deadline = Instant::now() + self.cfg.recovery_wait;
+        loop {
+            let total_layers = match self.total_layers() {
+                Ok(total) => total,
+                Err(_) if Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            match self.solve_queue_aware_route(total_layers) {
+                Ok(route) => return Ok(route),
+                Err(e) if Instant::now() >= deadline => {
+                    bail!("no route covers all layers any more: {e}")
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(25)).await,
+            }
+        }
+    }
+
+    async fn wait_for_updated_route(
+        &self,
+        previous: &[PeerCapability],
+    ) -> Result<Vec<PeerCapability>> {
+        let deadline = Instant::now() + self.cfg.recovery_wait;
+        let same_topology = |route: &[PeerCapability]| {
+            route.len() == previous.len()
+                && route
+                    .iter()
+                    .zip(previous.iter())
+                    .all(|(a, b)| a.peer_id == b.peer_id && a.layer_range == b.layer_range)
+        };
+        loop {
+            if let Ok(total_layers) = self.total_layers() {
+                if let Ok(route) = self.solve_queue_aware_route(total_layers) {
+                    if !same_topology(&route) {
+                        return Ok(route);
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                return self.wait_for_route().await;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}

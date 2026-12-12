@@ -1,0 +1,101 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: harmony-worker
+spec:
+  serviceName: harmony-headless
+  replicas: 3
+  selector:
+    matchLabels:
+      app: harmony-worker
+  template:
+    metadata:
+      labels:
+        app: harmony-worker
+    spec:
+      securityContext:
+        fsGroup: 10001
+      containers:
+        - name: worker
+          image: ghcr.io/harmony-sovereign/harmony:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - --listen-addr
+            - 0.0.0.0:7777
+            - --hf-model
+            - Qwen/Qwen2.5-Coder-1.5B-Instruct
+            - --hf-cache-dir
+            - /models
+            - --layers
+            - auto
+            - --data-dir
+            - /var/lib/harmony
+            - --dns-seed
+            - harmony-headless.default.svc.cluster.local:7777
+            - --cluster-secret-file
+            - /var/run/secrets/harmony/cluster-secret
+            - --allowed-peers-file
+            - /etc/harmony/allowed-peers.txt
+            - contribute
+          ports:
+            - name: quic
+              containerPort: 7777
+              protocol: UDP
+          env:
+            - name: RUST_LOG
+              value: info
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - "grep -qi ':1E61 ' /proc/net/udp /proc/net/udp6"
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: "2"
+              memory: 8Gi
+            limits:
+              cpu: "6"
+              memory: 24Gi
+          volumeMounts:
+            - name: model-cache
+              mountPath: /models
+            - name: harmony-data
+              mountPath: /var/lib/harmony
+            - name: cluster-secret
+              mountPath: /var/run/secrets/harmony
+              readOnly: true
+            - name: allowed-peers
+              mountPath: /etc/harmony
+              readOnly: true
+      volumes:
+        - name: cluster-secret
+          secret:
+            secretName: harmony-cluster
+            items:
+              - key: cluster-secret
+                path: cluster-secret
+        - name: allowed-peers
+          configMap:
+            name: harmony-allowed-peers
+            items:
+              - key: allowed-peers.txt
+                path: allowed-peers.txt
+  volumeClaimTemplates:
+    - metadata:
+        name: model-cache
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 100Gi
+    - metadata:
+        name: harmony-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi
+

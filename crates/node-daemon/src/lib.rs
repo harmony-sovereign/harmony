@@ -1,0 +1,24 @@
+//! Harmony Sovereign node daemon: CLI, contributor profiling, and orchestration of
+//! the control, compute and latency planes.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+pub mod audit;
+pub mod audit_log;
+pub mod cli;
+pub mod client;
+pub mod disco_settlement;
+pub mod early_exit_handler;
+pub mod handler;
+pub mod hf_fetch;
+pub mod http_api;
+pub mod lora_sync;
+pub mod onboarding;
+pub mod orchestrator;
+pub mod profiler;
+pub mod rag;
+pub mod rebalance_handler;
+pub mod rlm_dispatch;
+pub mod rlm_planner;
+
+pub use cli::{Config, NodeMode};
+pub use orchestrator::{discover_local_runtimes, Orchestrator};

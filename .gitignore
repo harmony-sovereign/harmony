@@ -1,0 +1,69 @@
+# --- Rust build output -------------------------------------------------
+/target/
+**/*.rs.bk
+*.pdb
+
+# Cargo.lock is intentionally NOT ignored: this workspace ships a binary
+# (`harmony`), so the lockfile must be committed for reproducible builds.
+
+# --- Model weights & local data (large, machine-specific) --------------
+*.gguf
+*.ggml
+*.safetensors
+/models/
+/weights/
+# Persisted knowledge index written inside every --knowledge-dir
+.harmony/
+# Embedded LanceDB vector stores created by the knowledge plane
+*.lance/
+/.lancedb/
+/data/
+
+# --- Secrets & local configuration -------------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+
+# --- Logs, profiling & benchmark output ---------------------------------
+*.log
+/logs/
+perf.data*
+flamegraph*.svg
+*.profraw
+*.profdata
+cobertura.xml
+/coverage/
+# Criterion lives under /target/criterion; this catches copies made elsewhere
+/criterion/
+
+# --- Editors & OS --------------------------------------------------------
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# --- TypeScript & Python SDK build/test caches ---------------------------
+node_modules/
+sdks/**/dist/
+examples/**/dist/
+.venv/
+**/.venv/
+**/__pycache__/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+**/*.egg-info/
+
+# ---------instructions------------#
+.github/copilot-instructions.md/
+AGENTS.md
+
+# --- Machine-specific Kubernetes local overlay ---
+deploy/k8s-local/
+

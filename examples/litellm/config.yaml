@@ -1,0 +1,42 @@
+# LiteLLM Proxy configuration routing `harmony/*` models to the Harmony Sovereign gateway
+# with automatic fallback rules.
+#
+# Run with:
+#   litellm --config examples/litellm/config.yaml --port 4000
+
+model_list:
+  - model_name: harmony/swarm-auto
+    litellm_params:
+      model: openai/swarm-auto
+      api_base: http://gateway:8000/v1
+      api_key: os.environ/HARMONY_API_KEY
+      timeout: 60
+
+  - model_name: harmony/swarm-deep-research
+    litellm_params:
+      model: openai/swarm-deep-research
+      api_base: http://gateway:8000/v1
+      api_key: os.environ/HARMONY_API_KEY
+      timeout: 120
+
+  - model_name: harmony/*
+    litellm_params:
+      model: openai/*
+      api_base: http://gateway:8000/v1
+      api_key: os.environ/HARMONY_API_KEY
+      timeout: 60
+
+  - model_name: cloud-fallback
+    litellm_params:
+      model: openai/gpt-4o-mini
+      api_key: os.environ/OPENAI_API_KEY
+
+router_settings:
+  routing_strategy: simple-shuffle
+  num_retries: 2
+  fallbacks:
+    - {"harmony/swarm-auto": ["cloud-fallback"]}
+    - {"harmony/swarm-deep-research": ["harmony/swarm-auto", "cloud-fallback"]}
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

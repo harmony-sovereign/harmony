@@ -1,0 +1,128 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: harmony-gateway
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: harmony-gateway
+  template:
+    metadata:
+      labels:
+        app: harmony-gateway
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8787"
+        prometheus.io/path: "/metrics"
+    spec:
+      securityContext:
+        fsGroup: 10001
+      containers:
+        - name: gateway
+          image: ghcr.io/harmony-sovereign/harmony:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - --listen-addr
+            - 0.0.0.0:7777
+            - --hf-model
+            - Qwen/Qwen2.5-Coder-1.5B-Instruct
+            - --data-dir
+            - /data
+            - --dns-seed
+            - harmony-headless.default.svc.cluster.local:7777
+            - --cluster-secret-file
+            - /var/run/secrets/harmony/cluster-secret
+            - --allowed-peers-file
+            - /etc/harmony/allowed-peers.txt
+            - serve
+            - --http-listen-addr
+            - 0.0.0.0:8787
+          env:
+            - name: RUST_LOG
+              value: info
+            - name: HARMONY_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: harmony-cluster
+                  key: api-key
+                  optional: true
+          ports:
+            - name: http
+              containerPort: 8787
+              protocol: TCP
+            - name: quic
+              containerPort: 7777
+              protocol: UDP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "500m"
+              memory: 1Gi
+            limits:
+              cpu: "2"
+              memory: 4Gi
+          volumeMounts:
+            - name: gateway-data
+              mountPath: /data
+            - name: cluster-secret
+              mountPath: /var/run/secrets/harmony
+              readOnly: true
+            - name: allowed-peers
+              mountPath: /etc/harmony
+              readOnly: true
+      volumes:
+        - name: gateway-data
+          persistentVolumeClaim:
+            claimName: gateway-data
+        - name: cluster-secret
+          secret:
+            secretName: harmony-cluster
+            items:
+              - key: cluster-secret
+                path: cluster-secret
+        - name: allowed-peers
+          configMap:
+            name: harmony-allowed-peers
+            items:
+              - key: allowed-peers.txt
+                path: allowed-peers.txt
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: gateway-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: harmony-gateway
+  labels:
+    app: harmony-gateway
+spec:
+  selector:
+    app: harmony-gateway
+  ports:
+    - name: http
+      protocol: TCP
+      port: 80
+      targetPort: http
+

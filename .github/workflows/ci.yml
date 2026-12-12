@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust Workspace (Test + Clippy + Fmt)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_BUILD_JOBS: "2"
+      RUSTFLAGS: "-C link-arg=-Wl,--no-keep-memory"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace tests
+        run: cargo test --workspace
+
+  typescript:
+    name: TypeScript SDK & MCP Server
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+      - name: Install workspace packages
+        run: pnpm install --frozen-lockfile=false
+      - name: Typecheck, bundle, and test @harmony-sovereign/web-ui
+        run: |
+          pnpm --dir crates/node-daemon/web run typecheck
+          pnpm --dir crates/node-daemon/web run build
+          pnpm --dir crates/node-daemon/web test
+          git diff --exit-code crates/node-daemon/web/dist
+      - name: Build @harmony-sovereign/sdk
+        run: pnpm --dir sdks/typescript build
+      - name: Typecheck & test @harmony-sovereign/sdk
+        run: |
+          pnpm --dir sdks/typescript typecheck
+          pnpm --dir sdks/typescript test
+      - name: Typecheck, test & build @harmony-sovereign/mcp-server
+        run: |
+          pnpm --dir sdks/mcp-server typecheck
+          pnpm --dir sdks/mcp-server test
+          pnpm --dir sdks/mcp-server build
+
+  python:
+    name: Python SDK (Pytest + Mypy Strict + Ruff)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sdks/python
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python SDK & dev dependencies
+        run: uv sync --extra dev
+      - name: Run pytest
+        run: uv run pytest
+      - name: Run mypy --strict
+        run: uv run mypy --strict src tests
+      - name: Run ruff
+        run: uv run ruff check src tests
+
+  compose:
+    name: Docker Compose & Packaging Validation
+    runs-on: ubuntu-latest
+    env:
+      HARMONY_CLUSTER_SECRET: ci-config-check-secret
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate base docker-compose.yml
+        run: docker compose config --quiet
+      - name: Validate GPU override
+        run: docker compose -f docker-compose.yml -f deploy/compose/docker-compose.gpu.yml config --quiet
+      - name: Validate Open WebUI override
+        run: docker compose -f docker-compose.yml -f examples/open-webui/docker-compose.override.yml config --quiet
+
+  docker:
+    name: Docker Runtime Smoke Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build runtime image
+        env:
+          DOCKER_BUILDKIT: "1"
+        run: docker build --target runtime -t harmony:ci-smoke .

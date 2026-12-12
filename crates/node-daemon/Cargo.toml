@@ -1,0 +1,70 @@
+[package]
+name = "node-daemon"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license = "AGPL-3.0-only"
+
+[lib]
+name = "node_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "harmony"
+path = "src/main.rs"
+
+[features]
+default = []
+# Native GGUF inference (`--model-path`); needs cmake + a C++ toolchain.
+llama-cpp = ["compute-plane/llama-cpp"]
+# Opt-in GPU kernels for the pure-Rust candle engine (`--candle-model`).
+metal = ["compute-plane/metal"]
+cuda = ["compute-plane/cuda"]
+# Optional CPU BLAS acceleration for candle matmul on supported platforms.
+mkl = ["compute-plane/mkl"]
+accelerate = ["compute-plane/accelerate"]
+
+[dependencies]
+protocol = { path = "../protocol" }
+control-plane = { path = "../control-plane" }
+compute-plane = { path = "../compute-plane" }
+knowledge-plane = { path = "../knowledge-plane" }
+latency-engine = { path = "../latency-engine" }
+
+tokio.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+clap.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+async-trait.workspace = true
+sysinfo.workspace = true
+starlark.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+axum.workspace = true
+tokio-stream.workspace = true
+reqwest.workspace = true
+sha2.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+dotenvy = "0.15.7"
+toml.workspace = true
+url.workspace = true
+getrandom.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+candle-core.workspace = true
+ed25519-dalek.workspace = true
+rcgen.workspace = true
+reqwest.workspace = true
+tokenizers.workspace = true
