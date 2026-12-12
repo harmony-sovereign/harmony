@@ -20,6 +20,12 @@
 
 ---
 
+  <p align="center">
+    <img src="docs/assets/github_animated_terminal.gif" alt="Two nodes joining a Harmony swarm over QUIC, splitting layers, and streaming tokens locally" width="100%" />
+  </p>
+
+---
+
 ## Quick Start: 3-Minute Interactive Wizard
 
 ### Step 1 — Download Release Binary (or Build from Source)
