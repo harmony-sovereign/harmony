@@ -161,7 +161,9 @@ jobs:
           draft: false
           make_latest: true
       - name: Trigger website_swarm rebuild on release
-        if: ${{ secrets.WEBSITE_DISPATCH_TOKEN != '' }}
+        if: env.WEBSITE_DISPATCH_TOKEN != ''
+        env:
+          WEBSITE_DISPATCH_TOKEN: ${{ secrets.WEBSITE_DISPATCH_TOKEN }}
         uses: peter-evans/repository-dispatch@ff45666b9427631e3450c54a1bcbee4d9ff4d7c0 # v3
         with:
           token: ${{ secrets.WEBSITE_DISPATCH_TOKEN }}
