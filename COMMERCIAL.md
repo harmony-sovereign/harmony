@@ -16,6 +16,7 @@ Harmony Sovereign follows a transparent **open-core licensing model** designed s
 | MCP Server (`@harmony-sovereign/mcp-server`) | `sdks/mcp-server` | **Apache-2.0** ([sdks/LICENSE-APACHE](./sdks/LICENSE-APACHE)) | Yes |
 
 ### What You Can Do for Free Under Open Source
+
 - Embed `@harmony-sovereign/sdk`, `harmony-sovereign` (Python), `@harmony-sovereign/mcp-server`, `protocol`, or `harmony-node` inside closed-source commercial applications under **Apache-2.0**.
 - Run unmodified `harmony` clusters internally inside your company, home lab, or research team.
 - Modify `node-daemon` / core planes under **AGPL-3.0**, provided network users of the modified service have access to the corresponding source code under AGPL-3.0.
@@ -35,16 +36,19 @@ A Commercial License from the Harmony Sovereign maintainers exempts your organiz
 ## 3. Enterprise Edition Capabilities & Offerings
 
 ### Proprietary Enterprise Extensions
+
 - **SSO / OIDC & RBAC Gateway Integration:** Microsoft Entra ID, Okta, and SAML/OIDC token validation, tenant-scoped rate policies, and fine-grained model/knowledge ACLs.
 - **Enterprise Chargeback & Ledger Export:** Automated signed `WorkReceipt` aggregation pipelines into Snowflake, BigQuery, Datadog, and internal FinOps billing systems.
 - **Hardware Security & Attestation:** PKCS#11 / HSM peer identity keys, automated mTLS certificate rotation, and FIPS-aligned cryptographic builds.
 - **Multi-Cluster Federation Controller:** Cross-region Kubernetes operator managing dynamic stage autoscaling and geo-pinned data residency.
 
 ### SLA & Production Support Tiers
+
 - **Business Tier:** 8x5 engineering support, prioritized bug fixes, architecture sizing review, and commercial AGPL exemption.
 - **Mission-Critical Enterprise Tier:** 24x7x365 incident response SLA (P1 < 1 hour response), dedicated Slack/Teams engineering channel, custom Candle/CUDA kernel tuning, and quarterly resilience drills.
 
 ### Air-Gapped & Regulated Environment Bundles
+
 - Signed offline release tarballs containing multi-arch `harmony` binaries (CPU + CUDA), container OCI archives, Helm/Kustomize charts, verified CycloneDX SBOMs, and SHA-256 provenance manifests for SCIF, defense, healthcare, and financial networks with zero internet egress.
 
 ---
@@ -53,7 +57,7 @@ A Commercial License from the Harmony Sovereign maintainers exempts your organiz
 
 To request a Commercial License quote, Corporate CLA countersignature, or Air-Gapped evaluation bundle:
 
-- **Enterprise Licensing Inquiries:** `licensing@harmonysovereign.com` (or open a confidential Enterprise Inquiry discussion/issue in the repository)
+- **Enterprise Licensing Inquiries:** `sales@harmonysovereign.com` (or open a confidential Enterprise Inquiry discussion/issue in the repository)
 - **Security & Compliance Team:** `security@harmonysovereign.com`
 
 Please include your organization name, deployment topology (SaaS, OEM, or internal regulated cluster), approximate node/GPU count, and required SLA tier.
