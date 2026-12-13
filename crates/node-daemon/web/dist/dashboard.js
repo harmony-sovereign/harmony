@@ -1,0 +1,2279 @@
+"use strict";
+(() => {
+  // src/shared/api-client.ts
+  var LEGACY_SESSION_TOKEN_KEY = "harmony.dashboard.token";
+  function getAuthTokenStorageKey() {
+    const port = typeof window !== "undefined" ? window.location?.port : "";
+    return `harmony_api_token_${port || "default"}`;
+  }
+  var ApiError = class extends Error {
+    status;
+    constructor(message, status) {
+      super(message);
+      this.name = "ApiError";
+      this.status = status;
+    }
+  };
+  function mustGetElementById(id) {
+    const el = document.getElementById(id);
+    if (!el) {
+      throw new Error(`Expected DOM element #${id}`);
+    }
+    return el;
+  }
+  function normalizeHealthStatus(status) {
+    const upper = String(status ?? "HEALTHY").toUpperCase();
+    if (upper === "QUARANTINED") return "QUARANTINED";
+    if (upper === "DEGRADED") return "DEGRADED";
+    return "HEALTHY";
+  }
+  function getAuthToken() {
+    const key = getAuthTokenStorageKey();
+    try {
+      const token = localStorage.getItem(key);
+      if (token) return token;
+    } catch {
+    }
+    try {
+      const legacy = sessionStorage.getItem(LEGACY_SESSION_TOKEN_KEY);
+      if (legacy) {
+        try {
+          localStorage.setItem(key, legacy);
+          sessionStorage.removeItem(LEGACY_SESSION_TOKEN_KEY);
+        } catch {
+        }
+        return legacy;
+      }
+    } catch {
+    }
+    return "";
+  }
+  function setAuthToken(token) {
+    const trimmed = token.trim();
+    const key = getAuthTokenStorageKey();
+    try {
+      if (!trimmed) localStorage.removeItem(key);
+      else localStorage.setItem(key, trimmed);
+    } catch {
+    }
+    try {
+      sessionStorage.removeItem(LEGACY_SESSION_TOKEN_KEY);
+    } catch {
+    }
+  }
+  function authHeaders(extra = {}) {
+    const headers = {};
+    if (extra instanceof Headers) {
+      extra.forEach((value, key) => {
+        headers[key] = value;
+      });
+    } else if (Array.isArray(extra)) {
+      for (const [key, value] of extra) {
+        headers[key] = value;
+      }
+    } else {
+      Object.assign(headers, extra);
+    }
+    const token = getAuthToken();
+    if (token) headers.Authorization = `Bearer ${token}`;
+    return headers;
+  }
+  function apiFetch(url, options = {}) {
+    return fetch(url, {
+      ...options,
+      headers: authHeaders(options.headers)
+    });
+  }
+  async function fetchJson(url, options = {}) {
+    const extraHeaders = authHeaders(options.headers);
+    const res = await apiFetch(url, {
+      ...options,
+      headers: { Accept: "application/json", ...extraHeaders }
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new ApiError(errBody.error?.message ?? `${url} failed (${res.status})`, res.status);
+    }
+    return await res.json();
+  }
+  async function fetchText(url, accept = "text/plain") {
+    const res = await apiFetch(url, {
+      headers: { Accept: accept }
+    });
+    if (!res.ok) {
+      throw new ApiError(`${url} failed (${res.status})`, res.status);
+    }
+    return res.text();
+  }
+  function apiGetStatus() {
+    return fetchJson("/v1/swarm/status?format=json");
+  }
+  async function apiVerifyTokenWithStatus(token) {
+    const trimmed = token.trim();
+    const res = await fetch("/v1/swarm/status?format=json", {
+      headers: {
+        Accept: "application/json",
+        Authorization: `Bearer ${trimmed}`
+      }
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new ApiError(
+        errBody.error?.message ?? `/v1/swarm/status?format=json failed (${res.status})`,
+        res.status
+      );
+    }
+    return await res.json();
+  }
+  function apiGetMetrics() {
+    return fetchText("/metrics?format=prom", "text/plain");
+  }
+  function apiRevealCredentials() {
+    return fetchJson("/v1/swarm/credentials/reveal", {
+      method: "POST"
+    });
+  }
+  function apiAckCredentials() {
+    return fetchJson("/v1/swarm/credentials/ack", {
+      method: "POST"
+    });
+  }
+  function apiRotateToken() {
+    return fetchJson("/v1/swarm/token/rotate", {
+      method: "POST",
+      headers: { "X-Harmony-Action": "rotate-token" }
+    });
+  }
+  function apiGetRecommendation(params) {
+    const qs = new URLSearchParams();
+    if (params?.workload) qs.set("workload", params.workload);
+    if (params?.preset) qs.set("preset", params.preset);
+    const suffix = qs.toString();
+    return fetchJson(
+      suffix ? `/v1/swarm/recommend?${suffix}` : "/v1/swarm/recommend"
+    );
+  }
+  function apiSaveProfile(payload) {
+    return fetchJson("/v1/swarm/profile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+  }
+  function apiListDocuments() {
+    return fetchJson("/v1/rag/documents");
+  }
+  function apiDeleteDocument(id) {
+    return fetchJson(`/v1/rag/documents/${encodeURIComponent(id)}`, {
+      method: "DELETE"
+    });
+  }
+  var ExponentialBackoffPoller = class {
+    constructor(onPoll, onStatusChange, onUnauthorized, baseIntervalMs = 1500, maxBackoffMs = 15e3) {
+      this.onPoll = onPoll;
+      this.onStatusChange = onStatusChange;
+      this.onUnauthorized = onUnauthorized;
+      this.baseIntervalMs = baseIntervalMs;
+      this.maxBackoffMs = maxBackoffMs;
+    }
+    onPoll;
+    onStatusChange;
+    onUnauthorized;
+    timerId = null;
+    failureCount = 0;
+    paused = false;
+    baseIntervalMs;
+    maxBackoffMs;
+    isPaused() {
+      return this.paused;
+    }
+    getFailureCount() {
+      return this.failureCount;
+    }
+    nextDelayMs() {
+      if (this.failureCount === 0) return this.baseIntervalMs;
+      return Math.min(this.maxBackoffMs, this.baseIntervalMs * Math.pow(2, this.failureCount - 1));
+    }
+    setIntervalMs(ms) {
+      this.baseIntervalMs = Math.max(250, ms);
+      this.scheduleNext();
+    }
+    pause() {
+      this.paused = true;
+      if (this.timerId !== null) {
+        clearTimeout(this.timerId);
+        this.timerId = null;
+      }
+    }
+    resume() {
+      this.paused = false;
+      void this.runOnce();
+    }
+    start() {
+      this.paused = false;
+      void this.runOnce();
+    }
+    async runOnce() {
+      if (this.paused) return;
+      if (this.timerId !== null) {
+        clearTimeout(this.timerId);
+        this.timerId = null;
+      }
+      try {
+        await this.onPoll();
+        this.failureCount = 0;
+        this.onStatusChange(true, "");
+      } catch (err) {
+        this.failureCount += 1;
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          this.onUnauthorized?.();
+          this.onStatusChange(false, String(err.status));
+        } else {
+          this.onStatusChange(false, `retry #${this.failureCount}`);
+        }
+      } finally {
+        this.scheduleNext();
+      }
+    }
+    scheduleNext() {
+      if (this.timerId !== null) {
+        clearTimeout(this.timerId);
+        this.timerId = null;
+      }
+      if (this.paused) return;
+      this.timerId = setTimeout(() => {
+        void this.runOnce();
+      }, this.nextDelayMs());
+    }
+  };
+
+  // src/dashboard/auth-modal.ts
+  var INVALID_TOKEN_MESSAGE = "Authentication failed: token does not match the gateway's active API token printed in your terminal.";
+  var AuthModalController = class {
+    overlayEl;
+    cardEl;
+    inputEl;
+    toggleVisBtn;
+    copyBtn;
+    errorEl;
+    saveBtn;
+    cancelBtn;
+    verifyStatus;
+    onAuthenticated;
+    onAuthStatusChange;
+    verifying = false;
+    authRequired = true;
+    isAuthenticated = false;
+    manualOpen = false;
+    attentionTimer = null;
+    constructor(options = {}) {
+      this.overlayEl = mustGetElementById("auth-overlay");
+      this.cardEl = this.overlayEl.querySelector(".modal-card");
+      this.inputEl = mustGetElementById("token-input");
+      this.toggleVisBtn = mustGetElementById("token-toggle-vis");
+      this.copyBtn = mustGetElementById("token-copy");
+      this.errorEl = mustGetElementById("token-error");
+      this.saveBtn = mustGetElementById("token-save");
+      this.cancelBtn = mustGetElementById("token-cancel");
+      this.verifyStatus = options.verifyStatus ?? ((token) => apiVerifyTokenWithStatus(token));
+      this.onAuthenticated = options.onAuthenticated;
+      this.onAuthStatusChange = options.onAuthStatusChange;
+      this.syncDismissControls();
+      this.bindEvents();
+    }
+    isOpen() {
+      return this.overlayEl.classList.contains("show");
+    }
+    isBlocking() {
+      return this.authRequired && !this.isAuthenticated;
+    }
+    isManualOpen() {
+      return this.manualOpen;
+    }
+    setAuthState(authRequired, isAuthenticated) {
+      this.authRequired = authRequired;
+      this.isAuthenticated = isAuthenticated;
+      if (this.isOpen()) {
+        this.syncDismissControls();
+        this.syncPageInert(this.isBlocking());
+      } else {
+        this.syncPageInert(false);
+      }
+    }
+    requireAuth() {
+      this.authRequired = true;
+      this.isAuthenticated = false;
+      this.manualOpen = false;
+      this.show();
+    }
+    openManual() {
+      this.manualOpen = true;
+      this.show();
+    }
+    show() {
+      const wasOpen = this.isOpen();
+      this.overlayEl.classList.add("show");
+      this.overlayEl.setAttribute("aria-hidden", "false");
+      this.syncDismissControls();
+      this.syncPageInert(this.isBlocking());
+      if (!wasOpen) {
+        this.inputEl.type = "password";
+        this.syncToggleButton();
+        this.inputEl.value = getAuthToken();
+        this.clearError();
+        this.inputEl.focus();
+      }
+    }
+    hide(force = false) {
+      if (!force && this.isOpen() && this.isBlocking()) {
+        this.triggerAttention();
+        return;
+      }
+      this.overlayEl.classList.remove("show");
+      this.overlayEl.setAttribute("aria-hidden", "true");
+      this.manualOpen = false;
+      this.syncPageInert(false);
+      this.clearAttention();
+      this.inputEl.type = "password";
+      this.syncToggleButton();
+      this.clearError();
+    }
+    toggleVisibility() {
+      const showPlain = this.inputEl.type === "password";
+      this.inputEl.type = showPlain ? "text" : "password";
+      this.syncToggleButton();
+    }
+    async copyToken() {
+      const value = this.inputEl.value.trim();
+      if (!value) {
+        this.showError("Nothing to copy: paste or enter a token first.");
+        return;
+      }
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        try {
+          await navigator.clipboard.writeText(value);
+          this.copyBtn.textContent = "Copied";
+          setTimeout(() => {
+            this.copyBtn.textContent = "Copy";
+          }, 1200);
+        } catch {
+          this.showError("Clipboard copy is unavailable in this browser context.");
+        }
+      }
+    }
+    async saveToken() {
+      if (this.verifying) return false;
+      const candidate = this.inputEl.value.trim();
+      if (!candidate) {
+        this.showError("Please enter the API token printed in your terminal.");
+        this.focusAndSelectInput();
+        return false;
+      }
+      this.verifying = true;
+      this.saveBtn.disabled = true;
+      this.saveBtn.textContent = "Verifying...";
+      this.clearError();
+      try {
+        const status = await this.verifyStatus(candidate);
+        setAuthToken(candidate);
+        this.isAuthenticated = true;
+        if (status && typeof status === "object" && "api_auth_enabled" in status) {
+          this.authRequired = Boolean(status.api_auth_enabled);
+        }
+        this.clearError();
+        this.hide(true);
+        this.onAuthStatusChange?.(true, "");
+        this.onAuthenticated?.();
+        return true;
+      } catch (err) {
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          this.showError(INVALID_TOKEN_MESSAGE);
+          this.onAuthStatusChange?.(false, String(err.status));
+        } else {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.showError(`Failed to verify token: ${msg}`);
+        }
+        this.focusAndSelectInput();
+        return false;
+      } finally {
+        this.verifying = false;
+        this.saveBtn.disabled = false;
+        this.saveBtn.textContent = "Save Token";
+      }
+    }
+    focusAndSelectInput() {
+      this.inputEl.focus();
+      if (typeof this.inputEl.select === "function") {
+        this.inputEl.select();
+      }
+    }
+    syncDismissControls() {
+      const blocking = this.isBlocking();
+      this.cancelBtn.hidden = blocking;
+      this.cancelBtn.disabled = blocking;
+    }
+    syncPageInert(locked) {
+      document.body.classList.toggle("auth-locked", locked);
+      for (const child of Array.from(document.body.children)) {
+        if (child === this.overlayEl || child.tagName === "SCRIPT") continue;
+        if (locked) {
+          child.setAttribute("inert", "");
+          if ("inert" in child) {
+            child.inert = true;
+          }
+        } else {
+          child.removeAttribute("inert");
+          if ("inert" in child) {
+            child.inert = false;
+          }
+        }
+      }
+    }
+    clearAttention() {
+      if (this.attentionTimer !== null) {
+        clearTimeout(this.attentionTimer);
+        this.attentionTimer = null;
+      }
+      this.cardEl?.classList.remove("auth-attention");
+    }
+    triggerAttention() {
+      this.inputEl.focus();
+      if (!this.cardEl) return;
+      this.clearAttention();
+      void this.cardEl.offsetWidth;
+      this.cardEl.classList.add("auth-attention");
+      this.attentionTimer = setTimeout(() => {
+        this.cardEl?.classList.remove("auth-attention");
+        this.attentionTimer = null;
+      }, 300);
+    }
+    showError(message) {
+      this.errorEl.textContent = message;
+      this.errorEl.hidden = false;
+    }
+    clearError() {
+      this.errorEl.textContent = "";
+      this.errorEl.hidden = true;
+    }
+    syncToggleButton() {
+      const isVisible = this.inputEl.type === "text";
+      this.toggleVisBtn.textContent = isVisible ? "Hide" : "Show";
+      this.toggleVisBtn.setAttribute("aria-label", isVisible ? "Hide token" : "Show token");
+      this.toggleVisBtn.setAttribute("aria-pressed", isVisible ? "true" : "false");
+    }
+    bindEvents() {
+      this.saveBtn.addEventListener("click", () => {
+        void this.saveToken();
+      });
+      this.cancelBtn.addEventListener("click", () => {
+        if (this.isBlocking()) {
+          this.triggerAttention();
+          return;
+        }
+        this.hide();
+      });
+      this.toggleVisBtn.addEventListener("click", () => this.toggleVisibility());
+      this.copyBtn.addEventListener("click", () => {
+        void this.copyToken();
+      });
+      this.overlayEl.addEventListener("click", (e) => {
+        if (e.target !== this.overlayEl) return;
+        if (this.isBlocking()) {
+          this.triggerAttention();
+        } else {
+          this.hide();
+        }
+      });
+      document.addEventListener(
+        "keydown",
+        (e) => {
+          if (e.key !== "Escape" || !this.overlayEl.isConnected || !this.isOpen()) return;
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          if (this.isBlocking()) {
+            this.triggerAttention();
+          } else {
+            this.hide();
+          }
+        },
+        true
+      );
+      this.inputEl.addEventListener("input", () => {
+        if (!this.errorEl.hidden) this.clearError();
+      });
+      this.inputEl.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          void this.saveToken();
+        }
+      });
+    }
+  };
+
+  // src/chat/message-list.ts
+  function escapeHtml(s) {
+    return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+  var HIGHLIGHT_TOKEN_RE = new RegExp(
+    [
+      "(\\/\\/[^\\n]*|(?<!&)#[^\\n]*|--[^\\n]*|\\/\\*[\\s\\S]*?\\*\\/)",
+      "(&quot;(?:\\\\&quot;|\\\\&#39;|\\\\.|(?!&quot;)[^\\n])*?&quot;|&#39;(?:\\\\&#39;|\\\\&quot;|\\\\.|(?!&#39;)[^\\n])*?&#39;|`(?:\\\\.|[^`\\n])*?`)",
+      "(&(?:amp|lt|gt|quot|#39);)",
+      "\\b(0[xXbBoO][0-9a-fA-F_]+|\\d[\\d_]*(?:\\.\\d[\\d_]*)?(?:[eE][+-]?\\d+)?)\\b",
+      "\\b(as|async|await|break|case|catch|chan|class|const|continue|crate|debugger|declare|def|default|defer|del|delete|do|done|dyn|elif|else|enum|esac|except|export|extends|extern|fallthrough|false|False|fi|finally|fn|for|from|func|function|get|global|go|goto|if|impl|implements|import|in|instanceof|interface|iota|is|keyof|lambda|let|local|loop|map|match|mod|move|mut|namespace|never|new|nil|nonlocal|not|null|None|of|or|package|pass|private|protected|pub|public|raise|range|readonly|ref|return|select|self|set|static|struct|super|switch|then|this|throw|time|trait|true|True|try|type|typeof|undefined|unknown|unsafe|until|use|var|void|where|while|with|yield|SELECT|FROM|WHERE|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|ALTER|DROP|JOIN|INNER|LEFT|RIGHT|OUTER|ON|GROUP|BY|ORDER|ASC|DESC|LIMIT|OFFSET|HAVING|UNION|ALL|AND|OR|NOT|NULL|IS|IN|EXISTS|DISTINCT|PRIMARY|KEY|FOREIGN|REFERENCES|INDEX|select|from|where|insert|into|values|update|create|table|alter|drop|join|inner|left|right|outer|on|group|by|order|asc|desc|limit|offset|having|union|all|and|exists|distinct|primary|key|foreign|references|index)\\b",
+      "\\b(bool|char|str|String|usize|isize|u8|u16|u32|u64|u128|i8|i16|i32|i64|i128|f32|f64|Vec|Option|Result|Box|Arc|Rc|HashMap|BTreeMap|HashSet|Path|PathBuf|Self|number|string|boolean|bigint|symbol|object|Promise|Record|Array|Map|Set|Error|int|float|bytes|list|dict|tuple|int8|int16|int32|int64|uint|uint8|uint16|uint32|uint64|float32|float64|rune|byte|error|any|VARCHAR|INT|INTEGER|BIGINT|BOOLEAN|TEXT|TIMESTAMP|JSONB|UUID|varchar|integer|text|timestamp|jsonb|uuid|[A-Z][a-zA-Z0-9_]*[a-z][a-zA-Z0-9_]*)\\b"
+    ].join("|"),
+    "g"
+  );
+
+  // src/dashboard/charts.ts
+  var THROUGHPUT_ROLLING_WINDOW_MS = 5e3;
+  var PALETTE = ["#4493f8", "#a371f7", "#39c5cf", "#3fb950", "#d29922", "#f85149", "#ff9bce", "#8ddb8c"];
+  function shortPeer(peerId) {
+    return (peerId || "unknown").slice(0, 8);
+  }
+  function colorForPeer(peerId) {
+    let hash = 0;
+    for (let i = 0; i < peerId.length; i++) hash = (hash << 5) - hash + peerId.charCodeAt(i) | 0;
+    return PALETTE[Math.abs(hash) % PALETTE.length] ?? "#06b6d4";
+  }
+  function badge(kind, label) {
+    return `<span class="dash-badge ${kind}">${label}</span>`;
+  }
+  function isLocalInProcessPeer(peer, status) {
+    if (peer.is_local === true) return true;
+    return Boolean(status.peer_id) && peer.peer_id === status.peer_id;
+  }
+  function computeRollingThroughputToks(history2, nowMs, totalVerified, backendTokPerSec, windowMs = THROUGHPUT_ROLLING_WINDOW_MS) {
+    const safeBackend = Number.isFinite(backendTokPerSec) && backendTokPerSec > 0 ? backendTokPerSec : 0;
+    if (!history2.length) {
+      return safeBackend;
+    }
+    const cutoff = nowMs - windowMs;
+    const anchor = history2.find((point) => point.at >= cutoff) ?? history2[history2.length - 1];
+    if (!anchor || nowMs <= anchor.at) {
+      return safeBackend;
+    }
+    const dtSec = (nowMs - anchor.at) / 1e3;
+    const deltaTokens = Math.max(0, totalVerified - anchor.totalVerified);
+    const windowedRate = dtSec > 0 ? deltaTokens / dtSec : 0;
+    return windowedRate > 0 ? windowedRate : safeBackend;
+  }
+  function drawLineChart(svg, seriesByName, options) {
+    const width = 800;
+    const height = 190;
+    const padL = 48;
+    const padR = 12;
+    const padT = 10;
+    const padB = 20;
+    const innerW = width - padL - padR;
+    const innerH = height - padT - padB;
+    const allValues = [];
+    for (const series of Object.values(seriesByName)) {
+      for (const point of series) {
+        if (point.y !== null && Number.isFinite(point.y)) {
+          allValues.push(point.y);
+        }
+      }
+    }
+    const minY = allValues.length > 0 ? Math.min(options.minY ?? 0, ...allValues) : options.minY ?? 0;
+    const maxY = allValues.length > 0 ? Math.max(Math.max(...allValues) * 1.2, options.minMaxY ?? 0.1, minY + 1e-3) : Math.max(options.emptyMaxY ?? 1, minY + 1e-3);
+    const spanY = Math.max(1e-6, maxY - minY);
+    const grid = [];
+    for (let i = 0; i <= 4; i++) {
+      const y = padT + innerH * i / 4;
+      const value = maxY - (maxY - minY) * i / 4;
+      grid.push(`<line x1="${padL}" y1="${y}" x2="${width - padR}" y2="${y}" stroke="#1e293b" stroke-width="1" />`);
+      grid.push(`<text x="4" y="${y + 4}" fill="#94a3b8" font-size="10" font-family="var(--mono)">${value.toFixed(2)}</text>`);
+    }
+    const lines = [];
+    const xScale = (idx, len) => padL + (len <= 1 ? 0 : idx / (len - 1) * innerW);
+    const yScale = (value) => padT + (maxY - value) / spanY * innerH;
+    for (const [name, series] of Object.entries(seriesByName)) {
+      if (!series.length) continue;
+      const color = options.colors?.[name] ?? "#06b6d4";
+      const segments = [];
+      let currentPts = [];
+      const flushSegment = () => {
+        if (currentPts.length >= 2) {
+          const d = currentPts.map((pt, i) => `${i === 0 ? "M" : "L"}${pt.x},${pt.y}`).join(" ");
+          segments.push(`<path data-series="${escapeHtml(name)}" d="${d}" fill="none" stroke="${color}" stroke-width="2" />`);
+        } else if (currentPts.length === 1 && currentPts[0]) {
+          segments.push(`<circle data-series="${escapeHtml(name)}" cx="${currentPts[0].x}" cy="${currentPts[0].y}" r="3" fill="${color}" />`);
+        }
+        currentPts = [];
+      };
+      series.forEach((p, idx) => {
+        if (p.y === null || !Number.isFinite(p.y)) {
+          flushSegment();
+          return;
+        }
+        currentPts.push({ x: xScale(idx, series.length), y: yScale(p.y) });
+      });
+      flushSegment();
+      lines.push(...segments);
+    }
+    const emptyOverlay = allValues.length === 0 && options.emptyLabel ? `<text x="${padL + innerW / 2}" y="${padT + innerH / 2 + 4}" text-anchor="middle" fill="#64748b" font-size="11" font-family="var(--mono)">${escapeHtml(options.emptyLabel)}</text>` : "";
+    svg.innerHTML = `<rect x="0" y="0" width="${width}" height="${height}" fill="#0b0f14" />${grid.join("")}${lines.join("")}${emptyOverlay}`;
+  }
+  function updateRttChart(status, history2, hiddenRttPeers2) {
+    const svg = document.getElementById("rtt-chart");
+    const legend = document.getElementById("rtt-legend");
+    if (!svg || !legend) return;
+    const peers = (status.peers || []).slice().sort((a, b) => (a.layer_range?.start || 0) - (b.layer_range?.start || 0));
+    const colors = {};
+    const seriesByPeer = {};
+    for (const peer of peers) {
+      if (isLocalInProcessPeer(peer, status) || hiddenRttPeers2.has(peer.peer_id)) continue;
+      const series = history2.map((h) => {
+        const raw = h.rttByPeer[peer.peer_id];
+        return { y: raw !== null && raw !== void 0 && Number.isFinite(Number(raw)) ? Number(raw) : null };
+      });
+      if (!series.some((pt) => pt.y !== null)) continue;
+      colors[peer.peer_id] = colorForPeer(peer.peer_id);
+      seriesByPeer[peer.peer_id] = series;
+    }
+    drawLineChart(svg, seriesByPeer, {
+      colors,
+      minY: 0,
+      minMaxY: 0.1,
+      emptyMaxY: 1,
+      emptyLabel: "No remote QUIC RTT samples"
+    });
+    legend.innerHTML = peers.map((peer) => {
+      const color = colorForPeer(peer.peer_id);
+      const rangeText = `[${Number(peer.layer_range?.start || 0)}..${Number(peer.layer_range?.end || 0)})`;
+      if (isLocalInProcessPeer(peer, status)) {
+        return `<span class="legend-item off" data-local-peer="${escapeHtml(peer.peer_id)}"><span class="legend-dot" style="background:#64748b"></span>${escapeHtml(shortPeer(peer.peer_id))} ${rangeText} in-process (no QUIC hop)</span>`;
+      }
+      const cls = hiddenRttPeers2.has(peer.peer_id) ? "legend-item off" : "legend-item";
+      const hasRtt = peer.rtt_ms !== null && peer.rtt_ms !== void 0 && Number.isFinite(Number(peer.rtt_ms));
+      const label = `${escapeHtml(shortPeer(peer.peer_id))} ${rangeText} ${hasRtt ? `${Number(peer.rtt_ms).toFixed(2)}ms` : "n/a"}`;
+      return `<button class="${cls}" data-peer="${escapeHtml(peer.peer_id)}" type="button"><span class="legend-dot" style="background:${color}"></span>${label}</button>`;
+    }).join("");
+    for (const btn of Array.from(legend.querySelectorAll("button[data-peer]"))) {
+      btn.addEventListener("click", () => {
+        const peer = btn.getAttribute("data-peer");
+        if (!peer) return;
+        if (hiddenRttPeers2.has(peer)) hiddenRttPeers2.delete(peer);
+        else hiddenRttPeers2.add(peer);
+        updateRttChart(status, history2, hiddenRttPeers2);
+      });
+    }
+  }
+  function updateThroughputChart(history2) {
+    const svg = document.getElementById("throughput-chart");
+    const legend = document.getElementById("throughput-legend");
+    if (!svg || !legend) return;
+    const width = 800;
+    const height = 190;
+    const padL = 48;
+    const padR = 42;
+    const padT = 10;
+    const padB = 20;
+    const innerW = width - padL - padR;
+    const innerH = height - padT - padB;
+    const tokValues = history2.map((h) => Math.max(0, Number(h.tokPerSec || 0)));
+    const kvValues = history2.map((h) => Math.max(0, Math.round(Number(h.kvSessions || 0))));
+    const peakTok = tokValues.length ? Math.max(...tokValues) : 0;
+    const peakKv = kvValues.length ? Math.max(...kvValues) : 0;
+    const maxTok = Math.max(2, peakTok * 1.2);
+    const kvStep = Math.max(1, Math.ceil(Math.max(1, peakKv * 1.25) / 4));
+    const maxKv = kvStep * 4;
+    const grid = [];
+    for (let i = 0; i <= 4; i++) {
+      const y = padT + innerH * i / 4;
+      const tokTick = maxTok - maxTok * i / 4;
+      const kvTick = maxKv - kvStep * i;
+      grid.push(`<line x1="${padL}" y1="${y}" x2="${width - padR}" y2="${y}" stroke="#1e293b" stroke-width="1" />`);
+      grid.push(`<text x="4" y="${y + 4}" fill="#10b981" font-size="10" font-family="var(--mono)">${tokTick.toFixed(1)}</text>`);
+      grid.push(`<text x="${width - 4}" y="${y + 4}" text-anchor="end" fill="#06b6d4" font-size="10" font-family="var(--mono)">${kvTick}</text>`);
+    }
+    const xScale = (idx, len) => padL + (len <= 1 ? 0 : idx / (len - 1) * innerW);
+    const yTok = (val) => padT + (maxTok - val) / maxTok * innerH;
+    const yKv = (val) => padT + (maxKv - val) / maxKv * innerH;
+    const shapes = [];
+    if (history2.length >= 2) {
+      const tokPath = tokValues.map((v, i) => `${i === 0 ? "M" : "L"}${xScale(i, tokValues.length)},${yTok(v)}`).join(" ");
+      const kvPath = kvValues.map((v, i) => `${i === 0 ? "M" : "L"}${xScale(i, kvValues.length)},${yKv(v)}`).join(" ");
+      shapes.push(`<path data-series="throughput" d="${tokPath}" fill="none" stroke="#10b981" stroke-width="2" />`);
+      shapes.push(`<path data-series="kv" d="${kvPath}" fill="none" stroke="#06b6d4" stroke-width="2" />`);
+    } else if (history2.length === 1) {
+      shapes.push(`<circle data-series="throughput" cx="${xScale(0, 1)}" cy="${yTok(tokValues[0] ?? 0)}" r="3" fill="#10b981" />`);
+      shapes.push(`<circle data-series="kv" cx="${xScale(0, 1)}" cy="${yKv(kvValues[0] ?? 0)}" r="3" fill="#06b6d4" />`);
+    }
+    svg.innerHTML = `<rect x="0" y="0" width="${width}" height="${height}" fill="#0b0f14" />${grid.join("")}${shapes.join("")}`;
+    const latest = history2[history2.length - 1] ?? { tokPerSec: 0, kvSessions: 0 };
+    legend.innerHTML = `<span class="legend-item"><span class="legend-dot" style="background:#10b981"></span>throughput ${Number(latest.tokPerSec || 0).toFixed(2)} tok/s (left)</span><span class="legend-item"><span class="legend-dot" style="background:#06b6d4"></span>kv sessions ${Math.round(Number(latest.kvSessions || 0))} (right)</span>`;
+  }
+  function labelsToText(labels, peerMap) {
+    const parts = [];
+    for (const [k, v] of Object.entries(labels || {})) {
+      if (k === "peer_id") {
+        const peer = peerMap.get(v);
+        if (peer) {
+          parts.push(`${k}=${shortPeer(v)} [${Number(peer.layer_range?.start || 0)}..${Number(peer.layer_range?.end || 0)})`);
+          continue;
+        }
+        parts.push(`${k}=${shortPeer(v)}`);
+        continue;
+      }
+      parts.push(`${k}=${v}`);
+    }
+    return parts.join(", ");
+  }
+  function metricStatus(name, value) {
+    if (name === "harmony_failovers_total") {
+      return value === 0 ? badge("ok", "0 failovers") : value <= 2 ? badge("warn", "recovering") : badge("bad", "frequent");
+    }
+    if (name === "harmony_peer_rtt_ms") {
+      return value < 5 ? badge("ok", "low RTT") : value <= 50 ? badge("warn", "medium RTT") : badge("bad", "high RTT");
+    }
+    if (name === "harmony_active_peers") return value > 0 ? badge("ok", "online") : badge("bad", "no peers");
+    if (name === "harmony_tokens_per_second") return value > 0 ? badge("ok", "decoding") : badge("warn", "idle");
+    return badge("ok", "ok");
+  }
+  function renderMetricsTable(metricsBodyEl2, metrics, peerMap) {
+    const rows = metrics.samples.map((sample) => {
+      const help = metrics.help[sample.name] ?? "";
+      const type = metrics.type[sample.name] ?? "";
+      const labels = labelsToText(sample.labels, peerMap);
+      return `
+      <tr>
+        <td>${sample.name}</td>
+        <td>${labels || "-"}</td>
+        <td>${Number(sample.value).toLocaleString(void 0, { maximumFractionDigits: 6 })}</td>
+        <td>${type || "-"}</td>
+        <td>${help || "-"}</td>
+        <td>${metricStatus(sample.name, Number(sample.value))}</td>
+      </tr>
+    `;
+    }).join("");
+    metricsBodyEl2.innerHTML = rows || `<tr><td colspan="6">No metrics samples found</td></tr>`;
+  }
+
+  // src/dashboard/corpus-table.ts
+  async function refreshCorpusTable(corpusBodyEl2, onDeleted) {
+    const data = await apiListDocuments();
+    const docs = Array.isArray(data.documents) ? data.documents : [];
+    if (!docs.length) {
+      corpusBodyEl2.innerHTML = `<tr><td colspan="8">No indexed documents in swarm corpus</td></tr>`;
+      return;
+    }
+    corpusBodyEl2.innerHTML = docs.map((doc) => {
+      const tags = Array.isArray(doc.tags) && doc.tags.length ? doc.tags.join(", ") : "-";
+      const ready = doc.vectors_ready ? `<span class="dash-badge ok">READY</span>` : `<span class="dash-badge warn">LEXICAL</span>`;
+      const hashShort = `${String(doc.document_id || "").slice(0, 8)} (${String(doc.blake3 || "").slice(0, 12)}\u2026)`;
+      return `
+        <tr>
+          <td>${escapeHtml(doc.filename)}</td>
+          <td>${escapeHtml(hashShort)}</td>
+          <td>${Number(doc.chunks || 0)}</td>
+          <td>${Number(doc.compressed_bytes || 0).toLocaleString()} B</td>
+          <td>${escapeHtml(String(doc.source_peer || "").slice(0, 12))}</td>
+          <td>${ready}</td>
+          <td>${escapeHtml(tags)}</td>
+          <td><button type="button" class="btn corpus-del" data-doc-id="${escapeHtml(doc.document_id)}">Delete</button></td>
+        </tr>
+      `;
+    }).join("");
+    for (const btn of Array.from(corpusBodyEl2.querySelectorAll(".corpus-del"))) {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.docId;
+        if (!id) return;
+        btn.disabled = true;
+        void (async () => {
+          try {
+            await apiDeleteDocument(id);
+            if (onDeleted) await onDeleted();
+          } catch {
+            btn.disabled = false;
+          }
+        })();
+      });
+    }
+  }
+
+  // src/dashboard/credentials-panel.ts
+  function buildCredentialsEnvText(creds) {
+    const lines = [
+      "# Harmony Sovereign generated credentials (keep secret)",
+      `HARMONY_API_KEY=${creds.api_key}`,
+      `HARMONY_GATEWAY_URL=${creds.gateway_url}`
+    ];
+    if (creds.cluster_secret && creds.cluster_secret.trim().length > 0) {
+      lines.push(`HARMONY_CLUSTER_SECRET=${creds.cluster_secret}`);
+    }
+    if (creds.join_uri && creds.join_uri.trim().length > 0) {
+      lines.push(`HARMONY_JOIN_URI=${creds.join_uri}`);
+    }
+    return `${lines.join("\n")}
+`;
+  }
+  function buildCredentialsJsonText(creds, exportedAt = (/* @__PURE__ */ new Date()).toISOString()) {
+    return JSON.stringify(
+      {
+        api_key: creds.api_key,
+        cluster_secret: creds.cluster_secret ?? null,
+        join_uri: creds.join_uri,
+        peer_id: creds.peer_id,
+        gateway_url: creds.gateway_url,
+        exported_at: exportedAt
+      },
+      null,
+      2
+    );
+  }
+  function triggerBlobDownload(filename, mimeType, content) {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = filename;
+    anchor.style.display = "none";
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+    setTimeout(() => URL.revokeObjectURL(url), 1e3);
+  }
+  var CredentialsController = class {
+    drawerEl;
+    openBtn;
+    statusLineEl;
+    maskedTokenEl;
+    peerIdEl;
+    joinHostEl;
+    regenBtn;
+    confirmBoxEl;
+    confirmYesBtn;
+    confirmNoBtn;
+    revealOverlayEl;
+    revealApiTokenEl;
+    revealApiToggleBtn;
+    revealApiCopyBtn;
+    revealClusterGroupEl;
+    revealClusterEl;
+    revealClusterToggleBtn;
+    revealClusterCopyBtn;
+    revealJoinGroupEl;
+    revealJoinUriEl;
+    revealJoinToggleBtn;
+    revealJoinCopyBtn;
+    downloadEnvBtn;
+    downloadJsonBtn;
+    revealStatusEl;
+    ackBtn;
+    fetchReveal;
+    sendAck;
+    sendRotate;
+    onCredentialsRotated;
+    onAcked;
+    activeReveal = null;
+    revealAttemptedForBoot = false;
+    rotating = false;
+    constructor(options = {}) {
+      this.drawerEl = mustGetElementById("credentials-drawer");
+      this.openBtn = mustGetElementById("open-credentials");
+      this.statusLineEl = mustGetElementById("cred-status-line");
+      this.maskedTokenEl = mustGetElementById("cred-masked-token");
+      this.peerIdEl = mustGetElementById("cred-peer-id");
+      this.joinHostEl = mustGetElementById("cred-join-host");
+      this.regenBtn = mustGetElementById("cred-regenerate-btn");
+      this.confirmBoxEl = mustGetElementById("cred-rotate-confirm");
+      this.confirmYesBtn = mustGetElementById("cred-rotate-confirm-btn");
+      this.confirmNoBtn = mustGetElementById("cred-rotate-cancel");
+      this.revealOverlayEl = mustGetElementById("credentials-reveal-overlay");
+      this.revealApiTokenEl = mustGetElementById("reveal-api-token");
+      this.revealApiToggleBtn = mustGetElementById("reveal-api-token-toggle");
+      this.revealApiCopyBtn = mustGetElementById("reveal-api-token-copy");
+      this.revealClusterGroupEl = document.getElementById("reveal-cluster-secret-group");
+      this.revealClusterEl = document.getElementById("reveal-cluster-secret");
+      this.revealClusterToggleBtn = document.getElementById("reveal-cluster-secret-toggle");
+      this.revealClusterCopyBtn = document.getElementById("reveal-cluster-secret-copy");
+      this.revealJoinGroupEl = mustGetElementById("reveal-join-uri-group");
+      this.revealJoinUriEl = mustGetElementById("reveal-join-uri");
+      this.revealJoinToggleBtn = mustGetElementById("reveal-join-uri-toggle");
+      this.revealJoinCopyBtn = mustGetElementById("reveal-join-uri-copy");
+      this.downloadEnvBtn = mustGetElementById("reveal-download-env");
+      this.downloadJsonBtn = mustGetElementById("reveal-download-json");
+      this.revealStatusEl = mustGetElementById("reveal-status");
+      this.ackBtn = mustGetElementById("reveal-ack-btn");
+      this.fetchReveal = options.revealCredentials ?? (() => apiRevealCredentials());
+      this.sendAck = options.ackCredentials ?? (() => apiAckCredentials());
+      this.sendRotate = options.rotateToken ?? (() => apiRotateToken());
+      this.onCredentialsRotated = options.onCredentialsRotated;
+      this.onAcked = options.onAcked;
+      this.bindEvents();
+    }
+    isRevealOpen() {
+      return this.revealOverlayEl.classList.contains("show");
+    }
+    hasPlaintextInMemory() {
+      return this.activeReveal !== null;
+    }
+    updateFromStatus(status) {
+      const creds = status.credentials;
+      if (!creds) {
+        this.statusLineEl.textContent = status.api_auth_enabled ? "Bearer auth active" : "Bearer auth disabled";
+        this.maskedTokenEl.textContent = status.api_auth_enabled ? "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022" : "disabled";
+        this.peerIdEl.textContent = status.peer_id || "--";
+        this.joinHostEl.textContent = "--";
+        return;
+      }
+      this.maskedTokenEl.textContent = creds.masked_token ?? (creds.api_auth_enabled ? "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022" : "disabled");
+      this.peerIdEl.textContent = creds.peer_id || status.peer_id || "--";
+      this.joinHostEl.textContent = creds.join_host ?? "--";
+      if (!creds.api_auth_enabled) {
+        this.statusLineEl.textContent = "Bearer auth disabled";
+        this.regenBtn.disabled = true;
+      } else if (creds.pending_ui_reveal) {
+        this.statusLineEl.textContent = "One-time reveal pending acknowledgement";
+        this.regenBtn.disabled = false;
+      } else {
+        this.statusLineEl.textContent = "Bearer auth active \xB7 keys already revealed (masked)";
+        this.regenBtn.disabled = false;
+      }
+      if (creds.pending_ui_reveal && !this.revealAttemptedForBoot && !this.isRevealOpen()) {
+        this.revealAttemptedForBoot = true;
+        void this.openPendingReveal();
+      }
+    }
+    async openPendingReveal() {
+      try {
+        const revealed = await this.fetchReveal();
+        this.showRevealModal(revealed);
+      } catch {
+      }
+    }
+    showRevealModal(revealed) {
+      this.activeReveal = revealed;
+      this.revealApiTokenEl.type = "password";
+      this.revealApiTokenEl.value = revealed.api_key;
+      this.syncToggle(this.revealApiTokenEl, this.revealApiToggleBtn, "API token");
+      if (this.revealClusterGroupEl && this.revealClusterEl && this.revealClusterToggleBtn) {
+        if (revealed.cluster_secret && revealed.cluster_secret.trim().length > 0) {
+          this.revealClusterGroupEl.hidden = false;
+          this.revealClusterEl.type = "password";
+          this.revealClusterEl.value = revealed.cluster_secret;
+          this.syncToggle(this.revealClusterEl, this.revealClusterToggleBtn, "Cluster Secret");
+        } else {
+          this.revealClusterGroupEl.hidden = true;
+          this.revealClusterEl.value = "";
+        }
+      }
+      if (revealed.join_uri && revealed.join_uri.trim().length > 0) {
+        this.revealJoinGroupEl.hidden = false;
+        this.revealJoinUriEl.type = "password";
+        this.revealJoinUriEl.value = revealed.join_uri;
+        this.syncToggle(this.revealJoinUriEl, this.revealJoinToggleBtn, "Join URI");
+      } else {
+        this.revealJoinGroupEl.hidden = true;
+        this.revealJoinUriEl.value = "";
+      }
+      this.revealStatusEl.textContent = "";
+      this.revealStatusEl.hidden = true;
+      this.revealOverlayEl.classList.add("show");
+      this.revealOverlayEl.setAttribute("aria-hidden", "false");
+    }
+    async acknowledgeReveal() {
+      this.ackBtn.disabled = true;
+      try {
+        await this.sendAck();
+        this.clearPlaintextAndClose();
+        this.onAcked?.();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.revealStatusEl.textContent = `Failed to acknowledge credentials: ${msg}`;
+        this.revealStatusEl.hidden = false;
+      } finally {
+        this.ackBtn.disabled = false;
+      }
+    }
+    clearPlaintextAndClose() {
+      this.activeReveal = null;
+      this.revealApiTokenEl.value = "";
+      this.revealApiTokenEl.type = "password";
+      this.syncToggle(this.revealApiTokenEl, this.revealApiToggleBtn, "API token");
+      if (this.revealClusterGroupEl && this.revealClusterEl && this.revealClusterToggleBtn) {
+        this.revealClusterEl.value = "";
+        this.revealClusterEl.type = "password";
+        this.syncToggle(this.revealClusterEl, this.revealClusterToggleBtn, "Cluster Secret");
+        this.revealClusterGroupEl.hidden = true;
+      }
+      this.revealJoinUriEl.value = "";
+      this.revealJoinUriEl.type = "password";
+      this.syncToggle(this.revealJoinUriEl, this.revealJoinToggleBtn, "Join URI");
+      this.revealJoinGroupEl.hidden = true;
+      this.revealStatusEl.textContent = "";
+      this.revealStatusEl.hidden = true;
+      this.revealOverlayEl.classList.remove("show");
+      this.revealOverlayEl.setAttribute("aria-hidden", "true");
+    }
+    async confirmRotation() {
+      if (this.rotating) return;
+      this.rotating = true;
+      this.confirmYesBtn.disabled = true;
+      this.confirmYesBtn.textContent = "Regenerating...";
+      try {
+        const rotated = await this.sendRotate();
+        setAuthToken(rotated.api_key);
+        this.confirmBoxEl.hidden = true;
+        this.maskedTokenEl.textContent = rotated.masked_token;
+        this.peerIdEl.textContent = rotated.peer_id;
+        this.statusLineEl.textContent = "Keys rotated \xB7 save your new credentials";
+        this.showRevealModal(rotated);
+        this.onCredentialsRotated?.(rotated.api_key);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.statusLineEl.textContent = `Rotation failed: ${msg}`;
+      } finally {
+        this.rotating = false;
+        this.confirmYesBtn.disabled = false;
+        this.confirmYesBtn.textContent = "Confirm Regeneration";
+      }
+    }
+    downloadEnv() {
+      if (!this.activeReveal) return;
+      const text = buildCredentialsEnvText(this.activeReveal);
+      triggerBlobDownload("harmony-credentials.env", "text/plain;charset=utf-8", text);
+    }
+    downloadJson() {
+      if (!this.activeReveal) return;
+      const text = buildCredentialsJsonText(this.activeReveal);
+      triggerBlobDownload("harmony-credentials.json", "application/json;charset=utf-8", text);
+    }
+    syncToggle(input, btn, label) {
+      const visible = input.type === "text";
+      btn.textContent = visible ? "Hide" : "Show";
+      btn.setAttribute("aria-label", visible ? `Hide ${label}` : `Show ${label}`);
+      btn.setAttribute("aria-pressed", visible ? "true" : "false");
+    }
+    async copyField(input, btn) {
+      const value = input.value.trim();
+      if (!value) return;
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        try {
+          await navigator.clipboard.writeText(value);
+          btn.textContent = "Copied";
+          setTimeout(() => {
+            btn.textContent = "Copy";
+          }, 1200);
+        } catch {
+          this.revealStatusEl.textContent = "Clipboard copy is unavailable in this browser context.";
+          this.revealStatusEl.hidden = false;
+        }
+      }
+    }
+    bindEvents() {
+      this.openBtn.addEventListener("click", () => {
+        if (typeof this.drawerEl.scrollIntoView === "function") {
+          this.drawerEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+      });
+      this.regenBtn.addEventListener("click", () => {
+        this.confirmBoxEl.hidden = false;
+      });
+      this.confirmNoBtn.addEventListener("click", () => {
+        this.confirmBoxEl.hidden = true;
+      });
+      this.confirmYesBtn.addEventListener("click", () => {
+        void this.confirmRotation();
+      });
+      this.revealApiToggleBtn.addEventListener("click", () => {
+        this.revealApiTokenEl.type = this.revealApiTokenEl.type === "password" ? "text" : "password";
+        this.syncToggle(this.revealApiTokenEl, this.revealApiToggleBtn, "API token");
+      });
+      if (this.revealClusterEl && this.revealClusterToggleBtn && this.revealClusterCopyBtn) {
+        const clusterEl = this.revealClusterEl;
+        const clusterToggle = this.revealClusterToggleBtn;
+        const clusterCopy = this.revealClusterCopyBtn;
+        clusterToggle.addEventListener("click", () => {
+          clusterEl.type = clusterEl.type === "password" ? "text" : "password";
+          this.syncToggle(clusterEl, clusterToggle, "Cluster Secret");
+        });
+        clusterCopy.addEventListener("click", () => {
+          void this.copyField(clusterEl, clusterCopy);
+        });
+      }
+      this.revealJoinToggleBtn.addEventListener("click", () => {
+        this.revealJoinUriEl.type = this.revealJoinUriEl.type === "password" ? "text" : "password";
+        this.syncToggle(this.revealJoinUriEl, this.revealJoinToggleBtn, "Join URI");
+      });
+      this.revealApiCopyBtn.addEventListener("click", () => {
+        void this.copyField(this.revealApiTokenEl, this.revealApiCopyBtn);
+      });
+      this.revealJoinCopyBtn.addEventListener("click", () => {
+        void this.copyField(this.revealJoinUriEl, this.revealJoinCopyBtn);
+      });
+      this.downloadEnvBtn.addEventListener("click", () => this.downloadEnv());
+      this.downloadJsonBtn.addEventListener("click", () => this.downloadJson());
+      this.ackBtn.addEventListener("click", () => {
+        void this.acknowledgeReveal();
+      });
+    }
+  };
+
+  // src/dashboard/kpi-grid.ts
+  function badge2(kind, label) {
+    return `<span class="dash-badge ${kind}">${label}</span>`;
+  }
+  function mean(values) {
+    if (!values.length) return Number.NaN;
+    return values.reduce((a, b) => a + b, 0) / values.length;
+  }
+  function metricValue(metrics, name) {
+    const sample = metrics.samples.find((s) => s.name === name);
+    return sample ? sample.value : 0;
+  }
+  function formatBytes(bytes) {
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  function updateKpis(kpisEl2, status, metrics, throughputToks, coverage) {
+    const knownPeers = Number(status.known_peers || 0);
+    const meshPeers = Number(status.mesh_peers || 0);
+    const peers = Array.isArray(status.peers) ? status.peers : [];
+    const totalNodes = peers.length > 0 ? peers.length : Math.max(knownPeers, meshPeers);
+    const healthyNodes = peers.length > 0 ? peers.filter((p) => normalizeHealthStatus(p.health_status) === "HEALTHY").length : knownPeers;
+    const localNodes = peers.length > 0 ? status.peer_id ? peers.filter((p) => p.peer_id === status.peer_id).length : Math.max(0, totalNodes - meshPeers) : Math.max(0, totalNodes - meshPeers);
+    const remoteNodes = peers.length > 0 ? Math.max(0, totalNodes - localNodes) : meshPeers;
+    const totalLayers = Number(status.total_layers || 0);
+    const modelCount = Number(status.model_count || 0);
+    const verifiedTotal = Number(
+      metricValue(metrics, "harmony_verified_tokens_total") || status.verified_tokens_total || 0
+    );
+    const meanRtt = mean(
+      peers.filter(
+        (p) => p.is_local !== true && (!status.peer_id || p.peer_id !== status.peer_id) && p.rtt_ms !== null && p.rtt_ms !== void 0
+      ).map((p) => Number(p.rtt_ms)).filter((v) => Number.isFinite(v))
+    );
+    const kvSessions = Number(
+      metricValue(metrics, "harmony_active_kv_sessions") || status.active_kv_sessions || 0
+    );
+    const requests = Number(metricValue(metrics, "harmony_requests_total") || status.requests_total || 0);
+    const failovers = Number(
+      metricValue(metrics, "harmony_failovers_total") || status.failovers_total || 0
+    );
+    const coverageBadge = coverage.covered === 0 ? badge2("bad", "NO WORKERS") : totalLayers > 0 && coverage.covered >= totalLayers ? badge2("ok", "100% READY") : badge2("warn", "PARTIAL");
+    const meshBadge = totalNodes === 0 ? badge2("bad", "NO NODES") : healthyNodes >= totalNodes ? badge2("ok", "HEALTHY") : healthyNodes > 0 ? badge2("warn", "DEGRADED") : badge2("bad", "UNHEALTHY");
+    const rttBadge = !Number.isFinite(meanRtt) ? badge2("bad", "NO RTT") : meanRtt < 5 ? badge2("ok", "LAN") : meanRtt <= 50 ? badge2("warn", "WAN") : badge2("bad", "HIGH RTT");
+    const failoverBadge = failovers === 0 ? badge2("ok", "STABLE") : failovers <= 2 ? badge2("warn", "DEGRADED") : badge2("bad", "UNSTABLE");
+    const kvCompression = Number(
+      metricValue(metrics, "harmony_kv_compression_ratio") || status.kv_compression_ratio || 1
+    );
+    const kvSavedBytes = Number(metricValue(metrics, "harmony_kv_saved_bytes") || status.kv_saved_bytes || 0);
+    const kvQuantMode = status.kv_quant_mode || "auto";
+    const cacheHit = status.cache_hit || "none";
+    const exactHits = status.cache_hits_total?.exact ?? 0;
+    const semanticHits = status.cache_hits_total?.semantic ?? 0;
+    const earlyExitLayer = status.early_exit_layer ?? null;
+    const earlyExitsTotal = Number(
+      status.early_exits_total ?? metricValue(metrics, "harmony_early_exits_total") ?? 0
+    );
+    const activeAdapter = status.active_adapter || (status.available_adapters?.join(",") || "none");
+    const ragSilos = Number(
+      status.rag_silos ?? (Array.isArray(status.rag_route_peers) ? status.rag_route_peers.length : 0)
+    );
+    const indexedDocs = Number(status.indexed_documents || 0);
+    const indexedChunks = Number(status.indexed_chunks || 0);
+    const ragTopPeers = Number(status.rag_route_top_peers || 3);
+    const clusterAuth = Boolean(status.cluster_auth_enabled);
+    const apiAuth = Boolean(status.api_auth_enabled);
+    const allowedPeers = Number(status.allowed_peers_count || 0);
+    const auditRate = Number(status.audit_rate ?? 0.05);
+    const queueTier = status.queue_tier || "consumer";
+    const cards = [
+      {
+        title: "Pipeline Layer Coverage",
+        value: `${coverage.covered} / ${totalLayers || "unknown"}   models=${modelCount}`,
+        badge: coverageBadge
+      },
+      {
+        title: "Healthy Mesh Peers",
+        value: `${healthyNodes} / ${totalNodes} ${totalNodes === 1 ? "node" : "nodes"}`,
+        sublabel: `${localNodes} local \xB7 ${remoteNodes} remote ${remoteNodes === 1 ? "peer" : "peers"}`,
+        badge: meshBadge
+      },
+      {
+        title: "Live Token Throughput",
+        value: `${throughputToks.toFixed(2)} tok/s   verified=${Math.floor(verifiedTotal)}`,
+        badge: throughputToks > 0 ? badge2("ok", "ACTIVE") : badge2("warn", "IDLE")
+      },
+      {
+        title: "Mean Inter-Stage QUIC RTT",
+        value: Number.isFinite(meanRtt) ? `${meanRtt.toFixed(2)} ms` : "n/a",
+        badge: rttBadge
+      },
+      {
+        title: "KV Sessions And Failovers",
+        value: `kv=${kvSessions}   req=${Math.floor(requests)}   failovers=${Math.floor(failovers)}`,
+        badge: failoverBadge
+      },
+      {
+        title: "TurboQuant KV Compression",
+        value: `${kvCompression.toFixed(2)}x   saved=${formatBytes(kvSavedBytes)} (${kvQuantMode})`,
+        badge: kvCompression >= 2 ? badge2("ok", "TURBOQUANT") : badge2("warn", kvQuantMode.toUpperCase())
+      },
+      {
+        title: "Cache, Early Exit & LoRA",
+        value: `cache=${cacheHit} (ex=${exactHits}/sem=${semanticHits})   exit=${earlyExitLayer ?? "none"} (${earlyExitsTotal})   lora=${activeAdapter}`,
+        badge: badge2("ok", queueTier.toUpperCase())
+      },
+      {
+        title: "RAGRoute & Governance Tier",
+        value: `silos=${ragSilos} (top=${ragTopPeers}) \xB7 docs=${indexedDocs}/${indexedChunks}ch \xB7 auth=${clusterAuth || apiAuth ? "on" : "open"} \xB7 allow=${allowedPeers} \xB7 audit=${(auditRate * 100).toFixed(0)}%`,
+        badge: queueTier === "contributor" ? badge2("ok", "CONTRIBUTOR") : badge2("warn", "CONSUMER")
+      }
+    ];
+    kpisEl2.innerHTML = cards.map(
+      (c) => `
+    <div class="kpi">
+      <h3>${c.title}</h3>
+      <div class="value">${c.value}</div>
+      ${c.sublabel ? `<div class="mono">${c.sublabel}</div>` : ""}
+      ${c.badge}
+    </div>
+  `
+    ).join("");
+  }
+
+  // src/dashboard/pipeline-topology.ts
+  var PEER_RATE_WINDOW_MS = 5e3;
+  function shortPeer2(id) {
+    return (id || "unknown").slice(0, 8);
+  }
+  function normalizeHostIp(rawHost) {
+    const trimmed = String(rawHost || "").trim();
+    const unwrapped = trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
+    const lower = unwrapped.toLowerCase();
+    if (lower === "0.0.0.0" || lower === "::" || lower === "::1" || lower === "localhost" || lower === "local / gateway" || lower === "::ffff:0.0.0.0" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(lower) || /^::ffff:127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(lower)) {
+      return "127.0.0.1";
+    }
+    return unwrapped;
+  }
+  function formatHostLabel(hostIp) {
+    if (hostIp === "127.0.0.1") {
+      return "Local Host (127.0.0.1)";
+    }
+    if (hostIp === "quarantined") {
+      return "Quarantined";
+    }
+    return `Host ${hostIp}`;
+  }
+  function parseHostFromAddr(addr) {
+    const trimmed = String(addr || "").trim();
+    if (!trimmed) return "127.0.0.1";
+    if (trimmed.startsWith("[")) {
+      const close = trimmed.indexOf("]");
+      if (close > 1) {
+        return normalizeHostIp(trimmed.slice(1, close));
+      }
+    }
+    const lastColon = trimmed.lastIndexOf(":");
+    const firstColon = trimmed.indexOf(":");
+    if (lastColon > 0 && firstColon === lastColon) {
+      return normalizeHostIp(trimmed.slice(0, lastColon));
+    }
+    return normalizeHostIp(trimmed);
+  }
+  function hostFromListenAddr(peer) {
+    if (peer.host_ip && peer.host_ip !== "unknown") {
+      return normalizeHostIp(peer.host_ip);
+    }
+    return parseHostFromAddr(peer.listen_addr);
+  }
+  function groupPeersByMachine(peers) {
+    const byHost = /* @__PURE__ */ new Map();
+    for (const p of peers) {
+      const host = hostFromListenAddr(p);
+      const bucket = byHost.get(host);
+      if (bucket) bucket.push(p);
+      else byHost.set(host, [p]);
+    }
+    return Array.from(byHost.entries()).map(([hostIp, hostPeers]) => ({
+      hostIp,
+      totalRamMb: hostPeers.reduce((sum, p) => sum + Number(p.available_ram_mb || 0), 0),
+      totalVramMb: hostPeers.reduce((sum, p) => sum + Number(p.available_vram_mb || 0), 0),
+      peers: hostPeers
+    }));
+  }
+  function resolveWirePrecision(peer) {
+    const rtt = peer?.rtt_ms !== null && peer?.rtt_ms !== void 0 ? Number(peer.rtt_ms) : Number.NaN;
+    if (Number.isFinite(rtt) && rtt > 15) {
+      return { precision: "INT4", color: "#f59e0b" };
+    }
+    if (peer?.quantization_capable === false || peer?.token_input && (!Number.isFinite(rtt) || rtt <= 15)) {
+      return { precision: "FP16", color: "#06b6d4" };
+    }
+    return { precision: "INT8", color: "#10b981" };
+  }
+  function classForRtt(rtt) {
+    if (rtt === null || Number.isNaN(rtt)) return "";
+    if (rtt < 5) return "rtt-good";
+    if (rtt <= 50) return "rtt-warn";
+    return "rtt-bad";
+  }
+  function healthBadgeClass(status) {
+    if (status === "QUARANTINED") return "bad";
+    if (status === "DEGRADED") return "warn";
+    return "ok";
+  }
+  function computeCoverage(status) {
+    const totalLayers = Number(status.total_layers || 0);
+    const peers = (status.peers || []).slice().sort((a, b) => (a.layer_range?.start || 0) - (b.layer_range?.start || 0));
+    if (!totalLayers || totalLayers <= 0) return { covered: 0, ratio: 0, gaps: [], spans: [] };
+    const marks = Array(totalLayers).fill(false);
+    const spans = [];
+    for (const peer of peers) {
+      const start = Math.max(0, Math.min(totalLayers, Number(peer.layer_range?.start || 0)));
+      const end = Math.max(start, Math.min(totalLayers, Number(peer.layer_range?.end || start)));
+      if (peer.execution_mode === "TensorSlice") {
+        for (let i2 = start; i2 < end; i2++) marks[i2] = true;
+      }
+      spans.push({ start, end, peer });
+    }
+    const gaps = [];
+    let i = 0;
+    while (i < totalLayers) {
+      if (marks[i]) {
+        i++;
+        continue;
+      }
+      const start = i;
+      while (i < totalLayers && !marks[i]) i++;
+      gaps.push({ start, end: i });
+    }
+    const covered = marks.filter(Boolean).length;
+    return { covered, ratio: covered / totalLayers, gaps, spans };
+  }
+  function renderTopologySvg(svgEl, status, stages, prevForwards2, selectedPeerId2, onSelect) {
+    const w = 800;
+    const h = 170;
+    const tokRate = Number(status.tokens_per_second || 0);
+    const nodes = [
+      {
+        id: status.peer_id,
+        label: "Gateway",
+        sub: shortPeer2(status.peer_id),
+        status: "HEALTHY",
+        active: tokRate > 0
+      },
+      ...stages.map((s) => {
+        const prev = prevForwards2.get(s.peer_id) ?? s.forward_steps;
+        const active = tokRate > 0 || Number(s.forward_steps || 0) > prev;
+        return {
+          id: s.peer_id,
+          label: `Stage ${s.stage_index}`,
+          sub: `[${s.layer_range.start}..${s.layer_range.end})`,
+          status: normalizeHealthStatus(s.status),
+          steps: s.forward_steps || 0,
+          active
+        };
+      })
+    ];
+    if (stages.length > 0) {
+      nodes.push({
+        id: `${status.peer_id}#ret`,
+        label: "Gateway",
+        sub: "Verify/SSE",
+        status: "HEALTHY",
+        active: tokRate > 0
+      });
+    }
+    const count = Math.max(1, nodes.length);
+    const padX = 72;
+    const stepX = count > 1 ? (w - padX * 2) / (count - 1) : 0;
+    const cy = 84;
+    const strokeWidth = Math.max(2, Math.min(5, 2 + tokRate / 12));
+    const peerById = new Map((status.peers || []).map((p) => [p.peer_id, p]));
+    const edges = [];
+    for (let i = 0; i < nodes.length - 1; i++) {
+      const left = nodes[i];
+      const right = nodes[i + 1];
+      if (!left || !right) continue;
+      const x1 = padX + i * stepX + 34;
+      const x2 = padX + (i + 1) * stepX - 34;
+      const p = peerById.get(right.id) ?? peerById.get(left.id);
+      const { precision, color } = resolveWirePrecision(p);
+      const pulsing = left.active || right.active;
+      const dur = Math.max(0.45, Math.min(2, 14 / Math.max(tokRate, 6))).toFixed(2);
+      const midX = (x1 + x2) / 2;
+      edges.push(
+        `<line x1="${x1}" y1="${cy}" x2="${x2}" y2="${cy}" stroke="${color}" stroke-width="${strokeWidth}" class="${pulsing ? "pulse-edge" : ""}" />`
+      );
+      edges.push(
+        `<text x="${midX}" y="${cy - 10}" text-anchor="middle" fill="${color}" font-size="9" font-family="var(--mono)">${precision}</text>`
+      );
+      if (pulsing) {
+        edges.push(
+          `<circle r="4.5" fill="${color}"><animateMotion dur="${dur}s" repeatCount="indefinite" path="M${x1},${cy} L${x2},${cy}" /></circle>`
+        );
+      }
+    }
+    const boxes = nodes.map((n, idx) => {
+      const cx = count === 1 ? w / 2 : padX + idx * stepX;
+      const baseId = n.id.replace("#ret", "");
+      const stroke = baseId === selectedPeerId2 ? "#06b6d4" : n.status === "QUARANTINED" ? "#ef4444" : n.status === "DEGRADED" ? "#f59e0b" : "#1e293b";
+      return `
+      <g class="topo-node" data-peer-id="${escapeHtml(baseId)}" style="cursor:pointer">
+        <rect x="${cx - 42}" y="${cy - 30}" width="84" height="60" rx="10" fill="#161d26" stroke="${stroke}" stroke-width="2" />
+        <text x="${cx}" y="${cy - 8}" text-anchor="middle" fill="#06b6d4" font-size="11" font-family="var(--mono)">${escapeHtml(n.label)}</text>
+        <text x="${cx}" y="${cy + 9}" text-anchor="middle" fill="#e2e8f0" font-size="10" font-family="var(--mono)">${escapeHtml(n.sub)}</text>
+        <text x="${cx}" y="${cy + 23}" text-anchor="middle" fill="#94a3b8" font-size="9" font-family="var(--mono)">${n.steps !== void 0 ? `fwd=${n.steps}` : escapeHtml(n.status)}</text>
+      </g>
+    `;
+    });
+    svgEl.innerHTML = `<rect x="0" y="0" width="${w}" height="${h}" fill="#0b0f14" />${edges.join("")}${boxes.join("")}`;
+    for (const g of Array.from(svgEl.querySelectorAll(".topo-node"))) {
+      g.addEventListener("click", () => {
+        const pid = g.dataset.peerId;
+        if (pid) onSelect(pid);
+      });
+    }
+  }
+  function isIntermediatePipelineStage(peer, totalLayers) {
+    const start = Number(peer.layer_range?.start || 0);
+    const end = Number(peer.layer_range?.end || 0);
+    const layerCount = Math.max(0, end - start);
+    return totalLayers > 0 && layerCount > 0 && end < totalLayers;
+  }
+  function computePeerRates(peerCounters2, peerId, nowTokens, nowSteps, nowAt) {
+    const prev = peerCounters2.get(peerId);
+    const points = prev?.history ? prev.history.slice() : prev ? [{ tokens: prev.tokens, steps: prev.steps ?? 0, at: prev.at }] : [];
+    const last = points[points.length - 1];
+    const isDuplicateClickRender = last !== void 0 && nowAt - last.at < 200 && nowTokens === last.tokens && nowSteps === last.steps;
+    if (!isDuplicateClickRender) {
+      points.push({ tokens: nowTokens, steps: nowSteps, at: nowAt });
+      while (points.length > 2 && points[0] && nowAt - points[0].at > PEER_RATE_WINDOW_MS) {
+        points.shift();
+      }
+    }
+    peerCounters2.set(peerId, { tokens: nowTokens, steps: nowSteps, at: nowAt, history: points });
+    const anchor = points[0];
+    const latest = points[points.length - 1];
+    if (!anchor || !latest || latest.at <= anchor.at) {
+      return { tokRate: 0, stepRate: 0 };
+    }
+    const dtSec = (latest.at - anchor.at) / 1e3;
+    return {
+      tokRate: Math.max(0, (latest.tokens - anchor.tokens) / dtSec),
+      stepRate: Math.max(0, (latest.steps - anchor.steps) / dtSec)
+    };
+  }
+  function renderInspector(inspectorEl, peer, totalLayers = 0) {
+    if (!peer) {
+      inspectorEl.textContent = "Select a stage or node card to inspect hardware, KV, and audit telemetry.";
+      return;
+    }
+    const adapters = Array.isArray(peer.advertised_adapters) && peer.advertised_adapters.length ? peer.advertised_adapters.join(", ") : "none";
+    const intermediate = isIntermediatePipelineStage(peer, totalLayers);
+    const stageMetricsLine = intermediate ? `slice=[${Number(peer.layer_range?.start || 0)}..${Number(peer.layer_range?.end || 0)}) \xB7 forward_steps=${Number(peer.forward_steps || 0)} \xB7 forwarded=${Number(peer.forwarded_tokens || 0)} \xB7 stage=intermediate (activation pass)` : `slice=[${Number(peer.layer_range?.start || 0)}..${Number(peer.layer_range?.end || 0)}) \xB7 forward_steps=${Number(peer.forward_steps || 0)} \xB7 verified=${Number(peer.verified_tokens || 0)} \xB7 forwarded=${Number(peer.forwarded_tokens || 0)}`;
+    inspectorEl.innerHTML = `
+    <div><strong>Node ${escapeHtml(peer.peer_id)}</strong> (${escapeHtml(peer.health_status || "HEALTHY")})</div>
+    <div>addr=${escapeHtml(peer.listen_addr || "local")} \xB7 role=${escapeHtml(peer.role || "Worker")} \xB7 spec=${escapeHtml(peer.specialization || "Balanced")} \xB7 mode=${escapeHtml(peer.execution_mode)}</div>
+    <div>${stageMetricsLine}</div>
+    <div>kv=${escapeHtml(peer.kv_quant_mode || "auto")} (${Number(peer.kv_compression_ratio || 1).toFixed(2)}x, saved=${Number(peer.kv_saved_bytes || 0)} B) \xB7 sessions=${Number(peer.active_sessions || 0)} \xB7 queue=${Number(peer.queue_depth || 0)}</div>
+    <div>cpu=${Number(peer.cpu_load_pct || 0).toFixed(1)}% \xB7 ram=${Number(peer.ram_used_mb || 0)}/${Number(peer.available_ram_mb || 0)} MB \xB7 vram=${Number(peer.available_vram_mb || 0)} MB \xB7 audit_rate=${(Number(peer.audit_rate ?? 1) * 100).toFixed(1)}% \xB7 rag=${Number(peer.rag_documents || 0)}docs/${Number(peer.rag_chunks || 0)}ch \xB7 adapters=${escapeHtml(adapters)}</div>
+  `;
+  }
+  function renderMachineCard(group, totalLayers, selectedPeerId2, peerCounters2) {
+    const cards = group.peers.map((peer) => {
+      const start = Number(peer.layer_range?.start || 0);
+      const end = Number(peer.layer_range?.end || 0);
+      const layerCount = Math.max(0, end - start);
+      const pct = totalLayers > 0 ? layerCount / totalLayers * 100 : 0;
+      const nowTokens = Number(peer.verified_tokens || 0);
+      const nowSteps = Number(peer.forward_steps || 0);
+      const nowAt = Date.now();
+      const { tokRate, stepRate } = computePeerRates(peerCounters2, peer.peer_id, nowTokens, nowSteps, nowAt);
+      const intermediate = isIntermediatePipelineStage(peer, totalLayers);
+      const hasGpu = Number(peer.available_vram_mb || 0) > 0;
+      const computeBadge = hasGpu ? `GPU \xB7 ${(peer.available_vram_mb / 1024).toFixed(1)}G VRAM` : `CPU \xB7 ${(peer.available_ram_mb / 1024).toFixed(1)}G RAM`;
+      const health = normalizeHealthStatus(peer.health_status);
+      const sel = peer.peer_id === selectedPeerId2 ? "stage selected" : "stage";
+      const stageLabel = layerCount > 0 ? `[${start}..${end})` : peer.role || "Edge";
+      const rttLabel = peer.rtt_ms !== null && Number.isFinite(Number(peer.rtt_ms)) ? `${Number(peer.rtt_ms).toFixed(2)} ms` : "rtt n/a";
+      const telemetryLine = intermediate ? `fwd=${nowSteps} \xB7 q=${Number(peer.queue_depth || 0)} \xB7 ${stepRate.toFixed(1)} steps/s` : `fwd=${nowSteps} \xB7 verified=${Math.floor(nowTokens)} \xB7 q=${Number(peer.queue_depth || 0)} \xB7 ${tokRate.toFixed(1)} tok/s`;
+      return `
+        <div class="${sel}" data-peer-id="${escapeHtml(peer.peer_id)}">
+          <div class="stage-head">
+            <span class="stage-title">${escapeHtml(shortPeer2(peer.peer_id))} \xB7 ${escapeHtml(stageLabel)}</span>
+            <span class="dash-badge ${healthBadgeClass(health)}">${escapeHtml(health)}</span>
+          </div>
+          <div class="stage-head">
+            <span class="pill">${escapeHtml(computeBadge)}</span>
+            <span class="pill ${classForRtt(peer.rtt_ms)}">${rttLabel}</span>
+          </div>
+          <div class="stage-meter"><div class="stage-fill" style="width:${Math.max(4, Math.min(100, pct))}%"></div></div>
+          <div class="mono">${telemetryLine}</div>
+        </div>
+      `;
+    }).join("");
+    return `
+    <div class="machine-card">
+      <div class="machine-head">
+        <span>${escapeHtml(formatHostLabel(group.hostIp))}</span>
+        <span class="pill">${group.peers.length} node(s) \xB7 ${(group.totalRamMb / 1024).toFixed(1)}G RAM${group.totalVramMb > 0 ? ` / ${(group.totalVramMb / 1024).toFixed(1)}G VRAM` : ""}</span>
+      </div>
+      <div class="stage-row">${cards}</div>
+    </div>
+  `;
+  }
+  function renderPipelineTopology(status, coverage, opts) {
+    const { peerCounters: peerCounters2, prevForwards: prevForwards2, selectedPeerId: selectedPeerId2, onSelect } = opts;
+    const pipelineMetaEl = document.getElementById("pipeline-meta");
+    const coverageEl = document.getElementById("pipeline-coverage");
+    const gapsEl = document.getElementById("pipeline-gaps");
+    const svgEl = document.getElementById("pipeline-svg");
+    const machinesEl = document.getElementById("pipeline-machines");
+    const inspectorEl = document.getElementById("node-inspector");
+    if (!pipelineMetaEl || !coverageEl || !gapsEl || !svgEl || !machinesEl || !inspectorEl) return;
+    const totalLayers = Number(status.total_layers || 0);
+    const peers = (status.peers || []).slice().sort((a, b) => (a.layer_range?.start || 0) - (b.layer_range?.start || 0));
+    const stages = Array.isArray(status.stages) && status.stages.length ? status.stages : peers.filter((p) => Number(p.layer_range?.end || 0) > Number(p.layer_range?.start || 0)).map((p, idx) => ({
+      stage_index: idx,
+      peer_id: p.peer_id,
+      layer_range: p.layer_range,
+      status: p.health_status || "HEALTHY",
+      rtt_ms: p.rtt_ms,
+      forward_steps: p.forward_steps || 0
+    }));
+    pipelineMetaEl.textContent = `peer=${shortPeer2(status.peer_id)} mode=${status.local_model?.execution_mode ?? "Gateway"} total_layers=${totalLayers || "unknown"}`;
+    coverageEl.innerHTML = !totalLayers || totalLayers <= 0 ? "" : coverage.spans.filter((s) => s.end > s.start).map(
+      (s) => `<div class="coverage-span" style="left:${s.start / totalLayers * 100}%;width:${Math.max(
+        1,
+        (s.end - s.start) / totalLayers * 100
+      )}%"></div>`
+    ).join("");
+    gapsEl.innerHTML = coverage.gaps.length ? coverage.gaps.map((g) => `<div class="gap">Layer gap detected: [${g.start}..${g.end})</div>`).join("") : "";
+    const selectPeer = (pid) => {
+      onSelect(pid);
+      renderPipelineTopology(status, coverage, { ...opts, selectedPeerId: pid });
+    };
+    renderTopologySvg(svgEl, status, stages, prevForwards2, selectedPeerId2, selectPeer);
+    for (const s of stages) prevForwards2.set(s.peer_id, Number(s.forward_steps || 0));
+    if (!peers.length) {
+      machinesEl.innerHTML = `<div class="gap">No registered peers available.</div>`;
+      renderInspector(inspectorEl, null);
+      return;
+    }
+    const machineGroups = groupPeersByMachine(peers);
+    machinesEl.innerHTML = machineGroups.map((g) => renderMachineCard(g, totalLayers, selectedPeerId2, peerCounters2)).join("");
+    for (const el of Array.from(machinesEl.querySelectorAll(".stage"))) {
+      el.addEventListener("click", () => {
+        const pid = el.dataset.peerId;
+        if (pid) selectPeer(pid);
+      });
+    }
+    const inspected = peers.find((p) => p.peer_id === selectedPeerId2) ?? peers[0] ?? null;
+    renderInspector(inspectorEl, inspected, totalLayers);
+  }
+
+  // src/dashboard/setup-wizard.ts
+  var WIZARD_DISMISSED_KEY = "harmony.wizard.dismissed";
+  function detectDefaultShellTarget() {
+    if (typeof navigator === "undefined") return "posix";
+    const ua = navigator.userAgent ?? "";
+    const platform = navigator.platform ?? "";
+    if (/windows/i.test(ua) || /^win/i.test(platform)) {
+      return "windows";
+    }
+    return "posix";
+  }
+  function formatCommandForShell(rawCommand, shell) {
+    const trimmed = rawCommand.trim();
+    if (!trimmed) return "";
+    let threads = null;
+    let rest = trimmed;
+    const posixThreadMatch = rest.match(/^RAYON_NUM_THREADS=(\S+)\s+([\s\S]+)$/);
+    const psThreadMatch = rest.match(/^\$env:RAYON_NUM_THREADS\s*=\s*"([^"]+)"\s*;\s*([\s\S]+)$/);
+    if (posixThreadMatch?.[1] && posixThreadMatch[2]) {
+      threads = posixThreadMatch[1];
+      rest = posixThreadMatch[2].trim();
+    } else if (psThreadMatch?.[1] && psThreadMatch[2]) {
+      threads = psThreadMatch[1];
+      rest = psThreadMatch[2].trim();
+    }
+    rest = rest.replace(/^(?:\.\\target\\release\\|\.\/target\/release\/)?harmony(?:\.exe)?\b/, "").trim();
+    if (shell === "windows") {
+      const exe = rest ? `harmony.exe ${rest}` : "harmony.exe";
+      return threads ? `$env:RAYON_NUM_THREADS="${threads}"; ${exe}` : exe;
+    }
+    const bin = rest ? `harmony ${rest}` : "harmony";
+    return threads ? `RAYON_NUM_THREADS=${threads} ${bin}` : bin;
+  }
+  function buildClusterSecretHint(shell) {
+    if (shell === "windows") {
+      return {
+        label: "Non-loopback (0.0.0.0) admission requires the same --cluster-secret on all nodes:",
+        snippet: "$env:CLUSTER_SECRET = (openssl rand -hex 32)"
+      };
+    }
+    return {
+      label: "Non-loopback (0.0.0.0) admission requires the same --cluster-secret on all nodes:",
+      snippet: "export CLUSTER_SECRET=$(openssl rand -hex 32)"
+    };
+  }
+  function resolvePhysicalCores(host) {
+    const logical = Math.max(1, Math.floor(host.logical_cores || 1));
+    const physical = Math.floor(host.physical_cores || 0);
+    if (physical > 0) {
+      return Math.min(physical, logical);
+    }
+    return logical > 1 ? Math.max(1, Math.floor(logical / 2)) : 1;
+  }
+  function escapeHtml2(raw) {
+    return raw.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+  }
+  function copyText(text, statusEl, label) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      void navigator.clipboard.writeText(text).then(() => {
+        statusEl.textContent = `Copied ${label}.`;
+      }).catch(() => {
+        statusEl.textContent = `${label}: ${text}`;
+      });
+    } else {
+      statusEl.textContent = `${label}: ${text}`;
+    }
+  }
+  var SetupWizardController = class {
+    overlayEl;
+    openBtn;
+    closeBtn;
+    osPosixBtn;
+    osWindowsBtn;
+    modeSimpleBtn;
+    modeDetailedBtn;
+    simpleViewEl;
+    detailedViewEl;
+    statusEl;
+    capacityBannerEl;
+    commandsOutputEl;
+    hardwareTableEl;
+    modelsTableEl;
+    ramSliderEl;
+    ramValueEl;
+    vramSliderEl;
+    vramValueEl;
+    ragTokensEl;
+    layersInputEl;
+    cmdTabsEl;
+    secretHintEl;
+    cmdPreviewEl;
+    endpointsListEl;
+    applySimpleBtn;
+    applyDetailedBtn;
+    rec = null;
+    viewMode = "simple";
+    shellTarget = detectDefaultShellTarget();
+    workload = "all-rounder";
+    preset = "balanced";
+    selectedModelId = "";
+    activeCmdIndex = 0;
+    constructor() {
+      this.overlayEl = mustGetElementById("setup-wizard-overlay");
+      this.openBtn = mustGetElementById("open-setup-wizard");
+      this.closeBtn = mustGetElementById("wizard-close");
+      this.osPosixBtn = document.getElementById("wizard-os-posix");
+      this.osWindowsBtn = document.getElementById("wizard-os-windows");
+      this.modeSimpleBtn = mustGetElementById("wizard-mode-simple");
+      this.modeDetailedBtn = mustGetElementById("wizard-mode-detailed");
+      this.simpleViewEl = mustGetElementById("wizard-simple-view");
+      this.detailedViewEl = mustGetElementById("wizard-detailed-view");
+      this.statusEl = mustGetElementById("wizard-status");
+      this.capacityBannerEl = mustGetElementById("wizard-capacity-banner");
+      this.commandsOutputEl = mustGetElementById("wizard-commands-output");
+      this.hardwareTableEl = mustGetElementById("wizard-hardware-table");
+      this.modelsTableEl = mustGetElementById("wizard-models-table");
+      this.ramSliderEl = mustGetElementById("wizard-ram-slider");
+      this.ramValueEl = mustGetElementById("wizard-ram-value");
+      this.vramSliderEl = mustGetElementById("wizard-vram-slider");
+      this.vramValueEl = mustGetElementById("wizard-vram-value");
+      this.ragTokensEl = mustGetElementById("wizard-rag-tokens");
+      this.layersInputEl = mustGetElementById("wizard-layers-input");
+      this.cmdTabsEl = mustGetElementById("wizard-cmd-tabs");
+      this.secretHintEl = document.getElementById("wizard-secret-hint");
+      this.cmdPreviewEl = mustGetElementById("wizard-cmd-preview");
+      this.endpointsListEl = mustGetElementById("wizard-endpoints-list");
+      this.applySimpleBtn = mustGetElementById("wizard-apply-simple");
+      this.applyDetailedBtn = mustGetElementById("wizard-apply-detailed");
+      this.syncShellButtons();
+      this.bindEvents();
+    }
+    hasLoaded() {
+      return this.rec !== null;
+    }
+    async initOnBoot() {
+      try {
+        const rec = await apiGetRecommendation();
+        this.applyRecommendation(rec);
+        const dismissed = this.isDismissed();
+        if (!rec.is_configured && !dismissed) {
+          this.setViewMode("simple");
+          this.open();
+        } else {
+          this.close(false);
+        }
+      } catch (err) {
+        this.statusEl.textContent = err instanceof Error ? err.message : "Advisor unavailable";
+      }
+    }
+    open() {
+      this.overlayEl.classList.add("show");
+      this.overlayEl.setAttribute("aria-hidden", "false");
+      document.body.classList.add("modal-open");
+    }
+    close(rememberDismiss = true) {
+      this.overlayEl.classList.remove("show");
+      this.overlayEl.setAttribute("aria-hidden", "true");
+      document.body.classList.remove("modal-open");
+      if (rememberDismiss) {
+        try {
+          sessionStorage.setItem(WIZARD_DISMISSED_KEY, "1");
+        } catch {
+        }
+      }
+    }
+    isDismissed() {
+      try {
+        return sessionStorage.getItem(WIZARD_DISMISSED_KEY) === "1";
+      } catch {
+        return false;
+      }
+    }
+    setViewMode(mode) {
+      this.viewMode = mode;
+      const isSimple = mode === "simple";
+      this.simpleViewEl.hidden = !isSimple;
+      this.detailedViewEl.hidden = isSimple;
+      this.modeSimpleBtn.classList.toggle("active", isSimple);
+      this.modeDetailedBtn.classList.toggle("active", !isSimple);
+    }
+    setShellTarget(target) {
+      this.shellTarget = target;
+      this.syncShellButtons();
+      if (this.rec) {
+        this.renderSimpleCommandsOutput(this.rec);
+        this.renderCommandsAndEndpoints(this.rec);
+      }
+    }
+    syncShellButtons() {
+      this.osPosixBtn?.classList.toggle("active", this.shellTarget === "posix");
+      this.osWindowsBtn?.classList.toggle("active", this.shellTarget === "windows");
+    }
+    bindEvents() {
+      this.openBtn.addEventListener("click", () => {
+        this.open();
+        if (!this.rec) {
+          void this.refreshRecommendation();
+        }
+      });
+      this.closeBtn.addEventListener("click", () => this.close(true));
+      this.osPosixBtn?.addEventListener("click", () => this.setShellTarget("posix"));
+      this.osWindowsBtn?.addEventListener("click", () => this.setShellTarget("windows"));
+      this.overlayEl.addEventListener("click", (e) => {
+        if (e.target === this.overlayEl) this.close(true);
+      });
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && this.overlayEl.isConnected && this.overlayEl.classList.contains("show") && !document.body.classList.contains("auth-locked")) {
+          e.preventDefault();
+          this.close(true);
+        }
+      });
+      this.modeSimpleBtn.addEventListener("click", () => this.setViewMode("simple"));
+      this.modeDetailedBtn.addEventListener("click", () => this.setViewMode("detailed"));
+      for (const card of this.overlayEl.querySelectorAll("[data-workload]")) {
+        card.addEventListener("click", () => {
+          const w = card.dataset.workload;
+          if (!w) return;
+          this.workload = w;
+          this.syncWorkloadActive();
+          void this.refreshRecommendation(true);
+        });
+      }
+      for (const btn of this.overlayEl.querySelectorAll("[data-preset]")) {
+        btn.addEventListener("click", () => {
+          const p = btn.dataset.preset;
+          if (!p) return;
+          this.preset = p;
+          this.syncPresetActive();
+          void this.refreshRecommendation(true);
+        });
+      }
+      this.ramSliderEl.addEventListener("input", () => {
+        const val = Number(this.ramSliderEl.value || 0);
+        this.ramValueEl.textContent = `${val.toFixed(1)} GB`;
+      });
+      this.vramSliderEl.addEventListener("input", () => {
+        const val = Number(this.vramSliderEl.value || 0);
+        this.vramValueEl.textContent = `${val.toFixed(1)} GB`;
+      });
+      this.applySimpleBtn.addEventListener("click", () => {
+        void this.saveProfile(false);
+      });
+      this.applyDetailedBtn.addEventListener("click", () => {
+        void this.saveProfile(true);
+      });
+    }
+    async refreshRecommendation(preferWorkloadTop = false) {
+      this.statusEl.textContent = "Scanning cluster & ranking models...";
+      try {
+        const rec = await apiGetRecommendation({ workload: this.workload, preset: this.preset });
+        this.applyRecommendation(rec, preferWorkloadTop);
+        this.statusEl.textContent = rec.is_configured ? "Active profile loaded" : "Ready";
+      } catch (err) {
+        this.statusEl.textContent = err instanceof Error ? err.message : "Failed to fetch recommendation";
+      }
+    }
+    async saveProfile(fromDetailed) {
+      if (!this.rec) return;
+      const model = this.selectedModel() ?? this.rec.recommended_models[0];
+      if (!model) {
+        this.statusEl.textContent = "No eligible model selected.";
+        return;
+      }
+      const payload = fromDetailed ? {
+        workload: this.workload,
+        preset: this.preset,
+        selected_model_id: model.model_id,
+        contribute_ram_gb: Number(this.ramSliderEl.value || this.rec.contribute_ram_gb),
+        contribute_vram_gb: Number(this.vramSliderEl.value || this.rec.contribute_vram_gb),
+        rayon_num_threads: this.rec.rayon_num_threads,
+        layers: this.layersInputEl.value.trim() || this.rec.suggested_layers,
+        rag_max_context_tokens: Number(this.ragTokensEl.value || this.rec.rag_max_context_tokens),
+        max_knowledge_gb: this.rec.max_knowledge_gb,
+        trusted_providers: this.rec.active_profile?.trusted_providers ?? ["huggingface"]
+      } : {
+        workload: this.workload,
+        preset: this.preset,
+        selected_model_id: model.model_id,
+        contribute_ram_gb: this.rec.contribute_ram_gb,
+        contribute_vram_gb: this.rec.contribute_vram_gb,
+        rayon_num_threads: this.rec.rayon_num_threads,
+        layers: this.rec.suggested_layers === "none" ? "auto" : this.rec.suggested_layers,
+        rag_max_context_tokens: this.rec.rag_max_context_tokens,
+        max_knowledge_gb: this.rec.max_knowledge_gb,
+        trusted_providers: this.rec.active_profile?.trusted_providers ?? ["huggingface"]
+      };
+      this.statusEl.textContent = "Saving node-profile.json...";
+      try {
+        const saved = await apiSaveProfile(payload);
+        this.applyRecommendation(saved);
+        this.renderSimpleCommandsOutput(saved);
+        this.statusEl.textContent = `Saved active profile (${model.repo_id}).`;
+      } catch (err) {
+        this.statusEl.textContent = err instanceof Error ? err.message : "Failed to save profile";
+      }
+    }
+    applyRecommendation(rec, preferWorkloadTop = false) {
+      this.rec = rec;
+      this.workload = rec.workload;
+      this.preset = rec.preset;
+      const matchesSavedWorkload = !preferWorkloadTop && rec.active_profile?.workload === rec.workload;
+      const preferredId = matchesSavedWorkload ? rec.active_profile?.selected_model_id : void 0;
+      const matchedPreferred = preferredId ? rec.recommended_models.find((m) => m.model_id === preferredId)?.model_id : void 0;
+      const firstFitting = rec.recommended_models.find((m) => m.fits_cluster)?.model_id;
+      this.selectedModelId = matchedPreferred ?? firstFitting ?? rec.recommended_models[0]?.model_id ?? "";
+      this.activeCmdIndex = 0;
+      this.syncWorkloadActive();
+      this.syncPresetActive();
+      this.syncSliders(rec);
+      this.renderSimpleBanner(rec);
+      this.renderHardwareTable(rec);
+      this.renderModelsTable(rec);
+      this.renderCommandsAndEndpoints(rec);
+      this.renderSimpleCommandsOutput(rec);
+    }
+    selectedModel() {
+      if (!this.rec) return void 0;
+      return this.rec.recommended_models.find((m) => m.model_id === this.selectedModelId) ?? this.rec.recommended_models[0];
+    }
+    syncWorkloadActive() {
+      for (const card of this.overlayEl.querySelectorAll("[data-workload]")) {
+        card.classList.toggle("active", card.dataset.workload === this.workload);
+      }
+    }
+    syncPresetActive() {
+      for (const btn of this.overlayEl.querySelectorAll("[data-preset]")) {
+        btn.classList.toggle("active", btn.dataset.preset === this.preset);
+      }
+    }
+    syncSliders(rec) {
+      const maxRam = Math.max(0.5, Math.round(rec.scan.local_host.available_ram_mb / 1024 * 2) / 2);
+      this.ramSliderEl.max = String(maxRam);
+      this.ramSliderEl.value = String(rec.contribute_ram_gb);
+      this.ramValueEl.textContent = `${rec.contribute_ram_gb.toFixed(1)} GB`;
+      const usableVramMb = rec.scan.local_host.gpus.filter((g) => !g.unified_memory).reduce((acc, g) => acc + g.usable_vram_mb, 0);
+      const maxVram = Math.max(0, Math.round(usableVramMb / 1024 * 2) / 2);
+      this.vramSliderEl.max = String(Math.max(maxVram, rec.contribute_vram_gb));
+      this.vramSliderEl.value = String(rec.contribute_vram_gb);
+      this.vramValueEl.textContent = `${rec.contribute_vram_gb.toFixed(1)} GB`;
+      this.ragTokensEl.value = String(rec.rag_max_context_tokens);
+      this.layersInputEl.value = rec.suggested_layers === "none" ? "auto" : rec.suggested_layers;
+    }
+    renderSimpleBanner(rec) {
+      const top = rec.recommended_models[0];
+      if (!top) {
+        this.capacityBannerEl.textContent = rec.plain_english_summary;
+        return;
+      }
+      const replicaText = top.replica_tier_label;
+      this.capacityBannerEl.innerHTML = `
+      <div><strong>${escapeHtml2(rec.plain_english_summary)}</strong></div>
+      <div class="wizard-pills">
+        <span class="dash-badge ok">${escapeHtml2(top.provider_badge)}</span>
+        <span class="pill">${escapeHtml2(top.spdx_license)}</span>
+        <span class="pill">${escapeHtml2(replicaText)}</span>
+        <span class="pill">${escapeHtml2(top.repo_id)}</span>
+        <span class="pill">${escapeHtml2(top.estimated_tok_per_sec_band)}</span>
+      </div>
+    `;
+    }
+    renderSimpleCommandsOutput(rec) {
+      const model = this.selectedModel() ?? rec.recommended_models[0];
+      if (!model) {
+        this.commandsOutputEl.hidden = true;
+        return;
+      }
+      const formattedPrimary = model.node_commands.map((cmd) => ({
+        ...cmd,
+        command: formatCommandForShell(cmd.command, this.shellTarget)
+      }));
+      const formattedReplicas = (model.replica_node_commands ?? []).map((cmd) => ({
+        ...cmd,
+        command: formatCommandForShell(cmd.command, this.shellTarget)
+      }));
+      const needsSecretHint = [...formattedPrimary, ...formattedReplicas].some(
+        (c) => c.command.includes("--cluster-secret") || c.command.includes("0.0.0.0:")
+      );
+      const secretHint = needsSecretHint ? buildClusterSecretHint(this.shellTarget) : null;
+      const secretHintHtml = secretHint ? `<div class="wizard-cmd-card">
+          <div class="mono">${escapeHtml2(secretHint.label)}</div>
+          <pre>${escapeHtml2(secretHint.snippet)}</pre>
+        </div>` : "";
+      const headingLabel = rec.is_configured && rec.active_profile?.selected_model_id === model.model_id ? "Active Model" : "Recommended Model Preview";
+      const cmdHtml = formattedPrimary.map(
+        (cmd, idx) => `
+          <div class="wizard-cmd-card">
+            <div class="mono">${escapeHtml2(cmd.label)}</div>
+            <pre>${escapeHtml2(cmd.command)}</pre>
+            <button type="button" class="btn copy-cmd-btn" data-copy-cmd="${idx}">Copy Command</button>
+          </div>
+        `
+      ).join("");
+      const replicaHtml = formattedReplicas.length ? `<details class="wizard-replica-commands">
+          <summary class="mono">Optional: Multi-Worker / HA Replica Commands (${formattedReplicas.length})</summary>
+          ${formattedReplicas.map(
+        (cmd, idx) => `
+                <div class="wizard-cmd-card">
+                  <div class="mono">${escapeHtml2(cmd.label)}</div>
+                  <pre>${escapeHtml2(cmd.command)}</pre>
+                  <button type="button" class="btn copy-cmd-btn" data-copy-replica="${idx}">Copy Command</button>
+                </div>
+              `
+      ).join("")}
+        </details>` : "";
+      const eps = rec.endpoints;
+      this.commandsOutputEl.innerHTML = `
+      <div class="mono">${headingLabel}: <strong>${escapeHtml2(model.repo_id)}</strong></div>
+      ${secretHintHtml}
+      ${cmdHtml}
+      ${replicaHtml}
+      <div class="endpoint-pills">
+        <span class="pill">${escapeHtml2(eps.chat_completions_url)}</span>
+        <span class="pill">${escapeHtml2(eps.rag_documents_url)}</span>
+        <span class="pill">${escapeHtml2(eps.a2a_tasks_url)}</span>
+        <span class="pill">${escapeHtml2(eps.mcp_stdio_command)}</span>
+      </div>
+    `;
+      this.commandsOutputEl.hidden = false;
+      for (const btn of this.commandsOutputEl.querySelectorAll("[data-copy-cmd]")) {
+        btn.addEventListener("click", () => {
+          const idx = Number(btn.dataset.copyCmd ?? 0);
+          const target = formattedPrimary[idx];
+          if (target) copyText(target.command, this.statusEl, target.label);
+        });
+      }
+      for (const btn of this.commandsOutputEl.querySelectorAll("[data-copy-replica]")) {
+        btn.addEventListener("click", () => {
+          const idx = Number(btn.dataset.copyReplica ?? 0);
+          const target = formattedReplicas[idx];
+          if (target) copyText(target.command, this.statusEl, target.label);
+        });
+      }
+    }
+    renderHardwareTable(rec) {
+      const host = rec.scan.local_host;
+      const gpuLines = host.gpus.length ? host.gpus.map(
+        (g) => `${escapeHtml2(g.vendor)} ${escapeHtml2(g.name)} (${g.usable_vram_mb} MB usable / ${g.display_reserve_mb} MB reserve)`
+      ).join("<br />") : "CPU / TurboQuant only";
+      const gapText = rec.scan.mesh.uncovered_gaps.length ? rec.scan.mesh.uncovered_gaps.map((g) => `[${g.start}..${g.end})`).join(", ") : "None";
+      const peerRows = rec.scan.mesh.peers.map(
+        (p) => `
+          <tr>
+            <td>${escapeHtml2(p.peer_id.slice(0, 12))}</td>
+            <td>${escapeHtml2(p.host_ip)}</td>
+            <td>${p.rtt_ms !== null ? `${p.rtt_ms.toFixed(1)} ms` : "--"}</td>
+            <td>${Math.round(p.available_ram_mb / 1024)} GB RAM / ${Math.round(p.available_vram_mb / 1024)} GB VRAM</td>
+            <td>[${p.layer_range.start}..${p.layer_range.end})</td>
+          </tr>
+        `
+      ).join("");
+      const physicalCores = resolvePhysicalCores(host);
+      this.hardwareTableEl.innerHTML = `
+      <div class="mono">
+        Local: ${physicalCores}P/${host.logical_cores}L cores |
+        ${Math.round(host.available_ram_mb / 1024)} GB free RAM |
+        ${host.free_disk_gb.toFixed(1)} GB free disk |
+        Gaps: ${escapeHtml2(gapText)}
+      </div>
+      <div class="mono">GPU: ${gpuLines}</div>
+      ${peerRows ? `<div class="wizard-table-wrap"><table><thead><tr><th>Peer</th><th>Host IP</th><th>RTT</th><th>Memory</th><th>Layers</th></tr></thead><tbody>${peerRows}</tbody></table></div>` : `<div class="mono">No remote mesh peers discovered yet (seed mode).</div>`}
+    `;
+    }
+    renderModelsTable(rec) {
+      const rows = rec.recommended_models.map((m) => {
+        const checked = m.model_id === this.selectedModelId ? "checked" : "";
+        const execLabel = m.execution_mode === "native_slice" ? "Native Slice" : "Local Runtime";
+        const authTag = m.requires_hf_token ? `<span class="wizard-badge warn">HF_TOKEN Required</span>` : "";
+        const parenIdx = m.replica_tier_label.indexOf(" (");
+        const replicaHead = parenIdx > 0 ? m.replica_tier_label.slice(0, parenIdx) : m.replica_tier_label;
+        const replicaSub = parenIdx > 0 ? m.replica_tier_label.slice(parenIdx + 2).replace(/\)$/, "") : "";
+        return `
+          <tr data-model-row="${escapeHtml2(m.model_id)}">
+            <td><input type="radio" name="wizard-model-choice" value="${escapeHtml2(m.model_id)}" ${checked} /></td>
+            <td>
+              <strong>${escapeHtml2(m.display_name)}</strong>
+              <div><a class="wizard-repo-link" href="${escapeHtml2(m.repo_url)}" target="_blank" rel="noreferrer">${escapeHtml2(m.repo_id)}</a></div>
+            </td>
+            <td>
+              <div class="replica-status">
+                <strong>${escapeHtml2(replicaHead)}</strong>
+                ${replicaSub ? `<span class="muted-subtext">${escapeHtml2(replicaSub)}</span>` : ""}
+              </div>
+            </td>
+            <td><div class="wizard-badge-stack"><span class="wizard-badge">${execLabel}</span>${authTag}</div></td>
+            <td><span class="muted-subtext">${escapeHtml2(m.estimated_tok_per_sec_band)}</span></td>
+            <td><span class="wizard-badge">${escapeHtml2(m.spdx_license)}</span></td>
+          </tr>
+        `;
+      }).join("");
+      this.modelsTableEl.innerHTML = `
+      <table>
+        <thead>
+          <tr><th>Pick</th><th>Model</th><th>Replica Tier</th><th>Execution</th><th>Est. Speed</th><th>License</th></tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>
+    `;
+      for (const radio of this.modelsTableEl.querySelectorAll('input[name="wizard-model-choice"]')) {
+        radio.addEventListener("change", () => {
+          this.selectedModelId = radio.value;
+          this.activeCmdIndex = 0;
+          this.renderCommandsAndEndpoints(rec);
+          this.renderSimpleCommandsOutput(rec);
+        });
+      }
+    }
+    renderCommandsAndEndpoints(rec) {
+      const model = this.selectedModel();
+      const commands = [
+        ...model?.node_commands ?? [],
+        ...(model?.replica_node_commands ?? []).map((cmd) => ({
+          ...cmd,
+          label: `HA Replica: ${cmd.label}`
+        }))
+      ].map((cmd) => ({
+        ...cmd,
+        command: formatCommandForShell(cmd.command, this.shellTarget)
+      }));
+      if (this.activeCmdIndex >= commands.length) this.activeCmdIndex = 0;
+      this.cmdTabsEl.innerHTML = commands.map(
+        (cmd, idx) => `<button type="button" class="mode-btn ${idx === this.activeCmdIndex ? "active" : ""}" data-cmd-index="${idx}">${escapeHtml2(cmd.label)}</button>`
+      ).join("");
+      const activeCommand = commands[this.activeCmdIndex]?.command ?? "";
+      this.cmdPreviewEl.textContent = activeCommand;
+      if (this.secretHintEl) {
+        if (activeCommand.includes("--cluster-secret") || activeCommand.includes("0.0.0.0:")) {
+          const hint = buildClusterSecretHint(this.shellTarget);
+          this.secretHintEl.textContent = `${hint.label} ${hint.snippet}`;
+          this.secretHintEl.hidden = false;
+        } else {
+          this.secretHintEl.textContent = "";
+          this.secretHintEl.hidden = true;
+        }
+      }
+      for (const btn of this.cmdTabsEl.querySelectorAll("[data-cmd-index]")) {
+        btn.addEventListener("click", () => {
+          this.activeCmdIndex = Number(btn.dataset.cmdIndex ?? 0);
+          this.renderCommandsAndEndpoints(rec);
+        });
+      }
+      const eps = rec.endpoints;
+      const pills = [
+        ["OpenAI Chat", eps.chat_completions_url],
+        ["RAG Docs", eps.rag_documents_url],
+        ["A2A Tasks", eps.a2a_tasks_url],
+        ["MCP Server", eps.mcp_stdio_command]
+      ];
+      this.endpointsListEl.innerHTML = pills.map(
+        ([label, value], idx) => `<button type="button" class="chip" data-copy-ep="${idx}">${escapeHtml2(label)}: ${escapeHtml2(value)}</button>`
+      ).join("");
+      for (const btn of this.endpointsListEl.querySelectorAll("[data-copy-ep]")) {
+        btn.addEventListener("click", () => {
+          const idx = Number(btn.dataset.copyEp ?? 0);
+          const item = pills[idx];
+          if (item) copyText(item[1], this.statusEl, item[0]);
+        });
+      }
+    }
+  };
+
+  // src/dashboard/app.ts
+  var HISTORY_LIMIT = 60;
+  var kpisEl = mustGetElementById("kpis");
+  var corpusBodyEl = mustGetElementById("corpus-body");
+  var metricsBodyEl = mustGetElementById("metrics-body");
+  var refreshRateEl = mustGetElementById("refresh-rate");
+  var toggleRefreshEl = mustGetElementById("toggle-refresh");
+  var lastRefreshEl = mustGetElementById("last-refresh");
+  var connBadgeEl = mustGetElementById("connection-badge");
+  var wizard = new SetupWizardController();
+  var history = [];
+  var peerCounters = /* @__PURE__ */ new Map();
+  var prevForwards = /* @__PURE__ */ new Map();
+  var hiddenRttPeers = /* @__PURE__ */ new Set();
+  var selectedPeerId = null;
+  function parsePrometheus(text) {
+    const help = {};
+    const type = {};
+    const samples = [];
+    for (const raw of text.split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line) continue;
+      if (line.startsWith("# HELP ")) {
+        const rest = line.slice(7);
+        const sp = rest.indexOf(" ");
+        if (sp > 0) help[rest.slice(0, sp)] = rest.slice(sp + 1);
+        continue;
+      }
+      if (line.startsWith("# TYPE ")) {
+        const [name, kind] = line.slice(7).split(/\s+/, 2);
+        if (name && kind) type[name] = kind;
+        continue;
+      }
+      const m = line.match(/^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{.*\})?\s+([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)$/);
+      if (!m?.[1] || !m[3]) continue;
+      const labels = {};
+      if (m[2]?.startsWith("{")) {
+        const parts = m[2].slice(1, -1).match(/(?:[^,"]|"(?:\\.|[^"\\])*")+/g) ?? [];
+        for (const part of parts) {
+          const idx = part.indexOf("=");
+          if (idx > 0) labels[part.slice(0, idx).trim()] = part.slice(idx + 1).trim().replace(/^"|"$/g, "");
+        }
+      }
+      samples.push({ name: m[1], labels, value: Number(m[3]) });
+    }
+    return { help, type, samples };
+  }
+  function setConnectionStatus(live, detail = "") {
+    connBadgeEl.className = live ? "dash-badge ok" : "dash-badge warn";
+    connBadgeEl.textContent = live ? "Live" : detail ? `Reconnecting (${detail})` : "Reconnecting";
+  }
+  var credentialsController = new CredentialsController({
+    onCredentialsRotated: () => {
+      void poller.runOnce();
+    },
+    onAcked: () => {
+      void poller.runOnce();
+    }
+  });
+  var authModal = new AuthModalController({
+    onAuthStatusChange: setConnectionStatus,
+    onAuthenticated: () => {
+      void poller.runOnce();
+      if (!wizard.hasLoaded()) {
+        void wizard.initOnBoot();
+      }
+    }
+  });
+  async function pollOnce() {
+    const [status, metricsText] = await Promise.all([apiGetStatus(), apiGetMetrics()]);
+    authModal.setAuthState(Boolean(status.api_auth_enabled), true);
+    if (authModal.isOpen() && !authModal.isManualOpen()) {
+      authModal.hide(true);
+    }
+    credentialsController.updateFromStatus(status);
+    const metrics = parsePrometheus(metricsText);
+    const peerMap = new Map((status.peers || []).map((p) => [p.peer_id, p]));
+    const coverage = computeCoverage(status);
+    const totalVerified = Number(
+      metricValue(metrics, "harmony_verified_tokens_total") || status.verified_tokens_total || 0
+    );
+    const now = Date.now();
+    const backendToks = Number(
+      status.tokens_per_second || metricValue(metrics, "harmony_tokens_per_second") || 0
+    );
+    const throughputToks = computeRollingThroughputToks(history, now, totalVerified, backendToks);
+    const kvSessions = Number(
+      metricValue(metrics, "harmony_active_kv_sessions") || status.active_kv_sessions || 0
+    );
+    const rttByPeer = {};
+    for (const s of metrics.samples) {
+      if (s.name === "harmony_peer_rtt_ms" && s.labels.peer_id) {
+        const peer = peerMap.get(s.labels.peer_id);
+        if (peer && isLocalInProcessPeer(peer, status)) continue;
+        if (status.peer_id && s.labels.peer_id === status.peer_id) continue;
+        rttByPeer[s.labels.peer_id] = Number(s.value);
+      }
+    }
+    for (const p of status.peers || []) {
+      if (isLocalInProcessPeer(p, status)) continue;
+      if (!Object.prototype.hasOwnProperty.call(rttByPeer, p.peer_id) && p.rtt_ms !== null && p.rtt_ms !== void 0 && Number.isFinite(Number(p.rtt_ms))) {
+        rttByPeer[p.peer_id] = Number(p.rtt_ms);
+      }
+    }
+    history.push({ at: now, totalVerified, tokPerSec: throughputToks, kvSessions, rttByPeer });
+    while (history.length > HISTORY_LIMIT) history.shift();
+    updateKpis(kpisEl, status, metrics, throughputToks, coverage);
+    renderPipelineTopology(status, coverage, {
+      peerCounters,
+      prevForwards,
+      selectedPeerId,
+      onSelect: (pid) => {
+        selectedPeerId = pid;
+      }
+    });
+    updateRttChart(status, history, hiddenRttPeers);
+    updateThroughputChart(history);
+    renderMetricsTable(metricsBodyEl, metrics, peerMap);
+    await refreshCorpusTable(corpusBodyEl, () => poller.runOnce()).catch(() => {
+    });
+    lastRefreshEl.textContent = `Last refresh: ${(/* @__PURE__ */ new Date()).toLocaleTimeString()}`;
+  }
+  var poller = new ExponentialBackoffPoller(
+    pollOnce,
+    setConnectionStatus,
+    () => authModal.requireAuth(),
+    Number(refreshRateEl.value || 1500)
+  );
+  toggleRefreshEl.addEventListener("click", () => {
+    if (poller.isPaused()) {
+      poller.resume();
+      toggleRefreshEl.textContent = "Pause";
+    } else {
+      poller.pause();
+      toggleRefreshEl.textContent = "Resume";
+    }
+  });
+  refreshRateEl.addEventListener("change", () => poller.setIntervalMs(Number(refreshRateEl.value || 1500)));
+  mustGetElementById("set-token").addEventListener("click", () => authModal.openManual());
+  mustGetElementById("clear-token").addEventListener("click", () => {
+    setAuthToken("");
+    authModal.setAuthState(true, false);
+    authModal.hide(true);
+    void poller.runOnce();
+  });
+  poller.start();
+  void wizard.initOnBoot();
+})();

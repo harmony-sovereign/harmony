@@ -1,0 +1,20 @@
+[package]
+name = "protocol"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license = "AGPL-3.0-only"
+
+[dependencies]
+serde.workspace = true
+bincode.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+ed25519-dalek.workspace = true
+bytes.workspace = true
+half.workspace = true
+bytemuck.workspace = true
+
+[dev-dependencies]

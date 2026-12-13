@@ -1,0 +1,173 @@
+name: harmony
+
+services:
+  worker-1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${HARMONY_IMAGE:-harmony:local}
+    command:
+      - --listen-addr
+      - 0.0.0.0:7777
+      - --layers
+      - ${WORKER_1_LAYERS:-0-14}
+      - --total-layers
+      - "${TOTAL_LAYERS:-28}"
+      - --layer-mem-mb
+      - "${LAYER_MEM_MB:-16}"
+      - --no-lan-discovery
+      - contribute
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+      HARMONY_CLUSTER_SECRET: ${HARMONY_CLUSTER_SECRET:?Set HARMONY_CLUSTER_SECRET in .env (e.g. openssl rand -hex 32)}
+      RAYON_NUM_THREADS: "${RAYON_NUM_THREADS:-4}"
+    ports:
+      - "7777:7777/udp"
+    volumes:
+      - ${MODEL_DIR:-./models}:/models:ro
+    healthcheck:
+      test: ["CMD-SHELL", "grep -qi ':1E61 ' /proc/net/udp /proc/net/udp6"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  worker-2:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${HARMONY_IMAGE:-harmony:local}
+    depends_on:
+      worker-1:
+        condition: service_healthy
+    command:
+      - --listen-addr
+      - 0.0.0.0:7778
+      - --layers
+      - ${WORKER_2_LAYERS:-14-28}
+      - --total-layers
+      - "${TOTAL_LAYERS:-28}"
+      - --layer-mem-mb
+      - "${LAYER_MEM_MB:-16}"
+      - --dns-seed
+      - worker-1:7777
+      - --bootstrap-peers
+      - worker-1:7777
+      - --no-lan-discovery
+      - contribute
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+      HARMONY_CLUSTER_SECRET: ${HARMONY_CLUSTER_SECRET:?Set HARMONY_CLUSTER_SECRET in .env (e.g. openssl rand -hex 32)}
+      RAYON_NUM_THREADS: "${RAYON_NUM_THREADS:-4}"
+    ports:
+      - "7778:7778/udp"
+    volumes:
+      - ${MODEL_DIR:-./models}:/models:ro
+    healthcheck:
+      test: ["CMD-SHELL", "grep -qi ':1E62 ' /proc/net/udp /proc/net/udp6"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${HARMONY_IMAGE:-harmony:local}
+    depends_on:
+      worker-1:
+        condition: service_healthy
+      worker-2:
+        condition: service_healthy
+    command:
+      - --listen-addr
+      - 0.0.0.0:7779
+      - --mode
+      - client
+      - --dns-seed
+      - worker-1:7777
+      - --bootstrap-peers
+      - worker-1:7777,worker-2:7778
+      - --audit-log-path
+      - /var/lib/harmony/work_receipts.jsonl
+      - --no-lan-discovery
+      - serve
+      - --http-listen-addr
+      - 0.0.0.0:8000
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+      HARMONY_CLUSTER_SECRET: ${HARMONY_CLUSTER_SECRET:?Set HARMONY_CLUSTER_SECRET in .env (e.g. openssl rand -hex 32)}
+      HARMONY_API_KEY: ${HARMONY_API_KEY:-}
+      RAYON_NUM_THREADS: "${RAYON_NUM_THREADS:-4}"
+    ports:
+      - "${GATEWAY_BIND_IP:-127.0.0.1}:${GATEWAY_PORT:-8000}:8000/tcp"
+      - "7779:7779/udp"
+    volumes:
+      - ./data/receipts:/var/lib/harmony
+      - ${MODEL_DIR:-./models}:/models:ro
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8000'"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    depends_on:
+      gateway:
+        condition: service_healthy
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+    ports:
+      - "9090:9090/tcp"
+    volumes:
+      - ./deploy/grafana/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    depends_on:
+      prometheus:
+        condition: service_started
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    ports:
+      - "3000:3000/tcp"
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/harmony-dashboard.json:/var/lib/grafana/dashboards/harmony-dashboard.json:ro
+      - grafana-data:/var/lib/grafana
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+volumes:
+  prometheus-data:
+  grafana-data:

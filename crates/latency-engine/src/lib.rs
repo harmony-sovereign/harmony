@@ -1,0 +1,44 @@
+//! Latency engine: activation quantization, speculative decoding coordination, async prefilling.
+//!
+//! Responsibilities:
+//! - Block-scaled INT8/INT4 quantization for WAN transmission
+//! - Speculative decoding state machine (draft + verify + rollback)
+//! - Asynchronous context prefilling orchestration
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+pub mod audit;
+pub mod kv_compass;
+pub mod path_solver;
+pub mod pd_scheduler;
+pub mod prefill;
+pub mod quantizer;
+pub mod speculative;
+
+pub use audit::{compare_activations, AuditComparison, DEFAULT_COSINE_TOLERANCE};
+pub use kv_compass::{select_stage_zero_replica, KvCompassSelection, StageZeroReplica};
+pub use path_solver::{
+    queue_aware_replica_score_ms, solve_min_latency_pipeline, CandidateStageNode, JitterEstimator,
+    SolvedRoute, DEFAULT_MS_PER_TOKEN,
+};
+pub use pd_scheduler::{plan_pd_disaggregation, PdCandidatePeer, PdDisaggPlan};
+pub use prefill::{AsyncPrefillScheduler, PrefillWavefrontStep};
+pub use quantizer::ActivationQuantizer;
+pub use speculative::{AdaptiveDraftController, RoundOutcome, SpeculativeCoordinator};
+
+use thiserror::Error;
+
+#[derive(Error, Debug)]
+pub enum LatencyError {
+    #[error("Quantization error: {0}")]
+    QuantizationError(String),
+    #[error("Speculative decoding error: {0}")]
+    SpeculativeError(String),
+    #[error("Prefill scheduling error: {0}")]
+    PrefillError(String),
+}
+
+pub type Result<T> = std::result::Result<T, LatencyError>;
+
+#[cfg(test)]
+#[path = "lib_tests.rs"]
+mod tests;

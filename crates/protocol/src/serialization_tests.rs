@@ -1,0 +1,887 @@
+use super::*;
+use crate::{
+    AdapterDescriptor, ComputeSpecialization, DataType, DraftId, EarlyExitDecision, ExecutionMode,
+    GrammarConstraint, LayerRange, NodeRole, PeerCapability, SequenceOffset, SessionId,
+    SpeculativeBatch, TensorPayload, VerificationResult, ACTIVATION_WIRE_VERSION,
+};
+
+fn adapter_descriptor() -> AdapterDescriptor {
+    AdapterDescriptor {
+        adapter_id: "sql-lora".into(),
+        base_model: "swarm-auto".into(),
+        rank: 8,
+        alpha: 16.0,
+        is_dora: false,
+        blake3_hex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+        byte_len: 1024,
+    }
+}
+
+fn capability() -> PeerCapability {
+    PeerCapability {
+        peer_id: "abc123".into(),
+        available_ram_mb: 8192,
+        available_vram_mb: 4096,
+        compute_score: 12.5,
+        rtt_bucket_ms: 20,
+        layer_range: LayerRange { start: 8, end: 16 },
+        quantization_capable: true,
+        uptime_pct: 99.0,
+        execution_mode: ExecutionMode::TensorSlice,
+        listen_addr: "127.0.0.1:7777".into(),
+        vocab_fingerprint: 0xFEED_FACE,
+        answers_subqueries: true,
+        token_input: true,
+        total_layers: Some(32),
+        advertised_models: vec!["swarm-auto".into()],
+        specialization: ComputeSpecialization::PrefillHeavy,
+        advertised_adapters: vec![adapter_descriptor()],
+        activation_wire_version: ACTIVATION_WIRE_VERSION,
+    }
+}
+
+fn record() -> PeerRecord {
+    PeerRecord {
+        capability: capability(),
+        role: NodeRole::Hybrid,
+        knowledge: Some(advert()),
+    }
+}
+
+fn advert() -> PublishCentroids {
+    PublishCentroids {
+        embedder_id: "hash-v1-256".into(),
+        bucket_keys: vec![0xDEAD_BEEF, u64::MAX],
+        num_chunks: 12,
+        embedding_dim: 256,
+        centroid_sketches: Vec::new(),
+        token_bloom_filter: vec![0x0123_4567_89AB_CDEF; 32],
+        num_documents: 3,
+        corpus_epoch: 5,
+    }
+}
+
+fn int8_payload() -> TensorPayload {
+    let mut p = TensorPayload::new(
+        vec![1, 4, 8],
+        DataType::Int8 { block_size: 16 },
+        (0..32u8).collect::<Vec<_>>(),
+    )
+    .with_sequence_offset(7);
+    p.scale_factors = Some(vec![0.5, 0.25]);
+    p
+}
+
+fn all_messages() -> Vec<Message> {
+    let range = LayerRange { start: 0, end: 8 };
+    vec![
+        Message::PeerRegister(PeerRegister {
+            admission: None,
+            capability: capability(),
+            role: NodeRole::ComputeWorker,
+            load: LoadMetrics::default(),
+            knowledge: Some(advert()),
+            kv_prefix_bloom: vec![0xABCD; 16],
+            kv_block_tokens: 16,
+        }),
+        Message::RegisterAck(RegisterAck {
+            accepted: true,
+            reason: String::new(),
+            self_record: Some(record()),
+            peers: vec![record()],
+        }),
+        Message::PeerDirectorySync(PeerDirectorySync {
+            peers: vec![record(), record()],
+        }),
+        Message::PublishCentroids(advert()),
+        Message::RagQueryRequest(RagQueryRequest {
+            session_id: SessionId(5),
+            embedder_id: "hash-v1-256".into(),
+            query_embedding: vec![0.25, -0.5, 1.0],
+            lsh_keys: vec![7, 9],
+            top_k: 3,
+            query_text: Some("QUIC stream multiplexing".into()),
+            document_ids: vec!["0123456789abcdef".into()],
+        }),
+        Message::RagQueryResponse(RagQueryResponse {
+            session_id: SessionId(5),
+            chunks: vec![ScoredChunk {
+                source_id: "notes.md#2".into(),
+                text: "QUIC streams are multiplexed.".into(),
+                score: 0.75,
+            }],
+        }),
+        Message::PeerHeartbeat(PeerHeartbeat {
+            capability: capability(),
+            load: LoadMetrics {
+                cpu_load_pct: 42.0,
+                ram_used_mb: 1024,
+                active_sessions: 2,
+                tokens_per_sec: 18.5,
+                queue_depth: 2,
+                rolling_tok_per_sec: 21.0,
+                kv_compressed_bytes: 4096,
+                kv_fp16_equiv_bytes: 16384,
+                forward_steps_total: 10,
+                tokens_processed_total: 40,
+                kv_quant_mode: crate::KvQuantMode::TurboQuant,
+                kv_compression_ratio: 4.0,
+                kv_saved_bytes: 12288,
+            },
+            kv_prefix_bloom: vec![0x1234; 16],
+            kv_block_tokens: 16,
+        }),
+        Message::Ping(Ping { nonce: 9 }),
+        Message::Pong(Pong { nonce: 9 }),
+        Message::ClaimLayersRequest(ClaimLayersRequest {
+            pledged_ram_mb: 4096,
+            pledged_vram_mb: 0,
+            execution_mode: ExecutionMode::TensorSlice,
+            allow_rebalance_split: true,
+        }),
+        Message::ClaimLayersResponse(ClaimLayersResponse {
+            range: Some(range),
+            total_layers: 32,
+            reason: String::new(),
+            remaining_uncovered: vec![LayerRange { start: 8, end: 32 }],
+            layer_mem_mb: 512,
+            split_donor_peer: Some("donor-peer".into()),
+            split_donor_retained: Some(LayerRange { start: 0, end: 4 }),
+        }),
+        Message::ForwardRequest(ForwardRequest {
+            session_id: SessionId(1),
+            sequence_offset: SequenceOffset(7),
+            layer_range: range,
+            activations: int8_payload(),
+            remaining_hops: vec![
+                PipelineHop {
+                    peer_id: "next".into(),
+                    listen_addr: "10.0.0.2:7777".into(),
+                    layer_range: LayerRange { start: 8, end: 16 },
+                },
+                PipelineHop {
+                    peer_id: "last".into(),
+                    listen_addr: "10.0.0.3:7777".into(),
+                    layer_range: LayerRange { start: 16, end: 32 },
+                },
+            ],
+            verify_draft_tokens: Some(vec![5, 6, 7]),
+            discard_output: false,
+            repetition_penalty: 1.1,
+            penalty_tokens: vec![1, 2, 3, 4],
+            draft_id: Some(DraftId(1)),
+            draft_probs: vec![0.9, 0.8, 0.7],
+            adapter_id: Some("sql-lora".into()),
+            early_exit_threshold: 0.85,
+            grammar: Some(GrammarConstraint::JsonSchema {
+                name: "weather".into(),
+                schema_json: r#"{"type":"object","required":["city"]}"#.into(),
+            }),
+            prompt_token_len: 7,
+            wire_dtype: Some(crate::WireDType::F16),
+        }),
+        Message::ForwardResponse(ForwardResponse {
+            session_id: SessionId(1),
+            sequence_offset: SequenceOffset(7),
+            layer_range: LayerRange { start: 16, end: 32 },
+            activations: TensorPayload::new(vec![1, 0, 0], DataType::Fp32, Vec::new()),
+            compute_micros: 99,
+            verification: Some(VerificationResult {
+                accepted_count: 2,
+                batch_size: 3,
+                correction_token: Some(42),
+                output_activations: None,
+            }),
+            early_exit: None,
+            stage_kv_stored_bytes: 1024,
+            stage_kv_fp16_bytes: 4915,
+        }),
+        Message::ForwardResponse(ForwardResponse::early_exit(
+            SessionId(1),
+            SequenceOffset(7),
+            range,
+            42,
+            EarlyExitDecision {
+                token_id: 123,
+                confidence: 0.94,
+                exited_at_layer: 8,
+            },
+        )),
+        Message::SubQueryRequest(SubQueryRequest {
+            request_id: 17,
+            sub_prompt: "What changed?".into(),
+            context_slice: "Section 4: héllo wörld ✓".into(),
+            max_tokens: 128,
+        }),
+        Message::SubQueryResponse(SubQueryResponse {
+            request_id: 17,
+            answer: "Nothing.".into(),
+            tokens_used: 3,
+        }),
+        Message::error(RpcErrorCode::RouteFailed, "next hop unreachable"),
+        Message::ForwardResponse(ForwardResponse {
+            session_id: SessionId(1),
+            sequence_offset: SequenceOffset(7),
+            layer_range: range,
+            activations: int8_payload(),
+            compute_micros: 1234,
+            verification: None,
+            early_exit: None,
+            stage_kv_stored_bytes: 0,
+            stage_kv_fp16_bytes: 0,
+        }),
+        Message::VerifyBatchRequest(VerifyBatchRequest {
+            batch: SpeculativeBatch {
+                tokens: vec![1, 2, 3],
+                session_id: SessionId(1),
+                sequence_offset: 7,
+            },
+            activations: int8_payload(),
+            repetition_penalty: 1.1,
+            penalty_tokens: vec![10, 11],
+            adapter_id: Some("sql-lora".into()),
+            grammar: Some(GrammarConstraint::ToolCall {
+                tools_json: r#"[{"name":"get_weather"}]"#.into(),
+                forced_tool_name: Some("get_weather".into()),
+            }),
+            prompt_token_len: 7,
+        }),
+        Message::VerifyBatchResponse(VerifyBatchResponse {
+            session_id: SessionId(1),
+            result: VerificationResult {
+                accepted_count: 2,
+                batch_size: 3,
+                correction_token: Some(99),
+                output_activations: Some(int8_payload()),
+            },
+        }),
+        Message::EvictCacheRequest(EvictCacheRequest {
+            session_id: SessionId(1),
+            before_offset: 5,
+        }),
+        Message::Ack(Ack),
+        Message::DiscoDraftRequest(DiscoDraftRequest {
+            session_id: SessionId(1),
+            draft_id: DraftId(3),
+            sequence_offset: SequenceOffset(7),
+            anchor_token: 4,
+            candidate_tokens: vec![5, 6, 7],
+            draft_probs: vec![0.9, 0.8, 0.7],
+            repetition_penalty: 1.1,
+            penalty_tokens: vec![1, 2, 3],
+        }),
+        Message::DiscoVerifyResponse(DiscoVerifyResponse {
+            session_id: SessionId(1),
+            draft_id: DraftId(3),
+            accepted_count: 2,
+            correction_token: 42,
+            target_prob: 0.91,
+            settled_kv_len: 10,
+        }),
+        Message::DiscoCommitRequest(DiscoCommitRequest {
+            session_id: SessionId(1),
+            draft_id: DraftId(3),
+            committed_kv_len: 10,
+        }),
+        Message::AdapterManifestRequest(AdapterManifestRequest {
+            adapter_id: "sql-lora".into(),
+        }),
+        Message::AdapterManifestResponse(AdapterManifestResponse {
+            descriptor: Some(adapter_descriptor()),
+            chunk_size: 262_144,
+        }),
+        Message::AdapterChunkRequest(AdapterChunkRequest {
+            adapter_id: "sql-lora".into(),
+            offset: 0,
+            max_bytes: 1024,
+        }),
+        Message::AdapterChunkResponse(AdapterChunkResponse {
+            adapter_id: "sql-lora".into(),
+            offset: 0,
+            data: bytes::Bytes::from_static(b"lora-chunk"),
+            eof: true,
+        }),
+        Message::ShardManifestRequest(ShardManifestRequest {
+            model_id: "Qwen/Qwen2.5-1.5B-Instruct".into(),
+            shard_name: "model-00001-of-00002.safetensors".into(),
+        }),
+        Message::ShardManifestResponse(ShardManifestResponse {
+            available: true,
+            total_bytes: 1048576,
+            chunk_size: 1048576,
+            root_blake3: [0xAB; 32],
+            chunk_blake3_hashes: vec![[0xCD; 32]],
+        }),
+        Message::ShardChunkRequest(ShardChunkRequest {
+            model_id: "Qwen/Qwen2.5-1.5B-Instruct".into(),
+            shard_name: "model-00001-of-00002.safetensors".into(),
+            chunk_index: 0,
+        }),
+        Message::ShardChunkResponse(ShardChunkResponse {
+            model_id: "Qwen/Qwen2.5-1.5B-Instruct".into(),
+            shard_name: "model-00001-of-00002.safetensors".into(),
+            chunk_index: 0,
+            data: bytes::Bytes::from_static(b"shard-chunk"),
+            chunk_blake3: [0xEF; 32],
+        }),
+        Message::RagIngestRequest(RagIngestRequest {
+            filename: "runbook.md".into(),
+            compressed_body: bytes::Bytes::from_static(b"zstd-body"),
+            uncompressed_len: 128,
+            tags: vec!["tenant:acme".into()],
+            timestamp_ms: 1_730_000_000_000,
+        }),
+        Message::RagIngestResponse(RagIngestResponse {
+            document_id: "0123456789abcdef".into(),
+            blake3_hex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            deduplicated: false,
+            filename: "runbook.md".into(),
+            chunks_indexed: 3,
+            total_documents: 1,
+            owner_peer: "peer-a".into(),
+        }),
+        Message::RagDocListRequest(RagDocListRequest {
+            tag_filter: Some("tenant:acme".into()),
+        }),
+        Message::RagDocListResponse(RagDocListResponse {
+            documents: vec![RagDocumentMetadata {
+                document_id: "0123456789abcdef".into(),
+                blake3_hex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    .into(),
+                filename: "runbook.md".into(),
+                chunks: 3,
+                compressed_bytes: 412,
+                source_peer: "peer-a".into(),
+                timestamp_ms: 1_730_000_000_000,
+                tags: vec!["tenant:acme".into()],
+                vectors_ready: true,
+            }],
+        }),
+        Message::RagDocDeleteRequest(RagDocDeleteRequest {
+            document_id: "0123456789abcdef".into(),
+            tag: None,
+        }),
+        Message::RagDocDeleteResponse(RagDocDeleteResponse {
+            deleted: true,
+            tag_detached_only: false,
+            chunks_removed: 3,
+            total_documents: 0,
+        }),
+        Message::SplitSliceRequest(SplitSliceRequest {
+            new_peer_id: "peer-new".into(),
+            new_peer_addr: "127.0.0.1:7788".into(),
+            retained_range: LayerRange { start: 0, end: 4 },
+            delegated_range: LayerRange { start: 4, end: 8 },
+        }),
+        Message::SplitSliceResponse(SplitSliceResponse {
+            accepted: true,
+            reason: String::new(),
+            migrated_sessions: 2,
+            retained_range: LayerRange { start: 0, end: 4 },
+        }),
+        Message::error(RpcErrorCode::OffsetMismatch, "expected 5, got 7"),
+    ]
+}
+#[test]
+fn every_message_round_trips() {
+    for msg in all_messages() {
+        let frame = encode_frame(&msg).unwrap();
+        assert_eq!(
+            decode_frame(&frame).unwrap(),
+            msg,
+            "{:?}",
+            msg.message_type()
+        );
+    }
+}
+
+#[test]
+fn encoding_is_deterministic() {
+    for msg in all_messages() {
+        assert_eq!(encode_frame(&msg).unwrap(), encode_frame(&msg).unwrap());
+    }
+}
+
+#[test]
+fn header_layout_is_prefix_version_type() {
+    let frame = encode_frame(&Message::Ping(Ping { nonce: 1 })).unwrap();
+    let body_len = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+    assert_eq!(body_len, frame.len() - LEN_PREFIX_BYTES);
+    assert_eq!(frame[4], WIRE_VERSION);
+    assert_eq!(frame[5], MessageType::Ping as u8);
+    // Fixed-width u64 nonce, no varint surprises.
+    assert_eq!(body_len, HEADER_BYTES + 8);
+}
+
+#[test]
+fn rejects_wrong_version() {
+    let mut frame = encode_frame(&Message::Ack(Ack)).unwrap();
+    frame[4] = WIRE_VERSION + 1;
+    assert!(matches!(decode_frame(&frame), Err(ProtocolError::Frame(_))));
+}
+
+#[test]
+fn rejects_unknown_type_tag() {
+    let mut frame = encode_frame(&Message::Ack(Ack)).unwrap();
+    frame[5] = 200;
+    assert!(matches!(decode_frame(&frame), Err(ProtocolError::Frame(_))));
+}
+
+#[test]
+fn rejects_oversized_and_undersized_length_prefix() {
+    let huge = ((MAX_FRAME_LEN + 1) as u32).to_be_bytes();
+    assert!(parse_frame_len(huge).is_err());
+    assert!(parse_frame_len(1u32.to_be_bytes()).is_err());
+    assert_eq!(parse_frame_len(10u32.to_be_bytes()).unwrap(), 10);
+}
+
+#[test]
+fn rejects_truncated_and_trailing_bytes() {
+    let frame = encode_frame(&Message::RegisterAck(RegisterAck {
+        accepted: true,
+        reason: String::new(),
+        self_record: Some(record()),
+        peers: vec![record()],
+    }))
+    .unwrap();
+    assert!(decode_frame(&frame[..frame.len() - 1]).is_err());
+
+    let mut padded = frame.clone();
+    padded.push(0);
+    assert!(decode_frame(&padded).is_err());
+
+    // Prefix consistent with the buffer, but payload has trailing junk.
+    let mut body = frame[LEN_PREFIX_BYTES..].to_vec();
+    body.push(0);
+    assert!(decode_frame_body(&body).is_err());
+}
+
+#[test]
+fn rejects_garbage_payload_without_panicking() {
+    // Claims a Vec with an enormous length; the codec limit must stop it.
+    let mut body = vec![WIRE_VERSION, MessageType::ForwardRequest as u8];
+    body.extend_from_slice(&[0xFF; 64]);
+    assert!(decode_frame_body(&body).is_err());
+}
+
+#[test]
+fn wire_codec_trait_matches_free_functions() {
+    let msg = Message::Pong(Pong { nonce: 3 });
+    let frame = <Message as WireCodec>::encode(&msg).unwrap();
+    assert_eq!(frame, encode_frame(&msg).unwrap());
+    assert_eq!(<Message as WireCodec>::decode(&frame).unwrap(), msg);
+}
+
+#[test]
+fn f32_payload_round_trip() {
+    let values = [1.5f32, -2.25, 0.0, 1e-3];
+    let payload = TensorPayload::from_f32(vec![1, 4], &values);
+    assert_eq!(payload.to_f32().unwrap(), values);
+    assert!(int8_payload().to_f32().is_err());
+
+    let tokens = [0u32, 7, 31999, u32::MAX];
+    let ids = TensorPayload::from_token_ids(&tokens);
+    assert_eq!(ids.to_token_ids().unwrap(), tokens);
+    assert_eq!(ids.shape, vec![1, 4]);
+    assert!(payload.to_token_ids().is_err());
+    assert_eq!(int8_payload().wire_bytes(), 32 + 8);
+}
+
+#[test]
+fn test_disco_wire_frames_under_256_bytes_and_round_trip() {
+    use crate::DraftId;
+
+    let draft_req = Message::DiscoDraftRequest(DiscoDraftRequest {
+        session_id: SessionId(42),
+        draft_id: DraftId(7),
+        sequence_offset: SequenceOffset(128),
+        anchor_token: 99,
+        candidate_tokens: vec![10, 20, 30, 40, 50, 60, 70, 80],
+        draft_probs: vec![0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6, 0.55],
+        repetition_penalty: 1.1,
+        penalty_tokens: vec![1, 2, 3, 4, 5, 6, 7, 8],
+    });
+    let draft_frame = encode_frame(&draft_req).unwrap();
+    assert!(
+        draft_frame.len() < 256,
+        "DiscoDraftRequest frame length {} must be < 256 bytes",
+        draft_frame.len()
+    );
+    assert_eq!(draft_frame[5], 32);
+    assert_eq!(
+        MessageType::from_u8(32),
+        Some(MessageType::DiscoDraftRequest)
+    );
+    assert_eq!(decode_frame(&draft_frame).unwrap(), draft_req);
+
+    let verify_resp = Message::DiscoVerifyResponse(DiscoVerifyResponse {
+        session_id: SessionId(42),
+        draft_id: DraftId(7),
+        accepted_count: 6,
+        correction_token: 88,
+        target_prob: 0.92,
+        settled_kv_len: 135,
+    });
+    let verify_frame = encode_frame(&verify_resp).unwrap();
+    assert!(
+        verify_frame.len() < 64,
+        "DiscoVerifyResponse frame length {} must be < 64 bytes",
+        verify_frame.len()
+    );
+    assert_eq!(verify_frame[5], 33);
+    assert_eq!(
+        MessageType::from_u8(33),
+        Some(MessageType::DiscoVerifyResponse)
+    );
+    assert_eq!(decode_frame(&verify_frame).unwrap(), verify_resp);
+
+    let commit_req = Message::DiscoCommitRequest(DiscoCommitRequest {
+        session_id: SessionId(42),
+        draft_id: DraftId(7),
+        committed_kv_len: 135,
+    });
+    let commit_frame = encode_frame(&commit_req).unwrap();
+    assert_eq!(commit_frame[5], 34);
+    assert_eq!(
+        MessageType::from_u8(34),
+        Some(MessageType::DiscoCommitRequest)
+    );
+    assert_eq!(decode_frame(&commit_frame).unwrap(), commit_req);
+}
+
+#[test]
+fn test_rag_document_wire_messages_43_to_48_round_trip() {
+    let ingest_req = Message::RagIngestRequest(RagIngestRequest {
+        filename: "runbook.md".into(),
+        compressed_body: bytes::Bytes::from_static(b"zstd-payload"),
+        uncompressed_len: 42,
+        tags: vec!["tenant:acme".into(), "env:prod".into()],
+        timestamp_ms: 1_730_000_000_000,
+    });
+    let ingest_frame = encode_frame(&ingest_req).unwrap();
+    assert_eq!(ingest_frame[5], 43);
+    assert_eq!(
+        MessageType::from_u8(43),
+        Some(MessageType::RagIngestRequest)
+    );
+    assert_eq!(decode_frame(&ingest_frame).unwrap(), ingest_req);
+
+    let ingest_resp = Message::RagIngestResponse(RagIngestResponse {
+        document_id: "0123456789abcdef".into(),
+        blake3_hex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+        deduplicated: false,
+        filename: "runbook.md".into(),
+        chunks_indexed: 3,
+        total_documents: 1,
+        owner_peer: "peer-a".into(),
+    });
+    let ingest_resp_frame = encode_frame(&ingest_resp).unwrap();
+    assert_eq!(ingest_resp_frame[5], 44);
+    assert_eq!(
+        MessageType::from_u8(44),
+        Some(MessageType::RagIngestResponse)
+    );
+    assert_eq!(decode_frame(&ingest_resp_frame).unwrap(), ingest_resp);
+
+    let list_req = Message::RagDocListRequest(RagDocListRequest {
+        tag_filter: Some("tenant:acme".into()),
+    });
+    let list_req_frame = encode_frame(&list_req).unwrap();
+    assert_eq!(list_req_frame[5], 45);
+    assert_eq!(
+        MessageType::from_u8(45),
+        Some(MessageType::RagDocListRequest)
+    );
+    assert_eq!(decode_frame(&list_req_frame).unwrap(), list_req);
+
+    let list_resp = Message::RagDocListResponse(RagDocListResponse {
+        documents: vec![RagDocumentMetadata {
+            document_id: "0123456789abcdef".into(),
+            blake3_hex: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+            filename: "runbook.md".into(),
+            chunks: 3,
+            compressed_bytes: 412,
+            source_peer: "peer-a".into(),
+            timestamp_ms: 1_730_000_000_000,
+            tags: vec!["tenant:acme".into()],
+            vectors_ready: true,
+        }],
+    });
+    let list_resp_frame = encode_frame(&list_resp).unwrap();
+    assert_eq!(list_resp_frame[5], 46);
+    assert_eq!(
+        MessageType::from_u8(46),
+        Some(MessageType::RagDocListResponse)
+    );
+    assert_eq!(decode_frame(&list_resp_frame).unwrap(), list_resp);
+
+    let del_req = Message::RagDocDeleteRequest(RagDocDeleteRequest {
+        document_id: "0123456789abcdef".into(),
+        tag: Some("tenant:acme".into()),
+    });
+    let del_req_frame = encode_frame(&del_req).unwrap();
+    assert_eq!(del_req_frame[5], 47);
+    assert_eq!(
+        MessageType::from_u8(47),
+        Some(MessageType::RagDocDeleteRequest)
+    );
+    assert_eq!(decode_frame(&del_req_frame).unwrap(), del_req);
+
+    let del_resp = Message::RagDocDeleteResponse(RagDocDeleteResponse {
+        deleted: true,
+        tag_detached_only: true,
+        chunks_removed: 0,
+        total_documents: 1,
+    });
+    let del_resp_frame = encode_frame(&del_resp).unwrap();
+    assert_eq!(del_resp_frame[5], 48);
+    assert_eq!(
+        MessageType::from_u8(48),
+        Some(MessageType::RagDocDeleteResponse)
+    );
+    assert_eq!(decode_frame(&del_resp_frame).unwrap(), del_resp);
+}
+
+#[test]
+fn binary_activation_frames_51_to_53_round_trip_and_zero_copy_decode() {
+    let raw_f16 =
+        TensorPayload::from_f16(vec![1, 2, 4], &[0.5, -1.0, 2.0, 3.0, -0.25, 4.0, 1.5, -2.0])
+            .with_sequence_offset(9);
+    let fwd_req = Message::ForwardRequest(ForwardRequest {
+        session_id: SessionId(77),
+        sequence_offset: SequenceOffset(9),
+        layer_range: LayerRange { start: 0, end: 8 },
+        activations: raw_f16.clone(),
+        remaining_hops: vec![PipelineHop {
+            peer_id: "stage-1".into(),
+            listen_addr: "127.0.0.1:7778".into(),
+            layer_range: LayerRange { start: 8, end: 16 },
+        }],
+        verify_draft_tokens: Some(vec![10, 11]),
+        discard_output: false,
+        repetition_penalty: 1.1,
+        penalty_tokens: vec![5, 6],
+        draft_id: Some(DraftId(4)),
+        draft_probs: vec![0.9, 0.8],
+        adapter_id: Some("lora-a".into()),
+        early_exit_threshold: 0.9,
+        grammar: None,
+        prompt_token_len: 9,
+        wire_dtype: Some(crate::WireDType::F16),
+    });
+
+    let chunks = encode_frame_chunks(&fwd_req).expect("encode ForwardRequestBin");
+    assert_eq!(
+        chunks.len(),
+        2,
+        "must emit control+header chunk and raw payload chunk"
+    );
+    assert_eq!(chunks[0][4], WIRE_VERSION);
+    assert_eq!(chunks[0][5], MessageType::ForwardRequestBin as u8);
+    assert_eq!(chunks[0][5], 51);
+    // Payload chunk must share the exact underlying pointer with TensorPayload.data (O(1) refcount clone).
+    assert_eq!(chunks[1].as_ptr(), raw_f16.data.as_ptr());
+
+    // Assemble body (without 4-byte length prefix) into a single owned Bytes buffer to simulate socket read.
+    let mut body_mut = bytes::BytesMut::new();
+    body_mut.extend_from_slice(&chunks[0][LEN_PREFIX_BYTES..]);
+    body_mut.extend_from_slice(&chunks[1]);
+    let body = body_mut.freeze();
+    let body_start = body.as_ptr() as usize;
+    let body_end = body_start + body.len();
+
+    let decoded = decode_frame_body_bytes(body).expect("decode ForwardRequestBin");
+    assert_eq!(decoded, fwd_req);
+    if let Message::ForwardRequest(ref r) = decoded {
+        let p = r.activations.data.as_ptr() as usize;
+        assert!(
+            p >= body_start && p + r.activations.data.len() <= body_end,
+            "decoded TensorPayload.data must be a zero-copy slice inside received Bytes body"
+        );
+    } else {
+        panic!("expected ForwardRequest");
+    }
+
+    // ForwardResponseBin (52)
+    let fwd_resp = Message::ForwardResponse(ForwardResponse {
+        session_id: SessionId(77),
+        sequence_offset: SequenceOffset(9),
+        layer_range: LayerRange { start: 0, end: 8 },
+        activations: raw_f16.clone(),
+        compute_micros: 123,
+        verification: None,
+        early_exit: None,
+        stage_kv_stored_bytes: 512,
+        stage_kv_fp16_bytes: 2048,
+    });
+    let resp_chunks = encode_frame_chunks(&fwd_resp).unwrap();
+    assert_eq!(resp_chunks[0][5], 52);
+    assert_eq!(
+        MessageType::from_u8(52),
+        Some(MessageType::ForwardResponseBin)
+    );
+    let mut resp_body = bytes::BytesMut::from(&resp_chunks[0][LEN_PREFIX_BYTES..]);
+    resp_body.extend_from_slice(&resp_chunks[1]);
+    assert_eq!(
+        decode_frame_body_bytes(resp_body.freeze()).unwrap(),
+        fwd_resp
+    );
+
+    // VerifyBatchRequestBin (53)
+    let verify_req = Message::VerifyBatchRequest(VerifyBatchRequest {
+        batch: SpeculativeBatch {
+            tokens: vec![1, 2],
+            session_id: SessionId(77),
+            sequence_offset: 9,
+        },
+        activations: raw_f16,
+        repetition_penalty: 1.1,
+        penalty_tokens: vec![3, 4],
+        adapter_id: None,
+        grammar: None,
+        prompt_token_len: 9,
+    });
+    let v_chunks = encode_frame_chunks(&verify_req).unwrap();
+    assert_eq!(v_chunks[0][5], 53);
+    assert_eq!(
+        MessageType::from_u8(53),
+        Some(MessageType::VerifyBatchRequestBin)
+    );
+    let mut v_body = bytes::BytesMut::from(&v_chunks[0][LEN_PREFIX_BYTES..]);
+    v_body.extend_from_slice(&v_chunks[1]);
+    assert_eq!(
+        decode_frame_body_bytes(v_body.freeze()).unwrap(),
+        verify_req
+    );
+}
+
+#[test]
+fn binary_activation_frame_fails_fast_on_bad_magic_or_version() {
+    let req = Message::ForwardRequest(ForwardRequest {
+        session_id: SessionId(1),
+        sequence_offset: SequenceOffset(0),
+        layer_range: LayerRange { start: 0, end: 4 },
+        activations: TensorPayload::from_f32(vec![1, 1, 2], &[1.0, 2.0]),
+        remaining_hops: Vec::new(),
+        verify_draft_tokens: None,
+        discard_output: false,
+        repetition_penalty: 1.0,
+        penalty_tokens: Vec::new(),
+        draft_id: None,
+        draft_probs: Vec::new(),
+        adapter_id: None,
+        early_exit_threshold: 1.0,
+        grammar: None,
+        prompt_token_len: 0,
+        wire_dtype: None,
+    });
+    let chunks = encode_frame_chunks(&req).unwrap();
+    let mut body = bytes::BytesMut::from(&chunks[0][LEN_PREFIX_BYTES..]);
+    body.extend_from_slice(&chunks[1]);
+    let mut bytes_vec = body.to_vec();
+    let ctrl_len = u32::from_le_bytes(bytes_vec[2..6].try_into().unwrap()) as usize;
+    let hdr_start = 6 + ctrl_len;
+
+    // Corrupt ActivationHeader magic
+    let mut bad_magic = bytes_vec.clone();
+    bad_magic[hdr_start] = b'Z';
+    assert!(matches!(
+        decode_frame_body(&bad_magic),
+        Err(ProtocolError::Frame(_))
+    ));
+
+    // Corrupt ActivationHeader version
+    bytes_vec[hdr_start + 4] = 99;
+    assert!(matches!(
+        decode_frame_body(&bytes_vec),
+        Err(ProtocolError::Frame(_))
+    ));
+}
+
+#[test]
+fn test_load_metrics_kv_quant_and_forward_steps_wire_roundtrip() {
+    let msg = Message::PeerHeartbeat(PeerHeartbeat {
+        capability: capability(),
+        load: LoadMetrics {
+            cpu_load_pct: 33.5,
+            ram_used_mb: 2048,
+            active_sessions: 3,
+            tokens_per_sec: 24.0,
+            queue_depth: 1,
+            rolling_tok_per_sec: 25.5,
+            kv_compressed_bytes: 3200,
+            kv_fp16_equiv_bytes: 15488,
+            forward_steps_total: 42,
+            tokens_processed_total: 128,
+            kv_quant_mode: crate::KvQuantMode::TurboQuant,
+            kv_compression_ratio: 4.84,
+            kv_saved_bytes: 12288,
+        },
+        kv_prefix_bloom: vec![0x5555; 16],
+        kv_block_tokens: 16,
+    });
+    let frame = encode_frame(&msg).unwrap();
+    let decoded = decode_frame(&frame).unwrap();
+    assert_eq!(msg, decoded);
+}
+
+#[test]
+fn rejects_bincode_vec_length_bomb_without_oom() {
+    // 16-byte crafted PeerDirectorySync frame whose Vec<PeerRecord> length prefix is u64::MAX.
+    let mut bomb = Vec::with_capacity(18);
+    bomb.push(WIRE_VERSION);
+    bomb.push(MessageType::PeerDirectorySync as u8);
+    bomb.extend_from_slice(&u64::MAX.to_le_bytes());
+    bomb.extend_from_slice(&[0u8; 8]);
+    assert_eq!(bomb.len(), 18);
+
+    assert!(matches!(
+        decode_frame_body(&bomb),
+        Err(ProtocolError::Serialization(_))
+    ));
+    assert!(matches!(
+        decode_frame_body_bytes_with_limit(
+            bytes::Bytes::from(bomb.clone()),
+            MAX_UNADMITTED_FRAME_LEN
+        ),
+        Err(ProtocolError::Serialization(_))
+    ));
+
+    // Crafted PeerRegister (18 bytes) claiming Option::None admission + String len = 64 KiB
+    // must be stopped by the 32 KiB pre-admission bincode limit.
+    let mut reg_bomb = Vec::with_capacity(18);
+    reg_bomb.push(WIRE_VERSION);
+    reg_bomb.push(MessageType::PeerRegister as u8);
+    reg_bomb.push(0u8); // AdmissionProof::None
+    reg_bomb.extend_from_slice(&(64 * 1024u64).to_le_bytes()); // peer_id String length
+    reg_bomb.extend_from_slice(&[b'a'; 7]);
+    assert_eq!(reg_bomb.len(), 18);
+
+    assert!(matches!(
+        decode_frame_body_with_limit(&reg_bomb, MAX_UNADMITTED_FRAME_LEN),
+        Err(ProtocolError::Serialization(_))
+    ));
+}
+
+#[test]
+fn parse_frame_len_with_limit_enforces_unadmitted_cap() {
+    assert_eq!(
+        parse_frame_len_with_limit(
+            (MAX_UNADMITTED_FRAME_LEN as u32).to_be_bytes(),
+            MAX_UNADMITTED_FRAME_LEN
+        )
+        .unwrap(),
+        MAX_UNADMITTED_FRAME_LEN
+    );
+    assert!(matches!(
+        parse_frame_len_with_limit(
+            ((MAX_UNADMITTED_FRAME_LEN + 1) as u32).to_be_bytes(),
+            MAX_UNADMITTED_FRAME_LEN
+        ),
+        Err(ProtocolError::Frame(_))
+    ));
+    assert!(matches!(
+        parse_frame_len_with_limit((1024 * 1024u32).to_be_bytes(), MAX_UNADMITTED_FRAME_LEN),
+        Err(ProtocolError::Frame(_))
+    ));
+}

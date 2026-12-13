@@ -1,0 +1,70 @@
+{
+  "expected_totals": {
+    "by_peer": {
+      "peer-stage-alpha": 18,
+      "peer-stage-beta": 7
+    },
+    "total_verified_tokens": 25
+  },
+  "malformed_signature_cases": [
+    {
+      "jsonl": "{\"layer_end\":14,\"layer_start\":0,\"peer_id\":\"peer-stage-alpha\",\"session_id\":1001,\"signature_hex\":\"zz_not_hex_at_all\",\"timestamp_ms\":1730000100000,\"verified_tokens\":12,\"verifying_key_hex\":\"2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12\"}",
+      "name": "non_hex_signature"
+    },
+    {
+      "jsonl": "{\"layer_end\":14,\"layer_start\":0,\"peer_id\":\"peer-stage-alpha\",\"session_id\":1001,\"signature_hex\":\"deadbeef\",\"timestamp_ms\":1730000100000,\"verified_tokens\":12,\"verifying_key_hex\":\"2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12\"}",
+      "name": "wrong_length_signature"
+    },
+    {
+      "jsonl": "{not-valid-json",
+      "name": "invalid_json"
+    }
+  ],
+  "schema_version": 1,
+  "signer_public_key_base64": "IVL40Zt5HSRFMkLhXy6rbLfP+ntqXtMAl5YOBpiB2xI=",
+  "signer_public_key_hex": "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12",
+  "tampered_field_receipt": {
+    "description": "verified_tokens modified from 12 to 999 after signing",
+    "jsonl": "{\"peer_id\":\"peer-stage-alpha\",\"session_id\":1001,\"layer_start\":0,\"layer_end\":14,\"verified_tokens\":999,\"timestamp_ms\":1730000100000,\"signature_hex\":\"00d04525e0d3c13f4d8624384f4711f63f22cb628b33d04b98c25cf56ac472e0c1eb98e6b5881f60f97b20847b11905086f9050e5edee0c49634949c3825750c\",\"verifying_key_hex\":\"2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12\"}"
+  },
+  "valid_receipts": [
+    {
+      "jsonl": "{\"peer_id\":\"peer-stage-alpha\",\"session_id\":1001,\"layer_start\":0,\"layer_end\":14,\"verified_tokens\":12,\"timestamp_ms\":1730000100000,\"signature_hex\":\"00d04525e0d3c13f4d8624384f4711f63f22cb628b33d04b98c25cf56ac472e0c1eb98e6b5881f60f97b20847b11905086f9050e5edee0c49634949c3825750c\",\"verifying_key_hex\":\"2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12\"}",
+      "layer_end": 14,
+      "layer_start": 0,
+      "peer_id": "peer-stage-alpha",
+      "session_id": 1001,
+      "signing_payload_hex": "10000000706565722d73746167652d616c706861e90300000000000000000e000c000000a09a0acc92010000",
+      "timestamp_ms": 1730000100000,
+      "verified_tokens": 12
+    },
+    {
+      "jsonl": "{\"peer_id\":\"peer-stage-alpha\",\"session_id\":1002,\"layer_start\":0,\"layer_end\":14,\"verified_tokens\":6,\"timestamp_ms\":1730000200000,\"signature_hex\":\"ec500810de6d69a3f6f64c1ed059a3052c8fd0c659c4d3be3fa2726967ba22e5539e5b8c06f7bbb9d4950bf2b25e28a15c3942e3535e2e420e88881dfca32205\",\"verifying_key_hex\":\"2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12\"}",
+      "layer_end": 14,
+      "layer_start": 0,
+      "peer_id": "peer-stage-alpha",
+      "session_id": 1002,
+      "signing_payload_hex": "10000000706565722d73746167652d616c706861ea0300000000000000000e000600000040210ccc92010000",
+      "timestamp_ms": 1730000200000,
+      "verified_tokens": 6
+    },
+    {
+      "jsonl": "{\"peer_id\":\"peer-stage-beta\",\"session_id\":1001,\"layer_start\":14,\"layer_end\":28,\"verified_tokens\":7,\"timestamp_ms\":1730000150000,\"signature_hex\":\"4f354d62c62301438a712f9e1de716689233c4b92a87bdec784218a6e30aac4a7542ac03ec8f8a2169923fd59d9f698e0f94cf2ee8036b065f6c10308f2b3a09\",\"verifying_key_hex\":\"2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12\"}",
+      "layer_end": 28,
+      "layer_start": 14,
+      "peer_id": "peer-stage-beta",
+      "session_id": 1001,
+      "signing_payload_hex": "0f000000706565722d73746167652d62657461e9030000000000000e001c0007000000f05d0bcc92010000",
+      "timestamp_ms": 1730000150000,
+      "verified_tokens": 7
+    }
+  ],
+  "wrong_public_key_base64": "My6+jSfLcyOzpAHBwTtd1kvMwOEOzaHCtdEaA3eaheU=",
+  "wrong_public_key_hex": "332ebe8d27cb7323b3a401c1c13b5dd64bccc0e10ecda1c2b5d11a03779a85e5",
+  "wrong_public_key_receipt": {
+    "description": "valid signature verified against wrong_public_key_hex",
+    "jsonl": "{\"peer_id\":\"peer-stage-alpha\",\"session_id\":1001,\"layer_start\":0,\"layer_end\":14,\"verified_tokens\":12,\"timestamp_ms\":1730000100000,\"signature_hex\":\"00d04525e0d3c13f4d8624384f4711f63f22cb628b33d04b98c25cf56ac472e0c1eb98e6b5881f60f97b20847b11905086f9050e5edee0c49634949c3825750c\",\"verifying_key_hex\":\"2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12\"}",
+    "public_key_base64": "My6+jSfLcyOzpAHBwTtd1kvMwOEOzaHCtdEaA3eaheU=",
+    "public_key_hex": "332ebe8d27cb7323b3a401c1c13b5dd64bccc0e10ecda1c2b5d11a03779a85e5"
+  }
+}

@@ -1,0 +1,73 @@
+name: Bug Report
+description: Report a bug in Harmony Sovereign (CLI, QUIC mesh, inference, RAG, gateway, SDKs, or MCP server)
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue! For security vulnerabilities, please use [GitHub Private Vulnerability Reporting](https://github.com/harmony-sovereign/harmony/security/advisories/new) instead of a public issue.
+  - type: input
+    id: version
+    attributes:
+      label: Harmony Version / Commit SHA
+      description: Output of `harmony --version` or `git rev-parse --short HEAD`
+      placeholder: "e.g. v0.1.0 / abc1234"
+    validations:
+      required: true
+  - type: dropdown
+    id: os_arch
+    attributes:
+      label: OS & Architecture
+      options:
+        - Linux x86_64
+        - Linux ARM64
+        - macOS Apple Silicon (arm64)
+        - macOS Intel (x86_64)
+        - Windows x86_64
+        - Docker / Kubernetes
+    validations:
+      required: true
+  - type: dropdown
+    id: deployment_mode
+    attributes:
+      label: Deployment Mode
+      options:
+        - Interactive CLI Wizard (`harmony`)
+        - Explicit CLI (`serve` / `contribute` / `chat` / `bench`)
+        - Docker Compose
+        - Kubernetes (Kustomize)
+        - TypeScript / Python SDK or MCP Server
+    validations:
+      required: true
+  - type: input
+    id: model_flags
+    attributes:
+      label: Model & Launch Flags (Redact Secrets!)
+      description: Repo ID or local format, plus flags used (never paste API tokens or cluster secrets).
+      placeholder: "e.g. harmony --hf-model Qwen/Qwen2.5-7B-Instruct --layers auto serve"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps
+      description: Minimal steps to reproduce the issue.
+      placeholder: |
+        1. Run ...
+        2. Send request to ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / `/v1/swarm/status?format=json` Output
+      description: Paste `RUST_LOG=debug` logs or status JSON (ensure tokens/secrets are redacted).
+      render: text

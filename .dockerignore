@@ -1,0 +1,34 @@
+# Rust build cache & binaries
+target/
+**/target/
+
+# Local models, receipts, and runtime data
+models/
+data/
+*.safetensors
+*.gguf
+*.bin
+*.jsonl
+
+# Git, IDE, and planning notes
+.git/
+.github/
+.vscode/
+.idea/
+
+# Environment files & keys
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Node / Python caches (if present)
+node_modules/
+**/node_modules/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/

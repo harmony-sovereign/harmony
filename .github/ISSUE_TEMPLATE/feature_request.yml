@@ -1,0 +1,39 @@
+name: Feature Request / RFC
+description: Propose a new feature, CLI option, backend, or protocol enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: target_plane
+    attributes:
+      label: Target Component / Plane
+      options:
+        - node-daemon (CLI / Wizard / HTTP API / Web UI)
+        - control-plane (QUIC / Discovery / Admission / P2P Weights)
+        - knowledge-plane (Extractors / Tantivy BM25 / TurboQuant / RAGRoute)
+        - compute-plane (Candle / Metal / CUDA / Speculation / LoRA / Early Exit)
+        - latency-engine (Path Solver / KVCompass / P/D / Audits)
+        - protocol / harmony-node (Wire Schema / Embeddable Crate)
+        - SDKs & MCP Server (TypeScript / Python / harmony-mcp)
+        - Deployment (Docker / Kubernetes / Docs)
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem Statement
+      description: What workflow, bottleneck, or limitation does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed CLI / API / Wire Design
+      description: Describe the proposed flags, HTTP routes, wire messages, or SDK methods.
+    validations:
+      required: true
+  - type: textarea
+    id: security_licensing
+    attributes:
+      label: Security, Air-Gap & Open-Core Boundary Impact
+      description: Note any network egress, permission, or Apache-2.0 vs AGPL-3.0 boundary considerations.

@@ -1,0 +1,634 @@
+//! Engine, drafter, tokenizer, knowledge store, hardware profiler, and
+//! security/admission helpers for [`Orchestrator`](super::Orchestrator).
+
+use super::{EngineKind, Orchestrator, DEFAULT_TOTAL_LAYERS, UNKNOWN_TOTAL_LAYERS};
+use crate::cli::{Config, NodeMode};
+use crate::hf_fetch;
+use crate::profiler::{self, HardwareProfile, ProbeOptions, ResourcePledge};
+use crate::rag::{self, KnowledgeState};
+use anyhow::{bail, Context, Result};
+use compute_plane::{
+    load_tokenizer_with_security, BridgeConfig, CandleDevicePreference, CandleDrafter,
+    CandleSliceBackend, LocalAiBridgeBackend, MockBackend, ModelLoadSecurity, RuntimeKind,
+    SwarmTokenizer,
+};
+use knowledge_plane::{ChunkEnricher, ContextualChunkEnricher, EmbeddingProvider};
+use protocol::{DraftGenerator, InferenceEngine, QueryAnswerer};
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+use tracing::{info, warn};
+
+pub(super) struct BuiltEngine {
+    pub(super) engine: Box<dyn InferenceEngine>,
+    pub(super) kind: EngineKind,
+    pub(super) total_layers: u16,
+    /// Answers RLM sub-queries; `None` when the engine cannot generate text.
+    pub(super) answerer: Option<Arc<dyn QueryAnswerer>>,
+    /// Vocabulary rows of a real model, to check against the tokenizer.
+    pub(super) model_vocab: Option<usize>,
+    /// Measured memory per layer, replacing `--layer-mem-mb` for the planner.
+    pub(super) layer_mem_mb: Option<u32>,
+    /// Prefer `Fp16` on `<= 15 ms` LAN hops for full-scale LLM hidden states.
+    pub(super) prefer_lan_fp16: bool,
+    /// Model's `max_position_embeddings` capped at [`protocol::MAX_WIRE_SEQ_LEN`], if known.
+    pub(super) max_context_len: Option<u32>,
+}
+
+/// Derive a safe resident KV-cache byte budget from the node's pledged VRAM or RAM.
+pub(super) fn derive_max_kv_cache_bytes(pledge: &ResourcePledge) -> u64 {
+    let half_mb = if pledge.vram_mb > 0 {
+        u64::from(pledge.vram_mb) / 2
+    } else if pledge.ram_mb > 0 {
+        u64::from(pledge.ram_mb) / 2
+    } else {
+        return compute_plane::cache::DEFAULT_MAX_KV_CACHE_BYTES;
+    };
+    half_mb.max(256).saturating_mul(1024 * 1024)
+}
+
+/// Default VRAM pledge (in GB) when `cuda` or `metal` kernels are compiled and
+/// neither `node-profile.json` nor `--contribute-vram-gb` was provided.
+///
+/// Reserves `350 MB` display headroom on discrete GPUs and floors to whole GBs.
+pub fn default_gpu_vram_pledge_gb(
+    profile: &HardwareProfile,
+    gpu_backend_compiled: bool,
+) -> Option<f64> {
+    if !gpu_backend_compiled {
+        return None;
+    }
+    let usable_mb = profile.free_vram_mb().saturating_sub(350);
+    let whole_gb = usable_mb / 1024;
+    (whole_gb >= 1).then(|| f64::from(whole_gb))
+}
+
+/// Inspect sibling `config.json` beside `tokenizer_path` (file or directory) and parse positive `num_hidden_layers`.
+pub fn infer_total_layers_from_sibling_config(tokenizer_path: &std::path::Path) -> Option<u16> {
+    let config_path = if tokenizer_path.is_dir() {
+        tokenizer_path.join("config.json")
+    } else {
+        tokenizer_path.parent()?.join("config.json")
+    };
+    let raw = std::fs::read_to_string(config_path).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let layers = parsed.get("num_hidden_layers")?.as_u64()?;
+    u16::try_from(layers).ok().filter(|&n| n > 0)
+}
+
+pub(super) fn fallback_total_layers(config: &Config) -> u16 {
+    if let Some(total) = config.total_layers {
+        return total;
+    }
+    if config.candle_model.is_none() && config.hf_model.is_none() && config.model_path.is_none() {
+        if let Some(inferred) = config
+            .tokenizer_path
+            .as_deref()
+            .and_then(infer_total_layers_from_sibling_config)
+        {
+            return inferred;
+        }
+    }
+    if config.serve_http
+        || config.mode == NodeMode::Client
+        || (config.is_modelless_without_explicit_layers()
+            && !config.bootstrap_peers.is_empty()
+            && config.layers.is_none())
+    {
+        return UNKNOWN_TOTAL_LAYERS;
+    }
+    if config.mode.hosts_layers() {
+        DEFAULT_TOTAL_LAYERS
+    } else {
+        UNKNOWN_TOTAL_LAYERS
+    }
+}
+
+pub(super) fn candle_device_preference(pledge: &ResourcePledge) -> CandleDevicePreference {
+    if pledge.vram_mb == 0 {
+        CandleDevicePreference::Cpu
+    } else {
+        CandleDevicePreference::Auto {
+            max_vram_mb: pledge.vram_mb,
+        }
+    }
+}
+
+pub(super) async fn read_cluster_secret_from_file(path: &std::path::Path) -> Result<String> {
+    let path_owned = path.to_path_buf();
+    let trimmed = tokio::task::spawn_blocking(move || std::fs::read_to_string(path_owned))
+        .await
+        .context("cluster secret file read task failed")?
+        .context("reading cluster secret file")
+        .map(|s| s.trim().to_string())?;
+    if trimmed.is_empty() {
+        bail!("--cluster-secret-file {} is empty", path.display());
+    }
+    if crate::orchestrator::scanner::is_placeholder_secret(&trimmed) {
+        bail!(
+            "--cluster-secret-file {} contains a placeholder secret; replace it with a 256-bit random value",
+            path.display()
+        );
+    }
+    Ok(trimmed)
+}
+
+/// Synchronously read and validate a bearer API key from `--api-key-file`.
+pub fn read_api_key_file_sync(path: &std::path::Path) -> Result<String> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading --api-key-file {}", path.display()))?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        bail!("--api-key-file {} is empty", path.display());
+    }
+    if crate::orchestrator::scanner::is_placeholder_secret(&trimmed) {
+        bail!(
+            "--api-key-file {} contains a placeholder secret; replace it with a 256-bit random value",
+            path.display()
+        );
+    }
+    Ok(trimmed)
+}
+
+pub(super) async fn read_api_key_from_file(path: &std::path::Path) -> Result<String> {
+    let path_owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || read_api_key_file_sync(&path_owned))
+        .await
+        .context("api key file read task failed")?
+}
+
+pub(super) async fn read_allowed_peers_from_file(
+    path: &std::path::Path,
+) -> Result<HashSet<String>> {
+    let path = path.to_path_buf();
+    let text = tokio::task::spawn_blocking(move || std::fs::read_to_string(path))
+        .await
+        .context("allowlist file read task failed")?
+        .context("reading allowlist file")?;
+    Ok(control_plane::parse_allowed_peers_text(&text))
+}
+
+pub(super) fn derive_cluster_secret_key(secret: &str) -> [u8; 32] {
+    use sha2::Digest;
+
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(secret.as_bytes());
+    hasher.finalize().into()
+}
+
+pub(super) fn model_load_security(config: &Config) -> ModelLoadSecurity {
+    let containment_root = config.hf_cache_dir.clone().or_else(|| {
+        config.candle_model.as_deref().and_then(|p| {
+            if p.is_dir() {
+                Some(p.to_path_buf())
+            } else {
+                p.parent().map(std::path::Path::to_path_buf)
+            }
+        })
+    });
+    ModelLoadSecurity {
+        allow_symlinks: config.allow_model_symlinks,
+        containment_root,
+        require_checksums: config.require_model_checksums,
+    }
+}
+
+pub(super) async fn build_engine(
+    config: &Config,
+    pledge: &ResourcePledge,
+    tokenizer: &Arc<dyn SwarmTokenizer>,
+) -> Result<BuiltEngine> {
+    if let Some(path) = &config.candle_model {
+        let file = path.clone();
+        let preference = candle_device_preference(pledge);
+        let security = model_load_security(config);
+        let kv_quant = config.kv_quant;
+        let lora_cache_mb = config.lora_cache_mb;
+        let cpu_auto_tq = pledge.vram_mb == 0;
+        let max_kv_bytes = derive_max_kv_cache_bytes(pledge);
+        let tok_ref = tokenizer.clone();
+        // Reading headers and parsing config is blocking file I/O.
+        let open_res = tokio::task::spawn_blocking(move || {
+            CandleSliceBackend::from_file_with_security(&file, preference, &security).map(|b| {
+                b.with_kv_quant_mode(kv_quant)
+                    .with_ram_constrained_auto(cpu_auto_tq)
+                    .with_lora_cache_mb(lora_cache_mb)
+                    .with_max_kv_cache_bytes(max_kv_bytes)
+                    .with_tokenizer(tok_ref.as_ref())
+            })
+        })
+        .await
+        .context("candle model loading task panicked")?;
+        let backend = match open_res {
+            Ok(backend) => backend,
+            Err(_err)
+                if config.p2p_weights && path.is_dir() && path.join("config.json").is_file() =>
+            {
+                let cfg_path = path.join("config.json");
+                let text = tokio::fs::read_to_string(&cfg_path)
+                    .await
+                    .with_context(|| format!("reading {}", cfg_path.display()))?;
+                let cfg = compute_plane::CandleConfig::from_hf_json(&text)
+                    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                info!(
+                    dir = %path.display(),
+                    layers = cfg.n_layers,
+                    vocab = cfg.vocab_size,
+                    layer_mb = cfg.estimated_layer_mb(),
+                    "candle metadata ready (shards will stream via --p2p-weights after layer assignment)"
+                );
+                return Ok(BuiltEngine {
+                    engine: Box::new(MockBackend::new().with_reference_target()),
+                    kind: EngineKind::Candle,
+                    total_layers: cfg.n_layers,
+                    answerer: None,
+                    model_vocab: Some(cfg.vocab_size),
+                    layer_mem_mb: Some(cfg.estimated_layer_mb()),
+                    prefer_lan_fp16: cfg.hidden_size > 256,
+                    max_context_len: Some(
+                        u32::try_from(cfg.max_positions)
+                            .unwrap_or(u32::MAX)
+                            .min(protocol::MAX_WIRE_SEQ_LEN),
+                    ),
+                });
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("opening candle model {}", path.display()));
+            }
+        };
+        let cfg = backend.config();
+        let layer_mb = cfg.estimated_layer_mb();
+        let prefer_lan_fp16 = cfg.hidden_size > 256;
+        let max_context_len = u32::try_from(backend.max_context_len()).ok();
+        info!(
+            layers = cfg.n_layers,
+            hidden = cfg.hidden_size,
+            vocab = cfg.vocab_size,
+            layer_mb,
+            "pure-Rust candle engine ready (weights load per layer slice)"
+        );
+        return Ok(BuiltEngine {
+            total_layers: cfg.n_layers,
+            model_vocab: Some(cfg.vocab_size),
+            layer_mem_mb: Some(layer_mb),
+            prefer_lan_fp16,
+            engine: Box::new(backend),
+            kind: EngineKind::Candle,
+            answerer: None,
+            max_context_len,
+        });
+    }
+
+    if let Some(repo_id) = &config.hf_model {
+        let metadata = hf_fetch::prepare_model_metadata_with_options(
+            repo_id,
+            config.hf_cache_dir.as_deref(),
+            hf_fetch::HfFetchOptions {
+                revision: config.hf_revision.as_deref(),
+                allow_symlinks: config.allow_model_symlinks,
+                require_checksums: config.require_model_checksums,
+                air_gapped: config.air_gapped,
+            },
+        )
+        .await
+        .with_context(|| format!("preparing Hugging Face model metadata for {repo_id}"))?;
+        info!(
+            repo = %repo_id,
+            cache = %metadata.cache_dir.display(),
+            layers = metadata.total_layers,
+            vocab = metadata.vocab_size,
+            layer_mb = metadata.layer_mem_mb,
+            "Hugging Face metadata ready (slice shards will download after layer assignment)"
+        );
+        return Ok(BuiltEngine {
+            // Placeholder: replaced with a candle backend after layer assignment.
+            engine: Box::new(MockBackend::new().with_reference_target()),
+            kind: EngineKind::Candle,
+            total_layers: metadata.total_layers,
+            answerer: None,
+            model_vocab: Some(metadata.vocab_size),
+            layer_mem_mb: Some(metadata.layer_mem_mb),
+            prefer_lan_fp16: true,
+            max_context_len: None,
+        });
+    }
+
+    if let Some(path) = &config.model_path {
+        #[cfg(feature = "llama-cpp")]
+        {
+            let mut llama = compute_plane::llama_backend::LlamaConfig::new(path);
+            llama.n_gpu_layers = if pledge.vram_mb > 0 { 999 } else { 0 };
+            let backend = compute_plane::LlamaCppBackend::load(llama)
+                .await
+                .with_context(|| format!("loading GGUF {}", path.display()))?;
+            let total_layers = backend.n_layer();
+            // The native backend verifies token ids but has no text generation.
+            return Ok(BuiltEngine {
+                engine: Box::new(backend),
+                kind: EngineKind::WholeModel,
+                total_layers,
+                answerer: None,
+                model_vocab: None,
+                layer_mem_mb: None,
+                prefer_lan_fp16: false,
+                max_context_len: None,
+            });
+        }
+        #[cfg(not(feature = "llama-cpp"))]
+        {
+            let _ = pledge;
+            bail!(
+                "--model-path {} needs native GGUF support; rebuild with \
+                 `cargo build --release --features llama-cpp`",
+                path.display()
+            );
+        }
+    }
+
+    if let Some(url) = &config.local_runtime_url {
+        let bridge_layers = fallback_total_layers(config);
+        let bridge = LocalAiBridgeBackend::connect(BridgeConfig::new(url, bridge_layers))
+            .await
+            .with_context(|| format!("connecting to local runtime at {url}"))?;
+        info!(
+            kind = bridge.kind().name(),
+            model = bridge.model(),
+            "using local AI runtime"
+        );
+        // Only llama-server accepts and returns token ids, so only it can verify.
+        let kind = if bridge.kind() == RuntimeKind::LlamaServer {
+            EngineKind::WholeModel
+        } else {
+            warn!(
+                "{} speaks text only and cannot serve distributed inference; this node will \
+                 contribute embeddings / knowledge but host no layers",
+                bridge.kind().name()
+            );
+            EngineKind::TextOnly
+        };
+        // A second handle on the same runtime: HTTP calls are independent, and
+        // sub-queries should not queue behind the engine lock.
+        let answerer: Arc<dyn QueryAnswerer> = Arc::new(
+            LocalAiBridgeBackend::connect(BridgeConfig::new(url, bridge_layers))
+                .await
+                .with_context(|| format!("connecting to local runtime at {url}"))?,
+        );
+        return Ok(BuiltEngine {
+            engine: Box::new(bridge),
+            kind,
+            total_layers: fallback_total_layers(config),
+            answerer: Some(answerer),
+            model_vocab: None,
+            layer_mem_mb: None,
+            prefer_lan_fp16: false,
+            max_context_len: None,
+        });
+    }
+
+    info!("no --model-path or --local-runtime-url: using MockBackend");
+    let answerer = if config.mode.hosts_layers()
+        && !config.serve_http
+        && tokenizer.chat_prompt_format() == compute_plane::ChatPromptFormat::Plain
+    {
+        Some(Arc::new(MockBackend::new()) as Arc<dyn QueryAnswerer>)
+    } else {
+        None
+    };
+    Ok(BuiltEngine {
+        engine: Box::new(
+            MockBackend::new()
+                .with_reference_target()
+                .with_tokenizer(tokenizer.clone()),
+        ),
+        kind: EngineKind::Mock,
+        total_layers: fallback_total_layers(config),
+        // Mock echo answerer is restricted to offline non-HTTP Plain Mock nodes;
+        // gateways and real-tokenizer nodes dispatch via PipelineFallbackAnswerer.
+        answerer,
+        model_vocab: None,
+        layer_mem_mb: None,
+        prefer_lan_fp16: false,
+        max_context_len: None,
+    })
+}
+
+/// The local draft model for speculative decoding: the configured runtime
+/// when it can draft token ids, otherwise the deterministic mock.
+pub(super) async fn build_drafter(
+    config: &Config,
+    tokenizer: &dyn SwarmTokenizer,
+) -> Result<Arc<dyn DraftGenerator>> {
+    if let (Some(path), true) = (&config.candle_draft_model, config.mode.drives_queries()) {
+        let file = path.clone();
+        let draft_security = ModelLoadSecurity {
+            allow_symlinks: config.allow_model_symlinks,
+            containment_root: None,
+            require_checksums: config.require_model_checksums,
+        };
+        let drafter = tokio::task::spawn_blocking(move || {
+            CandleDrafter::from_file_with_security(&file, &draft_security)
+        })
+        .await
+        .context("draft model loading task panicked")?
+        .with_context(|| format!("loading the candle draft model {}", path.display()))?;
+        if tokenizer.vocab_size() > drafter.vocab_size() {
+            bail!(
+                "the draft model has {} vocabulary rows but the tokenizer has {} ids; \
+                 they must share a vocabulary",
+                drafter.vocab_size(),
+                tokenizer.vocab_size()
+            );
+        }
+        let mut drafter = drafter
+            .with_stop_tokens(tokenizer.stop_token_ids())
+            .with_repetition_penalty(1.1)
+            .with_tokenizer(tokenizer);
+        if config.specu_progressive {
+            drafter = drafter.with_min_draft_prob(config.specu_min_draft_prob);
+        }
+        info!(model = %path.display(), "drafting locally with a pure-Rust candle model");
+        return Ok(Arc::new(drafter));
+    }
+    if config.mode.drives_queries() {
+        if let Some(url) = &config.local_runtime_url {
+            let mut bridge_config = BridgeConfig::new(url, fallback_total_layers(config));
+            if let Some(model) = &config.draft_model {
+                bridge_config = bridge_config.with_model(model);
+            }
+            let bridge = LocalAiBridgeBackend::connect(bridge_config)
+                .await
+                .with_context(|| format!("connecting the draft model at {url}"))?;
+            if bridge.kind() == RuntimeKind::LlamaServer {
+                info!(model = bridge.model(), "drafting locally with llama-server");
+                return Ok(Arc::new(bridge));
+            }
+            warn!(
+                "{} returns text, not token ids, so its drafts cannot be verified against the \
+                 swarm's vocabulary; using the deterministic mock drafter instead",
+                bridge.kind().name()
+            );
+        }
+    }
+    Ok(Arc::new(MockBackend::new().with_draft_miss_every(4)))
+}
+
+impl Orchestrator {
+    /// Load `--tokenizer-path` (or auto-discovered `tokenizer.json` beside `--candle-model`
+    /// or `--candle-draft-model`, falling back to the byte-level tokenizer) off the runtime.
+    pub(super) async fn load_tokenizer(config: &Config) -> Result<Arc<dyn SwarmTokenizer>> {
+        let explicit = config.tokenizer_path.clone();
+        let candle_hint = config.candle_model.clone();
+        let draft_hint = config.candle_draft_model.clone();
+        let tok_security = ModelLoadSecurity {
+            allow_symlinks: config.allow_model_symlinks,
+            containment_root: config.hf_cache_dir.clone(),
+            require_checksums: config.require_model_checksums,
+        };
+        let (tokenizer, used_custom) = tokio::task::spawn_blocking(move || {
+            let resolve_adjacent = |model_path: std::path::PathBuf| -> Option<std::path::PathBuf> {
+                let candidate = if model_path.is_dir() {
+                    model_path.join("tokenizer.json")
+                } else {
+                    model_path.parent()?.join("tokenizer.json")
+                };
+                std::fs::symlink_metadata(&candidate)
+                    .is_ok()
+                    .then_some(candidate)
+            };
+            let resolved = explicit
+                .or_else(|| candle_hint.and_then(resolve_adjacent))
+                .or_else(|| draft_hint.and_then(resolve_adjacent));
+            let is_custom = resolved.is_some();
+            load_tokenizer_with_security(resolved.as_deref(), &tok_security).map(|t| (t, is_custom))
+        })
+        .await
+        .context("tokenizer loading task panicked")?
+        .context("loading the tokenizer")?;
+        info!(
+            vocab = tokenizer.vocab_size(),
+            fingerprint = format!("{:#018x}", tokenizer.vocab_fingerprint()),
+            custom = used_custom,
+            "tokenizer ready"
+        );
+        Ok(tokenizer)
+    }
+
+    pub(super) async fn load_knowledge(
+        config: &Config,
+        embedder: &dyn EmbeddingProvider,
+        answerer: Option<&Arc<dyn QueryAnswerer>>,
+    ) -> Result<Option<Arc<KnowledgeState>>> {
+        let contextual_enricher: Option<Arc<dyn ChunkEnricher>> = if config
+            .rag_contextual_enrichment
+        {
+            answerer.map(|ans| {
+                Arc::new(ContextualChunkEnricher::new(ans.clone(), 48)) as Arc<dyn ChunkEnricher>
+            })
+        } else {
+            None
+        };
+        let Some(dir) = &config.knowledge_dir else {
+            if !(config.serve_http || config.mode.hosts_layers()) {
+                return Ok(None);
+            }
+            if let Some(data_dir) = &config.data_dir {
+                let index_path = data_dir.join(rag::INDEX_FILE);
+                let store = rag::load_or_create_store(&index_path, embedder).await?;
+                let mut state = KnowledgeState::new(store)
+                    .with_persistence_path(Some(index_path))
+                    .with_private_corpus(config.rag_private);
+                if let Some(enricher) = contextual_enricher {
+                    state = state.with_enricher(enricher);
+                }
+                return Ok(Some(Arc::new(state)));
+            }
+            let dim = if embedder.id() == format!("hash-v1-{}", rag::HASH_EMBEDDING_DIM) {
+                rag::HASH_EMBEDDING_DIM
+            } else {
+                let probe = embedder
+                    .embed(&["dimension probe".to_string()])
+                    .await
+                    .context("probing embedding dimension for runtime knowledge store")?;
+                probe
+                    .first()
+                    .map_or(rag::HASH_EMBEDDING_DIM, Vec::len)
+                    .max(1)
+            };
+            let mut state = KnowledgeState::new(knowledge_plane::LocalVectorStore::new_turboquant(
+                embedder.id(),
+                dim,
+            ))
+            .with_private_corpus(config.rag_private);
+            if let Some(enricher) = contextual_enricher {
+                state = state.with_enricher(enricher);
+            }
+            return Ok(Some(Arc::new(state)));
+        };
+        let (store, report) =
+            rag::ingest_directory_with_enricher(dir, embedder, contextual_enricher.as_deref())
+                .await?;
+        info!(
+            dir = %dir.display(),
+            indexed = report.files_indexed,
+            unchanged = report.files_unchanged,
+            removed = report.files_removed,
+            chunks = store.len(),
+            embedder = %embedder.id(),
+            contextual = contextual_enricher.is_some(),
+            "knowledge index ready"
+        );
+        let mut state = KnowledgeState::new(store)
+            .with_persistence_path(Some(dir.join(rag::INDEX_FILE)))
+            .with_private_corpus(config.rag_private);
+        if let Some(enricher) = contextual_enricher {
+            state = state.with_enricher(enricher);
+        }
+        Ok(Some(Arc::new(state)))
+    }
+
+    pub(super) async fn detect_environment(config: &Config) -> (HardwareProfile, ResourcePledge) {
+        const GPU_BACKEND_COMPILED: bool = cfg!(any(feature = "cuda", feature = "metal"));
+        let probe = ProbeOptions {
+            gpus: config.probe_environment,
+            runtimes: config.probe_environment,
+            runtime_timeout: Duration::from_millis(250),
+        };
+        let mut profile = profiler::detect(probe).await;
+        let effective_cores =
+            super::scanner::detect_effective_cpu_cores(profile.cpu_cores.max(1) as usize);
+        profile.cpu_cores = u32::try_from(effective_cores)
+            .unwrap_or(profile.cpu_cores)
+            .max(1);
+        let effective_vram_gb = config
+            .contribute_vram_gb
+            .or_else(|| default_gpu_vram_pledge_gb(&profile, GPU_BACKEND_COMPILED));
+        let resolution =
+            profiler::resolve_pledge(&profile, config.contribute_ram_gb, effective_vram_gb);
+        info!("detected: {}", profile.summary());
+        for warning in &resolution.warnings {
+            warn!("{warning}");
+        }
+        info!(
+            ram_mb = resolution.pledge.ram_mb,
+            vram_mb = resolution.pledge.vram_mb,
+            "pledging resources"
+        );
+
+        if config.local_runtime_url.is_none() && config.model_path.is_none() {
+            for runtime in &profile.runtimes {
+                info!(
+                    "found {} at {} (models: {}); pass --local-runtime-url {} to contribute through it",
+                    runtime.kind.name(),
+                    runtime.base_url,
+                    runtime.models.join(", "),
+                    runtime.base_url
+                );
+            }
+        }
+        if resolution.pledge.vram_mb == 0 && profile.gpus.iter().any(|g| !g.unified_memory) {
+            info!("GPU detected; pass --contribute-vram-gb <N> to donate VRAM");
+        }
+        (profile, resolution.pledge)
+    }
+}

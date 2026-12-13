@@ -1,0 +1,67 @@
+# NVIDIA Container Toolkit GPU override for Harmony Sovereign workers.
+# Usage:
+#   docker compose -f docker-compose.yml -f deploy/compose/docker-compose.gpu.yml up -d --build
+
+services:
+  worker-1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        FEATURES: compute-plane/cuda
+    command:
+      - --listen-addr
+      - 0.0.0.0:7777
+      - --candle-model
+      - /models
+      - --tokenizer-path
+      - /models/tokenizer.json
+      - --layers
+      - ${WORKER_1_LAYERS:-0-14}
+      - --data-dir
+      - /var/lib/harmony
+      - --contribute-vram-gb
+      - "${CONTRIBUTE_VRAM_GB:-8}"
+      - --no-lan-discovery
+      - contribute
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  worker-2:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        FEATURES: compute-plane/cuda
+    command:
+      - --listen-addr
+      - 0.0.0.0:7778
+      - --candle-model
+      - /models
+      - --tokenizer-path
+      - /models/tokenizer.json
+      - --layers
+      - ${WORKER_2_LAYERS:-14-28}
+      - --data-dir
+      - /var/lib/harmony
+      - --contribute-vram-gb
+      - "${CONTRIBUTE_VRAM_GB:-8}"
+      - --dns-seed
+      - worker-1:7777
+      - --bootstrap-peers
+      - worker-1:7777
+      - --no-lan-discovery
+      - contribute
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+

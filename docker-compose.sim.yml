@@ -1,0 +1,133 @@
+name: harmony-sim
+
+services:
+  worker-1:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: harmony:local
+    container_name: harmony-worker-1
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+      RAYON_NUM_THREADS: "${RAYON_NUM_THREADS:-1}"
+      HARMONY_CLUSTER_SECRET: ${HARMONY_CLUSTER_SECRET:-docker-net-2026}
+    volumes:
+      - harmony-hf-cache:/var/lib/harmony/.cache/huggingface
+      - "${MODEL_DIR:-./models/qwen_2_5_1_5}:/models:ro"
+    networks:
+      harmony-net:
+        ipv4_address: 172.28.0.2
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 6g
+    healthcheck:
+      test: ["CMD-SHELL", "grep -qi ':1E61 ' /proc/net/udp /proc/net/udp6"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    command:
+      - "--listen-addr"
+      - "172.28.0.2:7777"
+      - "--candle-model"
+      - "/models"
+      - "--tokenizer-path"
+      - "/models/tokenizer.json"
+      - "--layers"
+      - "${WORKER_1_LAYERS:-0-14}"
+      - "contribute"
+
+  worker-2:
+    image: harmony:local
+    container_name: harmony-worker-2
+    depends_on:
+      worker-1:
+        condition: service_healthy
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+      RAYON_NUM_THREADS: "${RAYON_NUM_THREADS:-1}"
+      HARMONY_CLUSTER_SECRET: ${HARMONY_CLUSTER_SECRET:-docker-net-2026}
+    volumes:
+      - harmony-hf-cache:/var/lib/harmony/.cache/huggingface
+      - "${MODEL_DIR:-./models/qwen_2_5_1_5}:/models:ro"
+    networks:
+      harmony-net:
+        ipv4_address: 172.28.0.3
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 6g
+    healthcheck:
+      test: ["CMD-SHELL", "grep -qi ':1E61 ' /proc/net/udp /proc/net/udp6"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    command:
+      - "--listen-addr"
+      - "172.28.0.3:7777"
+      - "--candle-model"
+      - "/models"
+      - "--tokenizer-path"
+      - "/models/tokenizer.json"
+      - "--layers"
+      - "${WORKER_2_LAYERS:-14-28}"
+      - "--bootstrap-peers"
+      - "${WORKER1_PEER_ID:+${WORKER1_PEER_ID}@}172.28.0.2:7777"
+      - "contribute"
+
+  gateway:
+    image: harmony:local
+    container_name: harmony-gateway
+    depends_on:
+      worker-1:
+        condition: service_healthy
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+      RAYON_NUM_THREADS: "${RAYON_NUM_THREADS:-1}"
+      HARMONY_CLUSTER_SECRET: ${HARMONY_CLUSTER_SECRET:-docker-net-2026}
+    ports:
+      - "${GATEWAY_BIND_IP:-127.0.0.1}:${GATEWAY_PORT:-8000}:8000/tcp"
+    volumes:
+      - "${MODEL_DIR:-./models/qwen_2_5_1_5}:/models:ro"
+      - harmony-data:/var/lib/harmony
+    networks:
+      harmony-net:
+        ipv4_address: 172.28.0.4
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 4g
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8000'"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    command:
+      - "--listen-addr"
+      - "172.28.0.4:7777"
+      - "--tokenizer-path"
+      - "/models/tokenizer.json"
+      - "--data-dir"
+      - "/var/lib/harmony"
+      - "--bootstrap-peers"
+      - "${WORKER1_PEER_ID:+${WORKER1_PEER_ID}@}172.28.0.2:7777"
+      - "serve"
+      - "--http-listen-addr"
+      - "0.0.0.0:8000"
+
+networks:
+  harmony-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
+
+volumes:
+  harmony-hf-cache:
+  harmony-data:

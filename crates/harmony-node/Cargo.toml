@@ -1,0 +1,18 @@
+[package]
+name = "harmony-node"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+readme = "README.md"
+license = "AGPL-3.0-only"
+description = "Embeddable Rust knowledge-contributor node SDK for Harmony Sovereign."
+
+[dependencies]
+protocol = { path = "../protocol" }
+control-plane = { path = "../control-plane" }
+knowledge-plane = { path = "../knowledge-plane" }
+tokio.workspace = true
+tracing.workspace = true
+thiserror.workspace = true

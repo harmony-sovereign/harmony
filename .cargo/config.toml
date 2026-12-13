@@ -1,0 +1,8 @@
+[env]
+# candle splits every matrix multiply across RAYON_NUM_THREADS threads. For the
+# tiny models used in tests that fork/join costs ~200 us per matmul (a 32-layer
+# forward pass takes 66 ms instead of 5 ms), so cargo-launched processes
+# (`cargo test`, `cargo run`) default to one thread. A value you export wins.
+# Real models want more: export RAYON_NUM_THREADS=<cores> before `cargo run`,
+# or run the built binary directly, which this file does not affect.
+RAYON_NUM_THREADS = { value = "1", force = false }

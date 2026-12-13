@@ -1,0 +1,23 @@
+# Multi-user Open WebUI front-end wired directly to the Harmony Sovereign gateway.
+# Usage:
+#   docker compose -f docker-compose.yml -f examples/open-webui/docker-compose.override.yml up -d
+
+services:
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    depends_on:
+      gateway:
+        condition: service_healthy
+    environment:
+      - OPENAI_API_BASE_URL=http://gateway:8000/v1
+      - OPENAI_API_KEY=${HARMONY_API_KEY:-not-required-in-dev}
+      - ENABLE_OLLAMA_API=false
+      - WEBUI_NAME=Harmony Sovereign Workspace
+    ports:
+      - "8080:8080/tcp"
+    volumes:
+      - open-webui-data:/app/backend/data
+    restart: unless-stopped
+
+volumes:
+  open-webui-data:

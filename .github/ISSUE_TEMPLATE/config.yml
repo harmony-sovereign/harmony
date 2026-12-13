@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Disclosure)
+    url: https://github.com/harmony-sovereign/harmony/security/advisories/new
+    about: Please report security vulnerabilities privately — see SECURITY.md (never open public issues for exploitable bugs).
+  - name: Commercial Licensing & Enterprise Inquiries
+    url: https://github.com/harmony-sovereign/harmony/blob/main/COMMERCIAL.md
+    about: Request a commercial license, Corporate CLA countersignature, or air-gapped enterprise bundle.

@@ -1,0 +1,20 @@
+{
+  "name": "@harmony-sovereign/web-ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build:chat": "esbuild src/chat/app.ts --bundle --format=iife --target=es2022 --outfile=dist/chat.js",
+    "build:dashboard": "esbuild src/dashboard/app.ts --bundle --format=iife --target=es2022 --outfile=dist/dashboard.js",
+    "build": "pnpm run build:chat && pnpm run build:dashboard",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.28.2",
+    "jsdom": "^25.0.1",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.4"
+  }
+}

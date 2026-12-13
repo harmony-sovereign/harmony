@@ -1,0 +1,664 @@
+//! Deterministic binary wire framing for inter-node RPC.
+//!
+//! ```text
+//! +----------------+-----------+-----------+------------------------+
+//! | len: u32 (BE)  | version u8| type u8   | payload (bincode, LE)  |
+//! +----------------+-----------+-----------+------------------------+
+//!   len = 2 + payload.len()  (everything after the length prefix)
+//! ```
+//!
+//! The payload uses `bincode` with fixed-width little-endian integers, so the
+//! same message always encodes to the same bytes. No JSON is involved.
+//! Frames larger than [`MAX_FRAME_LEN`] are rejected *before* any allocation
+//! so a hostile length prefix cannot exhaust memory.
+
+use crate::activation::{ActivationHeader, ACTIVATION_HEADER_BYTES};
+use crate::messages::*;
+use crate::{
+    DraftId, EarlyExitDecision, GrammarConstraint, LayerRange, ProtocolError, Result,
+    SequenceOffset, SessionId, SpeculativeBatch, TensorPayload, VerificationResult, WireDType,
+};
+use bincode::Options;
+use bytes::{BufMut, Bytes, BytesMut};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+/// Current wire protocol version. Bump on any incompatible layout change.
+pub const WIRE_VERSION: u8 = 5;
+/// Size of the big-endian length prefix.
+pub const LEN_PREFIX_BYTES: usize = 4;
+/// Size of the version + message-type header that follows the prefix.
+pub const HEADER_BYTES: usize = 2;
+/// Maximum accepted frame body (header + payload) for admitted peers.
+pub const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
+/// Maximum accepted frame body (header + payload) before cluster admission (`32 KiB`).
+pub const MAX_UNADMITTED_FRAME_LEN: usize = 32 * 1024;
+
+fn codec_with_limit(max_len: usize) -> impl Options {
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_little_endian()
+        .reject_trailing_bytes()
+        .with_limit(max_len as u64)
+}
+
+fn codec() -> impl Options {
+    codec_with_limit(MAX_FRAME_LEN)
+}
+
+fn de_with_limit<T: DeserializeOwned>(payload: &[u8], max_len: usize) -> Result<T> {
+    codec_with_limit(max_len)
+        .deserialize(payload)
+        .map_err(|e| ProtocolError::Serialization(e.to_string()))
+}
+
+fn ser_into<T: Serialize>(buf: &mut BytesMut, value: &T) -> Result<()> {
+    let size = codec()
+        .serialized_size(value)
+        .map_err(|e| ProtocolError::Serialization(e.to_string()))? as usize;
+    let body_len = HEADER_BYTES + size;
+    if body_len > MAX_FRAME_LEN {
+        return Err(ProtocolError::Frame(format!(
+            "frame body {body_len} exceeds maximum {MAX_FRAME_LEN}"
+        )));
+    }
+    buf.reserve(LEN_PREFIX_BYTES + body_len);
+    buf.put_u32(body_len as u32);
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct ForwardRequestControl<'a> {
+    session_id: SessionId,
+    sequence_offset: SequenceOffset,
+    layer_range: LayerRange,
+    remaining_hops: &'a [PipelineHop],
+    verify_draft_tokens: &'a Option<Vec<u32>>,
+    discard_output: bool,
+    repetition_penalty: f32,
+    penalty_tokens: &'a [u32],
+    draft_id: Option<DraftId>,
+    draft_probs: &'a [f32],
+    adapter_id: &'a Option<String>,
+    early_exit_threshold: f32,
+    grammar: &'a Option<GrammarConstraint>,
+    prompt_token_len: u32,
+    wire_dtype: Option<WireDType>,
+    scale_factors: &'a Option<Vec<f32>>,
+    block_size: Option<u16>,
+}
+
+#[derive(Deserialize)]
+struct ForwardRequestControlOwned {
+    session_id: SessionId,
+    sequence_offset: SequenceOffset,
+    layer_range: LayerRange,
+    remaining_hops: Vec<PipelineHop>,
+    verify_draft_tokens: Option<Vec<u32>>,
+    discard_output: bool,
+    repetition_penalty: f32,
+    penalty_tokens: Vec<u32>,
+    draft_id: Option<DraftId>,
+    draft_probs: Vec<f32>,
+    adapter_id: Option<String>,
+    early_exit_threshold: f32,
+    grammar: Option<GrammarConstraint>,
+    prompt_token_len: u32,
+    wire_dtype: Option<WireDType>,
+    scale_factors: Option<Vec<f32>>,
+    block_size: Option<u16>,
+}
+
+#[derive(Serialize)]
+struct ForwardResponseControl<'a> {
+    session_id: SessionId,
+    sequence_offset: SequenceOffset,
+    layer_range: LayerRange,
+    compute_micros: u64,
+    verification: &'a Option<VerificationResult>,
+    early_exit: Option<EarlyExitDecision>,
+    stage_kv_stored_bytes: u64,
+    stage_kv_fp16_bytes: u64,
+    scale_factors: &'a Option<Vec<f32>>,
+    block_size: Option<u16>,
+}
+
+#[derive(Deserialize)]
+struct ForwardResponseControlOwned {
+    session_id: SessionId,
+    sequence_offset: SequenceOffset,
+    layer_range: LayerRange,
+    compute_micros: u64,
+    verification: Option<VerificationResult>,
+    early_exit: Option<EarlyExitDecision>,
+    stage_kv_stored_bytes: u64,
+    stage_kv_fp16_bytes: u64,
+    scale_factors: Option<Vec<f32>>,
+    block_size: Option<u16>,
+}
+
+#[derive(Serialize)]
+struct VerifyBatchRequestControl<'a> {
+    batch: &'a SpeculativeBatch,
+    repetition_penalty: f32,
+    penalty_tokens: &'a [u32],
+    adapter_id: &'a Option<String>,
+    grammar: &'a Option<GrammarConstraint>,
+    prompt_token_len: u32,
+    scale_factors: &'a Option<Vec<f32>>,
+    block_size: Option<u16>,
+}
+
+#[derive(Deserialize)]
+struct VerifyBatchRequestControlOwned {
+    batch: SpeculativeBatch,
+    repetition_penalty: f32,
+    penalty_tokens: Vec<u32>,
+    adapter_id: Option<String>,
+    grammar: Option<GrammarConstraint>,
+    prompt_token_len: u32,
+    scale_factors: Option<Vec<f32>>,
+    block_size: Option<u16>,
+}
+
+fn encode_binary_activation_chunks<C: Serialize>(
+    tag: MessageType,
+    ctrl: &C,
+    session_id: SessionId,
+    activations: &TensorPayload,
+) -> Result<Option<Vec<Bytes>>> {
+    let Ok(hdr) = ActivationHeader::from_payload(session_id, activations) else {
+        return Ok(None);
+    };
+    let ctrl_len = codec()
+        .serialized_size(ctrl)
+        .map_err(|e| ProtocolError::Serialization(e.to_string()))? as usize;
+    let payload_len = activations.data.len();
+    let body_len = HEADER_BYTES
+        .checked_add(4)
+        .and_then(|n| n.checked_add(ctrl_len))
+        .and_then(|n| n.checked_add(ACTIVATION_HEADER_BYTES))
+        .and_then(|n| n.checked_add(payload_len))
+        .ok_or_else(|| ProtocolError::Frame("binary activation frame size overflow".into()))?;
+    if body_len > MAX_FRAME_LEN {
+        return Err(ProtocolError::Frame(format!(
+            "frame body {body_len} exceeds maximum {MAX_FRAME_LEN}"
+        )));
+    }
+    let head_cap = LEN_PREFIX_BYTES + HEADER_BYTES + 4 + ctrl_len + ACTIVATION_HEADER_BYTES;
+    let mut head = BytesMut::with_capacity(head_cap);
+    head.put_u32(body_len as u32);
+    head.put_u8(WIRE_VERSION);
+    head.put_u8(tag as u8);
+    head.put_u32_le(ctrl_len as u32);
+    codec()
+        .serialize_into((&mut head).writer(), ctrl)
+        .map_err(|e| ProtocolError::Serialization(e.to_string()))?;
+    hdr.encode_into(&mut head);
+
+    if payload_len == 0 {
+        Ok(Some(vec![head.freeze()]))
+    } else {
+        Ok(Some(vec![head.freeze(), activations.data.clone()]))
+    }
+}
+
+/// Encode `msg` into scatter/gather [`Bytes`] chunks ready for `quinn::SendStream::write_all_chunks`.
+///
+/// Hot-path activation messages (`ForwardRequest`, `ForwardResponse`, `VerifyBatchRequest`)
+/// emit `[control_and_40B_header, raw_tensor_bytes]` without copying `TensorPayload.data`.
+pub fn encode_frame_chunks(msg: &Message) -> Result<Vec<Bytes>> {
+    match msg {
+        Message::ForwardRequest(req) => {
+            let (_, block_size) =
+                crate::activation::WireTensorDType::from_data_type(&req.activations.dtype);
+            let ctrl = ForwardRequestControl {
+                session_id: req.session_id,
+                sequence_offset: req.sequence_offset,
+                layer_range: req.layer_range,
+                remaining_hops: &req.remaining_hops,
+                verify_draft_tokens: &req.verify_draft_tokens,
+                discard_output: req.discard_output,
+                repetition_penalty: req.repetition_penalty,
+                penalty_tokens: &req.penalty_tokens,
+                draft_id: req.draft_id,
+                draft_probs: &req.draft_probs,
+                adapter_id: &req.adapter_id,
+                early_exit_threshold: req.early_exit_threshold,
+                grammar: &req.grammar,
+                prompt_token_len: req.prompt_token_len,
+                wire_dtype: req.wire_dtype,
+                scale_factors: &req.activations.scale_factors,
+                block_size,
+            };
+            if let Some(chunks) = encode_binary_activation_chunks(
+                MessageType::ForwardRequestBin,
+                &ctrl,
+                req.session_id,
+                &req.activations,
+            )? {
+                return Ok(chunks);
+            }
+        }
+        Message::ForwardResponse(resp) => {
+            let (_, block_size) =
+                crate::activation::WireTensorDType::from_data_type(&resp.activations.dtype);
+            let ctrl = ForwardResponseControl {
+                session_id: resp.session_id,
+                sequence_offset: resp.sequence_offset,
+                layer_range: resp.layer_range,
+                compute_micros: resp.compute_micros,
+                verification: &resp.verification,
+                early_exit: resp.early_exit,
+                stage_kv_stored_bytes: resp.stage_kv_stored_bytes,
+                stage_kv_fp16_bytes: resp.stage_kv_fp16_bytes,
+                scale_factors: &resp.activations.scale_factors,
+                block_size,
+            };
+            if let Some(chunks) = encode_binary_activation_chunks(
+                MessageType::ForwardResponseBin,
+                &ctrl,
+                resp.session_id,
+                &resp.activations,
+            )? {
+                return Ok(chunks);
+            }
+        }
+        Message::VerifyBatchRequest(req) => {
+            let (_, block_size) =
+                crate::activation::WireTensorDType::from_data_type(&req.activations.dtype);
+            let ctrl = VerifyBatchRequestControl {
+                batch: &req.batch,
+                repetition_penalty: req.repetition_penalty,
+                penalty_tokens: &req.penalty_tokens,
+                adapter_id: &req.adapter_id,
+                grammar: &req.grammar,
+                prompt_token_len: req.prompt_token_len,
+                scale_factors: &req.activations.scale_factors,
+                block_size,
+            };
+            if let Some(chunks) = encode_binary_activation_chunks(
+                MessageType::VerifyBatchRequestBin,
+                &ctrl,
+                req.batch.session_id,
+                &req.activations,
+            )? {
+                return Ok(chunks);
+            }
+        }
+        _ => {}
+    }
+
+    Ok(vec![encode_bincode_frame_bytes(msg)?])
+}
+
+/// Encode `msg` directly into a single pre-sized [`Bytes`] buffer (zero intermediate `Vec<u8>` copy).
+pub fn encode_frame_bytes(msg: &Message) -> Result<Bytes> {
+    let chunks = encode_frame_chunks(msg)?;
+    if chunks.len() == 1 {
+        return Ok(chunks.into_iter().next().unwrap_or_default());
+    }
+    let total_len: usize = chunks.iter().map(Bytes::len).sum();
+    let mut out = BytesMut::with_capacity(total_len);
+    for chunk in chunks {
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out.freeze())
+}
+
+fn encode_bincode_frame_bytes(msg: &Message) -> Result<Bytes> {
+    let mut buf = BytesMut::new();
+
+    macro_rules! encode_into {
+        ($m:expr) => {{
+            ser_into(&mut buf, $m)?;
+            buf.put_u8(WIRE_VERSION);
+            buf.put_u8(msg.message_type() as u8);
+            codec()
+                .serialize_into((&mut buf).writer(), $m)
+                .map_err(|e| ProtocolError::Serialization(e.to_string()))?;
+        }};
+    }
+
+    match msg {
+        Message::PeerRegister(m) => encode_into!(m),
+        Message::RegisterAck(m) => encode_into!(m),
+        Message::PeerHeartbeat(m) => encode_into!(m),
+        Message::Ping(m) => encode_into!(m),
+        Message::Pong(m) => encode_into!(m),
+        Message::ClaimLayersRequest(m) => encode_into!(m),
+        Message::ClaimLayersResponse(m) => encode_into!(m),
+        Message::PeerDirectorySync(m) => encode_into!(m),
+        Message::PublishCentroids(m) => encode_into!(m),
+        Message::ForwardRequest(m) => encode_into!(m),
+        Message::ForwardResponse(m) => encode_into!(m),
+        Message::VerifyBatchRequest(m) => encode_into!(m),
+        Message::VerifyBatchResponse(m) => encode_into!(m),
+        Message::EvictCacheRequest(m) => encode_into!(m),
+        Message::Ack(m) => encode_into!(m),
+        Message::RagQueryRequest(m) => encode_into!(m),
+        Message::RagQueryResponse(m) => encode_into!(m),
+        Message::SubQueryRequest(m) => encode_into!(m),
+        Message::SubQueryResponse(m) => encode_into!(m),
+        Message::CancelSessionRequest(m) => encode_into!(m),
+        Message::ExportKvSnapshotRequest(m) => encode_into!(m),
+        Message::ExportKvSnapshotResponse(m) => encode_into!(m),
+        Message::ImportKvSnapshotRequest(m) => encode_into!(m),
+        Message::DiscoDraftRequest(m) => encode_into!(m),
+        Message::DiscoVerifyResponse(m) => encode_into!(m),
+        Message::DiscoCommitRequest(m) => encode_into!(m),
+        Message::AdapterManifestRequest(m) => encode_into!(m),
+        Message::AdapterManifestResponse(m) => encode_into!(m),
+        Message::AdapterChunkRequest(m) => encode_into!(m),
+        Message::AdapterChunkResponse(m) => encode_into!(m),
+        Message::ShardManifestRequest(m) => encode_into!(m),
+        Message::ShardManifestResponse(m) => encode_into!(m),
+        Message::ShardChunkRequest(m) => encode_into!(m),
+        Message::ShardChunkResponse(m) => encode_into!(m),
+        Message::RagIngestRequest(m) => encode_into!(m),
+        Message::RagIngestResponse(m) => encode_into!(m),
+        Message::RagDocListRequest(m) => encode_into!(m),
+        Message::RagDocListResponse(m) => encode_into!(m),
+        Message::RagDocDeleteRequest(m) => encode_into!(m),
+        Message::RagDocDeleteResponse(m) => encode_into!(m),
+        Message::SplitSliceRequest(m) => encode_into!(m),
+        Message::SplitSliceResponse(m) => encode_into!(m),
+        Message::Error(m) => encode_into!(m),
+    }
+
+    Ok(buf.freeze())
+}
+
+/// Encode `msg` into a complete frame (length prefix included).
+pub fn encode_frame(msg: &Message) -> Result<Vec<u8>> {
+    Ok(encode_frame_bytes(msg)?.into())
+}
+
+/// Validate a length prefix against an explicit body cap and return the body length to read next.
+pub fn parse_frame_len_with_limit(prefix: [u8; LEN_PREFIX_BYTES], max_len: usize) -> Result<usize> {
+    let effective_max = max_len.min(MAX_FRAME_LEN);
+    let len = u32::from_be_bytes(prefix) as usize;
+    if len < HEADER_BYTES {
+        return Err(ProtocolError::Frame(format!(
+            "frame body {len} shorter than {HEADER_BYTES}-byte header"
+        )));
+    }
+    if len > effective_max {
+        return Err(ProtocolError::Frame(format!(
+            "frame body {len} exceeds maximum {effective_max}"
+        )));
+    }
+    Ok(len)
+}
+
+/// Validate a length prefix and return the body length to read next.
+pub fn parse_frame_len(prefix: [u8; LEN_PREFIX_BYTES]) -> Result<usize> {
+    parse_frame_len_with_limit(prefix, MAX_FRAME_LEN)
+}
+
+fn decode_binary_activation_parts(body: &Bytes) -> Result<(usize, ActivationHeader, Bytes)> {
+    if body.len() < HEADER_BYTES + 4 + ACTIVATION_HEADER_BYTES {
+        return Err(ProtocolError::Frame(
+            "truncated binary activation frame header".into(),
+        ));
+    }
+    let ctrl_len = u32::from_le_bytes([body[2], body[3], body[4], body[5]]) as usize;
+    let hdr_start = HEADER_BYTES + 4 + ctrl_len;
+    let payload_start = hdr_start + ACTIVATION_HEADER_BYTES;
+    if payload_start > body.len() {
+        return Err(ProtocolError::Frame(
+            "truncated binary activation control or 40B header".into(),
+        ));
+    }
+    let hdr = ActivationHeader::decode(&body[hdr_start..payload_start])?;
+    let expected_end = payload_start
+        .checked_add(hdr.payload_len as usize)
+        .ok_or_else(|| ProtocolError::Frame("binary activation frame length overflow".into()))?;
+    if expected_end != body.len() {
+        return Err(ProtocolError::Frame(format!(
+            "binary activation frame length {} does not match expected {expected_end}",
+            body.len()
+        )));
+    }
+    // O(1) zero-copy view into the received Bytes frame.
+    let data = body.slice(payload_start..expected_end);
+    Ok((HEADER_BYTES + 4 + ctrl_len, hdr, data))
+}
+
+/// Decode a frame body from an owned [`Bytes`] buffer (zero-copy slice for tags `51..=53`),
+/// enforcing `max_len` on both frame size and `bincode` pre-allocation limits.
+pub fn decode_frame_body_bytes_with_limit(body: Bytes, max_len: usize) -> Result<Message> {
+    let effective_max = max_len.min(MAX_FRAME_LEN);
+    if body.len() > effective_max {
+        return Err(ProtocolError::Frame(format!(
+            "frame body {} exceeds maximum {effective_max}",
+            body.len()
+        )));
+    }
+    if body.len() < HEADER_BYTES {
+        return Err(ProtocolError::Frame("truncated frame header".into()));
+    }
+    let (version, tag) = (body[0], body[1]);
+    if version != WIRE_VERSION {
+        return Err(ProtocolError::Frame(format!(
+            "unsupported wire version {version} (expected {WIRE_VERSION})"
+        )));
+    }
+    let kind = MessageType::from_u8(tag)
+        .ok_or_else(|| ProtocolError::Frame(format!("unknown message type tag {tag}")))?;
+
+    match kind {
+        MessageType::ForwardRequestBin => {
+            let (ctrl_end, hdr, data) = decode_binary_activation_parts(&body)?;
+            let ctrl: ForwardRequestControlOwned =
+                de_with_limit(&body[HEADER_BYTES + 4..ctrl_end], effective_max)?;
+            let dtype = hdr.dtype.to_data_type(ctrl.block_size)?;
+            let activations = TensorPayload {
+                shape: hdr.shape_vec(),
+                dtype,
+                data,
+                scale_factors: ctrl.scale_factors,
+                sequence_offset: hdr.seq_pos,
+            };
+            Ok(Message::ForwardRequest(ForwardRequest {
+                session_id: ctrl.session_id,
+                sequence_offset: ctrl.sequence_offset,
+                layer_range: ctrl.layer_range,
+                activations,
+                remaining_hops: ctrl.remaining_hops,
+                verify_draft_tokens: ctrl.verify_draft_tokens,
+                discard_output: ctrl.discard_output,
+                repetition_penalty: ctrl.repetition_penalty,
+                penalty_tokens: ctrl.penalty_tokens,
+                draft_id: ctrl.draft_id,
+                draft_probs: ctrl.draft_probs,
+                adapter_id: ctrl.adapter_id,
+                early_exit_threshold: ctrl.early_exit_threshold,
+                grammar: ctrl.grammar,
+                prompt_token_len: ctrl.prompt_token_len,
+                wire_dtype: ctrl.wire_dtype,
+            }))
+        }
+        MessageType::ForwardResponseBin => {
+            let (ctrl_end, hdr, data) = decode_binary_activation_parts(&body)?;
+            let ctrl: ForwardResponseControlOwned =
+                de_with_limit(&body[HEADER_BYTES + 4..ctrl_end], effective_max)?;
+            let dtype = hdr.dtype.to_data_type(ctrl.block_size)?;
+            let activations = TensorPayload {
+                shape: hdr.shape_vec(),
+                dtype,
+                data,
+                scale_factors: ctrl.scale_factors,
+                sequence_offset: hdr.seq_pos,
+            };
+            Ok(Message::ForwardResponse(ForwardResponse {
+                session_id: ctrl.session_id,
+                sequence_offset: ctrl.sequence_offset,
+                layer_range: ctrl.layer_range,
+                activations,
+                compute_micros: ctrl.compute_micros,
+                verification: ctrl.verification,
+                early_exit: ctrl.early_exit,
+                stage_kv_stored_bytes: ctrl.stage_kv_stored_bytes,
+                stage_kv_fp16_bytes: ctrl.stage_kv_fp16_bytes,
+            }))
+        }
+        MessageType::VerifyBatchRequestBin => {
+            let (ctrl_end, hdr, data) = decode_binary_activation_parts(&body)?;
+            let ctrl: VerifyBatchRequestControlOwned =
+                de_with_limit(&body[HEADER_BYTES + 4..ctrl_end], effective_max)?;
+            let dtype = hdr.dtype.to_data_type(ctrl.block_size)?;
+            let activations = TensorPayload {
+                shape: hdr.shape_vec(),
+                dtype,
+                data,
+                scale_factors: ctrl.scale_factors,
+                sequence_offset: hdr.seq_pos,
+            };
+            Ok(Message::VerifyBatchRequest(VerifyBatchRequest {
+                batch: ctrl.batch,
+                activations,
+                repetition_penalty: ctrl.repetition_penalty,
+                penalty_tokens: ctrl.penalty_tokens,
+                adapter_id: ctrl.adapter_id,
+                grammar: ctrl.grammar,
+                prompt_token_len: ctrl.prompt_token_len,
+            }))
+        }
+        _ => decode_frame_body_with_limit(&body, effective_max),
+    }
+}
+
+/// Decode a frame body from an owned [`Bytes`] buffer (zero-copy slice for tags `51..=53`).
+pub fn decode_frame_body_bytes(body: Bytes) -> Result<Message> {
+    decode_frame_body_bytes_with_limit(body, MAX_FRAME_LEN)
+}
+
+/// Decode a frame body (the bytes after the length prefix), enforcing `max_len`
+/// on both frame size and `bincode` pre-allocation limits.
+pub fn decode_frame_body_with_limit(body: &[u8], max_len: usize) -> Result<Message> {
+    let effective_max = max_len.min(MAX_FRAME_LEN);
+    if body.len() > effective_max {
+        return Err(ProtocolError::Frame(format!(
+            "frame body {} exceeds maximum {effective_max}",
+            body.len()
+        )));
+    }
+    if body.len() < HEADER_BYTES {
+        return Err(ProtocolError::Frame("truncated frame header".into()));
+    }
+    let (version, tag, payload) = (body[0], body[1], &body[HEADER_BYTES..]);
+    if version != WIRE_VERSION {
+        return Err(ProtocolError::Frame(format!(
+            "unsupported wire version {version} (expected {WIRE_VERSION})"
+        )));
+    }
+    let kind = MessageType::from_u8(tag)
+        .ok_or_else(|| ProtocolError::Frame(format!("unknown message type tag {tag}")))?;
+
+    macro_rules! de {
+        ($bytes:expr) => {
+            de_with_limit($bytes, effective_max)
+        };
+    }
+
+    Ok(match kind {
+        MessageType::PeerRegister => Message::PeerRegister(de!(payload)?),
+        MessageType::RegisterAck => Message::RegisterAck(de!(payload)?),
+        MessageType::PeerHeartbeat => Message::PeerHeartbeat(de!(payload)?),
+        MessageType::Ping => Message::Ping(de!(payload)?),
+        MessageType::Pong => Message::Pong(de!(payload)?),
+        MessageType::ClaimLayersRequest => Message::ClaimLayersRequest(de!(payload)?),
+        MessageType::ClaimLayersResponse => Message::ClaimLayersResponse(de!(payload)?),
+        MessageType::PeerDirectorySync => Message::PeerDirectorySync(de!(payload)?),
+        MessageType::PublishCentroids => Message::PublishCentroids(de!(payload)?),
+        MessageType::ForwardRequest => Message::ForwardRequest(de!(payload)?),
+        MessageType::ForwardResponse => Message::ForwardResponse(de!(payload)?),
+        MessageType::VerifyBatchRequest => Message::VerifyBatchRequest(de!(payload)?),
+        MessageType::VerifyBatchResponse => Message::VerifyBatchResponse(de!(payload)?),
+        MessageType::EvictCacheRequest => Message::EvictCacheRequest(de!(payload)?),
+        MessageType::Ack => Message::Ack(de!(payload)?),
+        MessageType::RagQueryRequest => Message::RagQueryRequest(de!(payload)?),
+        MessageType::RagQueryResponse => Message::RagQueryResponse(de!(payload)?),
+        MessageType::SubQueryRequest => Message::SubQueryRequest(de!(payload)?),
+        MessageType::SubQueryResponse => Message::SubQueryResponse(de!(payload)?),
+        MessageType::CancelSessionRequest => Message::CancelSessionRequest(de!(payload)?),
+        MessageType::ExportKvSnapshotRequest => Message::ExportKvSnapshotRequest(de!(payload)?),
+        MessageType::ExportKvSnapshotResponse => Message::ExportKvSnapshotResponse(de!(payload)?),
+        MessageType::ImportKvSnapshotRequest => Message::ImportKvSnapshotRequest(de!(payload)?),
+        MessageType::DiscoDraftRequest => Message::DiscoDraftRequest(de!(payload)?),
+        MessageType::DiscoVerifyResponse => Message::DiscoVerifyResponse(de!(payload)?),
+        MessageType::DiscoCommitRequest => Message::DiscoCommitRequest(de!(payload)?),
+        MessageType::AdapterManifestRequest => Message::AdapterManifestRequest(de!(payload)?),
+        MessageType::AdapterManifestResponse => Message::AdapterManifestResponse(de!(payload)?),
+        MessageType::AdapterChunkRequest => Message::AdapterChunkRequest(de!(payload)?),
+        MessageType::AdapterChunkResponse => Message::AdapterChunkResponse(de!(payload)?),
+        MessageType::ShardManifestRequest => Message::ShardManifestRequest(de!(payload)?),
+        MessageType::ShardManifestResponse => Message::ShardManifestResponse(de!(payload)?),
+        MessageType::ShardChunkRequest => Message::ShardChunkRequest(de!(payload)?),
+        MessageType::ShardChunkResponse => Message::ShardChunkResponse(de!(payload)?),
+        MessageType::RagIngestRequest => Message::RagIngestRequest(de!(payload)?),
+        MessageType::RagIngestResponse => Message::RagIngestResponse(de!(payload)?),
+        MessageType::RagDocListRequest => Message::RagDocListRequest(de!(payload)?),
+        MessageType::RagDocListResponse => Message::RagDocListResponse(de!(payload)?),
+        MessageType::RagDocDeleteRequest => Message::RagDocDeleteRequest(de!(payload)?),
+        MessageType::RagDocDeleteResponse => Message::RagDocDeleteResponse(de!(payload)?),
+        MessageType::SplitSliceRequest => Message::SplitSliceRequest(de!(payload)?),
+        MessageType::SplitSliceResponse => Message::SplitSliceResponse(de!(payload)?),
+        MessageType::ForwardRequestBin
+        | MessageType::ForwardResponseBin
+        | MessageType::VerifyBatchRequestBin => {
+            return decode_frame_body_bytes_with_limit(Bytes::copy_from_slice(body), effective_max);
+        }
+        MessageType::Error => Message::Error(de!(payload)?),
+    })
+}
+
+/// Decode a frame body (the bytes after the length prefix).
+pub fn decode_frame_body(body: &[u8]) -> Result<Message> {
+    decode_frame_body_with_limit(body, MAX_FRAME_LEN)
+}
+
+/// Decode a complete frame (length prefix included); the prefix must match
+/// the buffer exactly.
+pub fn decode_frame(frame: &[u8]) -> Result<Message> {
+    if frame.len() < LEN_PREFIX_BYTES {
+        return Err(ProtocolError::Frame("truncated length prefix".into()));
+    }
+    let mut prefix = [0u8; LEN_PREFIX_BYTES];
+    prefix.copy_from_slice(&frame[..LEN_PREFIX_BYTES]);
+    let body_len = parse_frame_len(prefix)?;
+    let body = &frame[LEN_PREFIX_BYTES..];
+    if body.len() != body_len {
+        return Err(ProtocolError::Frame(format!(
+            "length prefix says {body_len} bytes but {} follow",
+            body.len()
+        )));
+    }
+    decode_frame_body(body)
+}
+
+/// Length-prefixed wire codec for QUIC streams.
+pub trait WireCodec {
+    /// Serialize with 4-byte big-endian length prefix.
+    fn encode(&self) -> Result<Vec<u8>>;
+
+    /// Deserialize from a complete length-prefixed frame.
+    fn decode(data: &[u8]) -> Result<Self>
+    where
+        Self: Sized;
+}
+
+impl WireCodec for Message {
+    fn encode(&self) -> Result<Vec<u8>> {
+        encode_frame(self)
+    }
+
+    fn decode(data: &[u8]) -> Result<Self> {
+        decode_frame(data)
+    }
+}
+
+#[cfg(test)]
+#[path = "serialization_tests.rs"]
+mod tests;

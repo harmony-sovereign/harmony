@@ -1,0 +1,40 @@
+[package]
+name = "compute-plane"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license = "AGPL-3.0-only"
+
+[features]
+default = []
+# Native GGUF inference via llama.cpp. Needs cmake and a C++ toolchain to build.
+llama-cpp = ["dep:llama-cpp-2"]
+# Opt-in GPU backends for the pure-Rust candle engine (CPU is the default and needs nothing).
+metal = ["candle-core/metal", "candle-nn/metal"]
+cuda = ["candle-core/cuda", "candle-nn/cuda"]
+mkl = ["candle-core/mkl", "candle-nn/mkl"]
+accelerate = ["candle-core/accelerate", "candle-nn/accelerate"]
+
+[dependencies]
+protocol = { path = "../protocol" }
+tokio.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+tokenizers.workspace = true
+candle-core.workspace = true
+candle-nn.workspace = true
+llama-cpp-2 = { version = "0.1", optional = true }
+serde.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true
+tracing.workspace = true
+memmap2.workspace = true
+rayon.workspace = true
+sha2.workspace = true
+bytes.workspace = true
+half.workspace = true
+bytemuck.workspace = true
+
+[dev-dependencies]

@@ -1,0 +1,50 @@
+name: Hardware & Multi-Node Benchmark Report
+description: Share multi-node hardware topology, `harmony scan`, and `harmony bench` throughput results
+title: "[Hardware]: "
+labels: ["hardware", "benchmark"]
+body:
+  - type: input
+    id: node_count
+    attributes:
+      label: Node Count & Network Interconnect
+      placeholder: "e.g. 3 nodes over 1GbE LAN (or Tailscale / Wi-Fi 6 / Thunderbolt)"
+    validations:
+      required: true
+  - type: textarea
+    id: node_specs
+    attributes:
+      label: Per-Node Hardware & OS
+      description: List CPU, RAM, GPU/VRAM, and OS for each participating node.
+      placeholder: |
+        - Node 1 (Seed/Gateway): Ryzen 7 7840HS, 32 GB RAM, RTX 4060 8 GB, Ubuntu 24.04
+        - Node 2 (Worker): MacBook Pro M2, 16 GB unified memory, macOS 15
+    validations:
+      required: true
+  - type: dropdown
+    id: binary_target
+    attributes:
+      label: Binary / Feature Target
+      options:
+        - Prebuilt CPU Release Binary
+        - Prebuilt CUDA 12.6 Release Binary
+        - Source Build (CPU pure-Rust)
+        - Source Build (--features node-daemon/metal)
+        - Source Build (--features node-daemon/cuda)
+        - Source Build (--features llama-cpp)
+    validations:
+      required: true
+  - type: input
+    id: model_config
+    attributes:
+      label: Model, Layer Split, Wire Dtype & KV Quant
+      placeholder: "e.g. Qwen/Qwen2.5-14B-Instruct | --layers 0-24, 24-48 | --wire-dtype f16 | --kv-quant auto"
+    validations:
+      required: true
+  - type: textarea
+    id: bench_output
+    attributes:
+      label: "`harmony scan --json` & `harmony bench` Output"
+      description: Paste TTFT, tokens/sec, and memory sizing numbers (redact any peer IPs/secrets if desired).
+      render: text
+    validations:
+      required: true

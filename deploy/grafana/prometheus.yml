@@ -1,0 +1,15 @@
+global:
+  scrape_interval: 2s
+  evaluation_interval: 2s
+
+scrape_configs:
+  - job_name: harmony-gateway
+    metrics_path: /metrics
+    params:
+      format: [prom]
+    static_configs:
+      - targets:
+          - gateway:8000
+          # For standalone local `harmony serve` (default --http-listen-addr 127.0.0.1:8787):
+          # - host.docker.internal:8787
+

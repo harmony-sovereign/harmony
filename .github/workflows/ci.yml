@@ -1,0 +1,145 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust Workspace (Test + Clippy + Fmt)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_BUILD_JOBS: "2"
+      RUSTFLAGS: "-C link-arg=-Wl,--no-keep-memory"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy lints
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace tests
+        run: cargo test --workspace
+
+  typescript:
+    name: TypeScript SDK & MCP Server
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: "12.28.0"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: "pnpm"
+      - name: Install workspace packages
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck, bundle, and test @harmony-sovereign/web-ui
+        run: |
+          pnpm --dir crates/node-daemon/web run typecheck
+          pnpm --dir crates/node-daemon/web run build
+          pnpm --dir crates/node-daemon/web test
+          git diff --exit-code crates/node-daemon/web/dist
+      - name: Build @harmony-sovereign/sdk
+        run: pnpm --dir sdks/typescript build
+      - name: Typecheck & test @harmony-sovereign/sdk
+        run: |
+          pnpm --dir sdks/typescript typecheck
+          pnpm --dir sdks/typescript test
+      - name: Typecheck, test & build @harmony-sovereign/mcp-server
+        run: |
+          pnpm --dir sdks/mcp-server typecheck
+          pnpm --dir sdks/mcp-server test
+          pnpm --dir sdks/mcp-server build
+
+  python:
+    name: Python SDK (Pytest + Mypy Strict + Ruff)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sdks/python
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          python-version: "3.12"
+      - name: Install Python SDK & dev dependencies
+        run: uv sync --extra dev
+      - name: Run pytest
+        run: uv run pytest
+      - name: Run mypy --strict
+        run: uv run mypy --strict src tests
+      - name: Run ruff
+        run: uv run ruff check src tests
+
+  security-audit:
+    name: Security & Dependency Audit (Rust + pnpm + Python)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: cargo-audit
+          cache-targets: "false"
+      - name: RustSec cargo audit
+        run: |
+          if ! command -v cargo-audit >/dev/null 2>&1; then
+            cargo install --locked cargo-audit
+          fi
+          cargo audit
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        with:
+          version: "12.28.0"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: "pnpm"
+      - name: Install & audit pnpm dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm audit --prod
+          pnpm audit
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          python-version: "3.12"
+      - name: Audit Python SDK dependencies
+        run: |
+          uv sync --directory sdks/python --extra dev
+          uv run --directory sdks/python --with pip-audit pip-audit
+
+  compose:
+    name: Docker Compose & Packaging Validation
+    runs-on: ubuntu-latest
+    env:
+      HARMONY_CLUSTER_SECRET: ci-config-check-secret
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Validate base docker-compose.yml
+        run: docker compose config --quiet
+      - name: Validate GPU override
+        run: docker compose -f docker-compose.yml -f deploy/compose/docker-compose.gpu.yml config --quiet
+      - name: Validate Open WebUI override
+        run: docker compose -f docker-compose.yml -f examples/open-webui/docker-compose.override.yml config --quiet
+
+  docker:
+    name: Docker Runtime Smoke Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: Build runtime image
+        env:
+          DOCKER_BUILDKIT: "1"
+        run: docker build --target runtime -t harmony:ci-smoke .

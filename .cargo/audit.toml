@@ -1,0 +1,14 @@
+# cargo-audit configuration (see `cargo audit` in .github/workflows/ci.yml).
+# Direct & semver-compatible advisories (serde_json, url, lopdf) are patched in Cargo.toml / Cargo.lock.
+
+[advisories]
+ignore = [
+  # curve25519-dalek 4.1.3 (pinned transitively by ed25519-dalek 2.2.0): the scalar-multiplication
+  # arithmetic bug only triggers on the AVX-512 backend, which requires compiling on `nightly`.
+  # Harmony builds exclusively on `stable` Rust (ci.yml & Dockerfile), leaving serial/AVX2 unaffected.
+  "RUSTSEC-2026-0620",
+  # ocipkg 0.2.9 (pinned transitively by intel-mkl-tool -> intel-mkl-sys): only referenced when the
+  # opt-in `compute-plane/mkl` feature is enabled (disabled in default, CI, and release builds) and
+  # never invoked at runtime on untrusted OCI archives.
+  "RUSTSEC-2026-0450",
+]

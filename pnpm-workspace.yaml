@@ -1,0 +1,15 @@
+﻿packages:
+  - "crates/node-daemon/web"
+  - "sdks/typescript"
+  - "sdks/mcp-server"
+  - "examples/openai-typescript"
+
+overrides:
+  "esbuild": ">=0.28.2"
+  "cross-spawn": ">=7.1.1"
+
+allowBuilds:
+  esbuild: true
+
+onlyBuiltDependencies:
+  - esbuild

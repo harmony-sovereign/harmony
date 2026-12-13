@@ -1,0 +1,832 @@
+//! Swarm membership, layer slice assignment (`choose_layers`), model
+//! advertisement, and background load-reporter / session-reaper loops.
+
+use super::builders::candle_device_preference;
+use super::{short, EngineKind, Orchestrator};
+use crate::cli::NodeMode;
+use crate::handler::{NodeHandler, SharedEngine};
+use crate::hf_fetch;
+use crate::profiler;
+use anyhow::{anyhow, bail, Context, Result};
+use compute_plane::CandleSliceBackend;
+use control_plane::ControlPlaneNetwork;
+use protocol::{ExecutionMode, KvQuantMode, LayerRange, LoadMetrics, NodeRole, PeerCapability};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+use sysinfo::System;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
+
+pub(super) fn node_role(mode: NodeMode, kind: EngineKind, has_knowledge: bool) -> NodeRole {
+    match (mode.role(), kind, has_knowledge) {
+        (_, EngineKind::TextOnly, true) => NodeRole::KnowledgeContributor,
+        (_, EngineKind::TextOnly, false) => NodeRole::ClientEdge,
+        (NodeRole::ClientEdge, _, true) => NodeRole::KnowledgeContributor,
+        (NodeRole::ComputeWorker, _, true) => NodeRole::Hybrid,
+        (role, _, _) => role,
+    }
+}
+
+pub(super) async fn resolve_addr(addr: &str) -> Result<SocketAddr> {
+    tokio::net::lookup_host(addr)
+        .await
+        .with_context(|| format!("resolving listen address {addr}"))?
+        .next()
+        .ok_or_else(|| anyhow!("listen address {addr} resolved to nothing"))
+}
+
+/// Publish live CPU / RAM / session / throughput numbers with each heartbeat.
+pub(super) fn spawn_load_reporter(
+    net: Arc<ControlPlaneNetwork>,
+    handler: Arc<NodeHandler>,
+    interval: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let sys = Arc::new(Mutex::new(System::new()));
+        let stats = handler.stats();
+        let mut last_tokens = 0u64;
+        let mut last_tick = Instant::now();
+        let mut ewma_tok_per_sec: Option<f32> = None;
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {}
+                _ = shutdown.changed() => return,
+            }
+            let probe = sys.clone();
+            let sample = tokio::task::spawn_blocking(move || {
+                let mut sys = probe.lock().unwrap_or_else(PoisonError::into_inner);
+                sys.refresh_cpu_usage();
+                sys.refresh_memory();
+                let used = sys.total_memory().saturating_sub(sys.available_memory());
+                (sys.global_cpu_usage(), (used / (1024 * 1024)) as u32)
+            })
+            .await;
+            let Ok((cpu, ram_used_mb)) = sample else {
+                continue;
+            };
+
+            let tokens = stats
+                .tokens_processed
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let secs = last_tick.elapsed().as_secs_f32().max(f32::EPSILON);
+            let tokens_per_sec = (tokens - last_tokens) as f32 / secs;
+            let rolling_tok_per_sec = if tokens > last_tokens {
+                let smoothed = match ewma_tok_per_sec {
+                    Some(prev) if prev > 0.0 => 0.3 * tokens_per_sec + 0.7 * prev,
+                    _ => tokens_per_sec,
+                };
+                ewma_tok_per_sec = Some(smoothed);
+                smoothed
+            } else {
+                ewma_tok_per_sec.unwrap_or(0.0)
+            };
+            (last_tokens, last_tick) = (tokens, Instant::now());
+            let queue_depth = stats
+                .in_flight_forwards
+                .load(std::sync::atomic::Ordering::Relaxed);
+
+            let (kv_bloom, kv_block_tokens) = handler.prefix_kv_bloom().await;
+            let kv_stats = handler.kv_memory_stats().await;
+            let forward_steps_total = stats.forwards.load(std::sync::atomic::Ordering::Relaxed);
+            net.set_local_kv_prefix_bloom(kv_bloom, kv_block_tokens);
+            net.set_local_load(LoadMetrics {
+                cpu_load_pct: cpu,
+                ram_used_mb,
+                active_sessions: handler.active_sessions().await as u32,
+                tokens_per_sec,
+                queue_depth,
+                rolling_tok_per_sec,
+                kv_compressed_bytes: kv_stats.stored_bytes,
+                kv_fp16_equiv_bytes: kv_stats.fp16_equivalent_bytes,
+                forward_steps_total,
+                tokens_processed_total: tokens,
+                kv_quant_mode: handler.kv_quant_mode(),
+                kv_compression_ratio: kv_stats.compression_ratio() as f32,
+                kv_saved_bytes: kv_stats.saved_bytes(),
+            });
+        }
+    })
+}
+
+/// Periodically evict idle KV sessions to keep memory bounded.
+pub(super) fn spawn_session_reaper(
+    handler: Arc<NodeHandler>,
+    ttl: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let sweep_secs = (ttl.as_secs().max(1) / 4).clamp(5, 60);
+        let mut ticker = tokio::time::interval(Duration::from_secs(sweep_secs));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {}
+                _ = shutdown.changed() => return,
+            }
+            let evicted = handler.reap_stale_sessions(ttl).await;
+            if evicted > 0 {
+                info!(
+                    evicted,
+                    ttl_secs = ttl.as_secs(),
+                    "reaped stale KV sessions"
+                );
+            }
+        }
+    })
+}
+impl Orchestrator {
+    pub(super) async fn join_swarm(&mut self, engine: &SharedEngine) -> Result<()> {
+        let mut connected = 0;
+        for spec in &self.config.bootstrap_peers {
+            match self.net.connect_bootstrap(spec).await {
+                Ok(peer) => {
+                    info!(bootstrap = %spec, peer = %short(&peer), "connected to bootstrap peer");
+                    connected += 1;
+                }
+                Err(e) => warn!(bootstrap = %spec, error = %e, "could not reach bootstrap peer"),
+            }
+        }
+        if !self.config.bootstrap_peers.is_empty() && connected == 0 {
+            bail!(
+                "none of the {} bootstrap peers is reachable",
+                self.config.bootstrap_peers.len()
+            );
+        }
+        if !self.config.dns_seed.is_empty() {
+            let dns_connected = self.net.bootstrap_dns_seeds().await;
+            if dns_connected > 0 {
+                info!(dns_connected, "connected to peers via --dns-seed");
+                connected += dns_connected;
+            }
+        }
+
+        let claim = if self.config.mode.hosts_layers() {
+            self.choose_layers().await?
+        } else {
+            if self.config.layers.is_some() || self.config.auto_assign_layers {
+                warn!("--layers / --auto-layers ignored in client mode");
+            }
+            None
+        };
+        let assigned = claim.as_ref().map(|c| c.range);
+
+        if let Some(layers) = assigned {
+            let early_exit_enabled = self.config.early_exit_threshold < 1.0;
+            if let Some(repo_id) = &self.config.hf_model {
+                let cache_dir = hf_fetch::fetch_slice_artifacts_with_options(
+                    repo_id,
+                    self.config.hf_cache_dir.as_deref(),
+                    layers,
+                    self.total_layers,
+                    early_exit_enabled,
+                    self.config.p2p_weights.then_some(self.net.as_ref()),
+                    hf_fetch::HfFetchOptions {
+                        revision: self.config.hf_revision.as_deref(),
+                        allow_symlinks: self.config.allow_model_symlinks,
+                        require_checksums: self.config.require_model_checksums,
+                        air_gapped: self.config.air_gapped,
+                    },
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "fetching Hugging Face slice artifacts for layers {}..{}",
+                        layers.start, layers.end
+                    )
+                })?;
+                let path = cache_dir.clone();
+                let preference = candle_device_preference(&self.pledge);
+                let has_sha256sums = compute_plane::SHA256SUMS_FILENAMES
+                    .iter()
+                    .any(|name| path.join(name).is_file());
+                let security = compute_plane::ModelLoadSecurity {
+                    allow_symlinks: self.config.allow_model_symlinks,
+                    containment_root: Some(
+                        self.config
+                            .hf_cache_dir
+                            .clone()
+                            .unwrap_or_else(|| path.clone()),
+                    ),
+                    require_checksums: self.config.require_model_checksums
+                        && (self.config.air_gapped || has_sha256sums),
+                };
+                let kv_quant = self.config.kv_quant;
+                let lora_cache_mb = self.config.lora_cache_mb;
+                let cpu_auto_tq = self.pledge.vram_mb == 0;
+                let max_kv_bytes = super::builders::derive_max_kv_cache_bytes(&self.pledge);
+                let tok_ref = self.tokenizer.clone();
+                let candle = tokio::task::spawn_blocking(move || {
+                    CandleSliceBackend::from_file_with_security(&path, preference, &security).map(
+                        |b| {
+                            b.with_kv_quant_mode(kv_quant)
+                                .with_ram_constrained_auto(cpu_auto_tq)
+                                .with_lora_cache_mb(lora_cache_mb)
+                                .with_max_kv_cache_bytes(max_kv_bytes)
+                                .with_early_exit_enabled(early_exit_enabled)
+                                .with_tokenizer(tok_ref.as_ref())
+                        },
+                    )
+                })
+                .await
+                .context("candle backend init task panicked")?
+                .with_context(|| {
+                    format!(
+                        "opening cached Hugging Face weights from {}",
+                        cache_dir.display()
+                    )
+                })?;
+                self.handler.set_max_context_len(
+                    u32::try_from(candle.max_context_len()).unwrap_or(protocol::MAX_WIRE_SEQ_LEN),
+                );
+                *engine.lock().await = Box::new(candle);
+            } else if self.config.p2p_weights {
+                if let Some(model_path) = self.config.candle_model.clone() {
+                    if model_path.is_dir() {
+                        crate::rebalance_handler::ensure_candle_shards_p2p(
+                            &self.net,
+                            &model_path,
+                            layers,
+                            self.total_layers,
+                            early_exit_enabled,
+                            claim.as_ref().and_then(|c| c.split_donor_peer.as_deref()),
+                        )
+                        .await?;
+                        let path = model_path.clone();
+                        let preference = candle_device_preference(&self.pledge);
+                        let security = super::builders::model_load_security(&self.config);
+                        let kv_quant = self.config.kv_quant;
+                        let lora_cache_mb = self.config.lora_cache_mb;
+                        let cpu_auto_tq = self.pledge.vram_mb == 0;
+                        let max_kv_bytes = super::builders::derive_max_kv_cache_bytes(&self.pledge);
+                        let tok_ref = self.tokenizer.clone();
+                        let candle = tokio::task::spawn_blocking(move || {
+                            CandleSliceBackend::from_file_with_security(
+                                &path, preference, &security,
+                            )
+                            .map(|b| {
+                                b.with_kv_quant_mode(kv_quant)
+                                    .with_ram_constrained_auto(cpu_auto_tq)
+                                    .with_lora_cache_mb(lora_cache_mb)
+                                    .with_max_kv_cache_bytes(max_kv_bytes)
+                                    .with_early_exit_enabled(early_exit_enabled)
+                                    .with_tokenizer(tok_ref.as_ref())
+                            })
+                        })
+                        .await
+                        .context("candle p2p backend init task panicked")?
+                        .with_context(|| {
+                            format!("opening candle model directory {}", model_path.display())
+                        })?;
+                        self.handler.set_max_context_len(
+                            u32::try_from(candle.max_context_len())
+                                .unwrap_or(protocol::MAX_WIRE_SEQ_LEN),
+                        );
+                        *engine.lock().await = Box::new(candle);
+                    }
+                    let model_id = model_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("swarm-auto")
+                        .to_string();
+                    let catalog = self.net.shard_catalog().clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = catalog.register_dir(&model_id, &model_path);
+                        if model_id != "swarm-auto" {
+                            let _ = catalog.register_dir("swarm-auto", &model_path);
+                        }
+                    })
+                    .await;
+                }
+            }
+            engine
+                .lock()
+                .await
+                .set_vocab_fingerprint_hint(self.tokenizer.vocab_fingerprint());
+            engine
+                .lock()
+                .await
+                .load_layer_slice(layers.start, layers.end)
+                .await
+                .with_context(|| format!("loading layers {}..{}", layers.start, layers.end))?;
+            for desc in self.handler.adapter_store().descriptors() {
+                if let Some((desc, raw)) = self.handler.adapter_store().get(&desc.adapter_id) {
+                    if let Err(err) = engine
+                        .lock()
+                        .await
+                        .register_lora_adapter_bytes(desc.clone(), &raw)
+                    {
+                        warn!(
+                            adapter = %desc.adapter_id,
+                            error = %err,
+                            "skipping local LoRA registration on engine"
+                        );
+                    }
+                }
+            }
+            if let Ok(mut slot) = self.range.write() {
+                *slot = Some(layers);
+            }
+            info!(start = layers.start, end = layers.end, mode = ?self.kind.execution_mode(), "hosting layers");
+        }
+
+        let capability = PeerCapability {
+            peer_id: self.net.local_peer_id().clone(),
+            available_ram_mb: self.pledge.ram_mb,
+            available_vram_mb: self.pledge.vram_mb,
+            compute_score: profiler::compute_score(&self.profile, &self.pledge),
+            rtt_bucket_ms: 0,
+            // An empty range means "hosts no layers".
+            layer_range: assigned.unwrap_or(LayerRange { start: 0, end: 0 }),
+            quantization_capable: true,
+            uptime_pct: 100.0,
+            execution_mode: if assigned.is_some() {
+                self.kind.execution_mode()
+            } else {
+                ExecutionMode::TensorSlice
+            },
+            // Filled with the bound address by the network.
+            listen_addr: String::new(),
+            // Text-only runtimes never exchange token ids and are exempt.
+            // Query-driving clients still draft/verify token ids, so they must
+            // advertise their tokenizer fingerprint.
+            vocab_fingerprint: if self.kind == EngineKind::TextOnly {
+                0
+            } else {
+                self.tokenizer.vocab_fingerprint()
+            },
+            answers_subqueries: self.answerer.is_some() && self.config.mode.hosts_layers(),
+            token_input: self.kind == EngineKind::Candle
+                && assigned.is_some_and(|range| range.start == 0),
+            total_layers: assigned.and({
+                if self.total_layers > 0 {
+                    Some(self.total_layers)
+                } else {
+                    None
+                }
+            }),
+            advertised_models: self.advertised_models(assigned),
+            specialization: profiler::resolve_specialization(
+                self.config.node_role,
+                &self.profile,
+                &self.pledge,
+            ),
+            advertised_adapters: self.handler.adapter_store().descriptors(),
+            activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+        };
+        self.net.set_local_capability(capability);
+        if !self.config.rag_private {
+            if let Some(knowledge) = &self.knowledge {
+                if !knowledge.is_empty() {
+                    self.net.set_local_knowledge(Some(knowledge.advert()));
+                }
+            }
+        }
+        if assigned.is_some() {
+            // Let claims and routes on this node see its own slice.
+            self.net
+                .enable_local_hosting()
+                .context("registering local layers")?;
+        }
+        if connected > 0 {
+            let accepted = match self.net.register_with_bootstrap().await {
+                Ok(n) => n,
+                Err(err) => {
+                    let msg = err.to_string();
+                    if msg.contains("cluster key")
+                        || msg.contains("admission")
+                        || msg.contains("Join rejected")
+                    {
+                        bail!(
+                            "Join rejected: cluster key mismatch. Copy the Join URI or HARMONY_CLUSTER_SECRET from your seed node. ({msg})"
+                        );
+                    }
+                    return Err(err).context("registering with bootstrap peers");
+                }
+            };
+            info!(accepted, "registered with the swarm");
+            if !self.config.rag_private && self.knowledge.as_ref().is_some_and(|k| !k.is_empty()) {
+                let acked = self.net.publish_knowledge().await.unwrap_or(0);
+                info!(peers = acked, "published knowledge centroids");
+            }
+            if let Some(ref c) = claim {
+                if let (Some(donor), Some(retained)) = (&c.split_donor_peer, c.split_donor_retained)
+                {
+                    crate::rebalance_handler::complete_live_split_join(
+                        &self.net, donor, retained, c.range,
+                    )
+                    .await?;
+                }
+            }
+        } else if !self.net.transport().connected_peers().is_empty() {
+            let _ = self.net.broadcast_updated_registration().await;
+        }
+        self.refresh_total_layers_from_peers(engine).await?;
+        Ok(())
+    }
+
+    fn advertised_models(&self, assigned: Option<LayerRange>) -> Vec<String> {
+        let mut models = Vec::new();
+        if assigned.is_some() {
+            if let Some(path) = &self.config.candle_model {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    models.push(name.to_string());
+                }
+            }
+            if let Some(repo_id) = &self.config.hf_model {
+                models.push(repo_id.clone());
+            }
+            if let Some(path) = &self.config.model_path {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    models.push(name.to_string());
+                }
+            }
+            if models.is_empty() {
+                models.push("swarm-auto".to_string());
+            }
+        } else {
+            if let Some(model) = &self.config.embedding_model {
+                models.push(model.clone());
+            }
+            if let Some(model) = &self.config.draft_model {
+                models.push(model.clone());
+            }
+            if models.is_empty() && self.kind == EngineKind::TextOnly {
+                models.push("swarm-text-only".to_string());
+            }
+        }
+        if self.config.deep_research {
+            models.push("swarm-deep-research".to_string());
+        }
+        models.sort();
+        models.dedup();
+        models
+    }
+
+    fn infer_total_layers_from_peers(&self) -> Result<Option<u16>> {
+        let mut inferred: Option<u16> = None;
+        for peer in self.net.registry().registered() {
+            let Some(total) = peer.total_layers else {
+                continue;
+            };
+            if total == 0 {
+                continue;
+            }
+            if let Some(existing) = inferred {
+                if existing != total {
+                    bail!("conflicting total_layers advertised by peers: {existing} and {total}");
+                }
+            } else {
+                inferred = Some(total);
+            }
+        }
+        if let Some(explicit) = self.config.total_layers {
+            if let Some(found) = inferred {
+                if found != explicit {
+                    bail!("--total-layers {explicit} conflicts with peers advertising {found}");
+                }
+            }
+            return Ok(Some(explicit));
+        }
+        if let (Some(found), true) = (inferred, self.total_layers > 0) {
+            if found != self.total_layers {
+                bail!(
+                    "local model has {} layers but peers advertise {found}",
+                    self.total_layers
+                );
+            }
+        }
+        Ok(inferred.or({
+            if self.total_layers > 0 {
+                Some(self.total_layers)
+            } else {
+                None
+            }
+        }))
+    }
+
+    async fn refresh_total_layers_from_peers(&mut self, engine: &SharedEngine) -> Result<()> {
+        if let Some(total) = self.infer_total_layers_from_peers()? {
+            self.total_layers = total;
+            let _ = self.net.registry().adopt_or_verify_total_layers(total);
+            self.handler.set_total_layers(total);
+            engine.lock().await.set_total_layers_hint(total);
+        }
+        Ok(())
+    }
+
+    /// Decide which layers this node hosts.
+    async fn choose_layers(&self) -> Result<Option<ClaimedLayers>> {
+        if let Some((start, end)) = self.config.layers {
+            return Ok(Some(ClaimedLayers {
+                range: LayerRange::new(start, end).context("invalid --layers")?,
+                split_donor_peer: None,
+                split_donor_retained: None,
+            }));
+        }
+        match self.kind {
+            EngineKind::TextOnly => return Ok(None),
+            EngineKind::WholeModel => {
+                if self.total_layers == 0 {
+                    bail!(
+                        "total layer count is unknown; pass --total-layers when serving a whole model"
+                    );
+                }
+                // Serves the whole model; there is no slice to claim.
+                if self.config.auto_assign_layers {
+                    info!("serving the whole model; skipping slice auto-assignment");
+                }
+                return Ok(Some(ClaimedLayers {
+                    range: LayerRange {
+                        start: 0,
+                        end: self.total_layers,
+                    },
+                    split_donor_peer: None,
+                    split_donor_retained: None,
+                }));
+            }
+            EngineKind::Mock | EngineKind::Custom | EngineKind::Candle => {}
+        }
+        if !self.config.auto_assign_layers {
+            return Ok(None);
+        }
+
+        let gpu_resident = self.pledge.vram_mb > 0;
+        let capacity_mult = self.config.kv_quant.capacity_multiplier(gpu_resident);
+        let effective_ram_mb = if self.pledge.ram_mb > 0 {
+            ((self.pledge.ram_mb as f32) * capacity_mult)
+                .round()
+                .min(u32::MAX as f32) as u32
+        } else {
+            0
+        };
+        let effective_vram_mb = if gpu_resident && self.config.kv_quant == KvQuantMode::TurboQuant {
+            ((self.pledge.vram_mb as f32) * capacity_mult)
+                .round()
+                .min(u32::MAX as f32) as u32
+        } else {
+            self.pledge.vram_mb
+        };
+
+        let bootstrap = self.net.bootstrap_peers();
+        if bootstrap.is_empty() {
+            if self.total_layers == 0 {
+                bail!(
+                    "total layer count is unknown; pass --total-layers or start from a model that reports its layer count"
+                );
+            }
+            let pledged_mb = effective_ram_mb.saturating_add(effective_vram_mb);
+            let layer_mem = self
+                .net
+                .registry()
+                .plan()
+                .layer_mem_mb
+                .max(self.config.layer_mem_mb)
+                .max(1);
+            if !self.config.dns_seed.is_empty() {
+                if let Some(range) = self.net.registry().recommend_layer_slice(
+                    self.total_layers,
+                    layer_mem,
+                    pledged_mb,
+                ) {
+                    info!(
+                        start = range.start,
+                        end = range.end,
+                        "no remote DNS seed peers reachable yet; claiming initial slice locally"
+                    );
+                    return Ok(Some(ClaimedLayers {
+                        range,
+                        split_donor_peer: None,
+                        split_donor_retained: None,
+                    }));
+                }
+            }
+            let fit_layers = (pledged_mb / layer_mem).min(u32::from(self.total_layers)) as u16;
+            if fit_layers == 0 {
+                bail!("local memory budget is too small to auto-assign at least 1 layer");
+            }
+            let range = LayerRange::new(0, fit_layers)?;
+            info!(
+                start = range.start,
+                end = range.end,
+                total_layers = self.total_layers,
+                "standalone seed claiming initial layer slice locally"
+            );
+            return Ok(Some(ClaimedLayers {
+                range,
+                split_donor_peer: None,
+                split_donor_retained: None,
+            }));
+        }
+
+        let mut last_reason = String::from("no bootstrap peer answered");
+        let mut saw_unknown_total = false;
+        for peer in bootstrap {
+            match self
+                .net
+                .claim_layers_with_rebalance(
+                    &peer,
+                    effective_ram_mb,
+                    effective_vram_mb,
+                    self.kind.execution_mode(),
+                    self.config.rebalance_on_join,
+                )
+                .await
+            {
+                Ok(claim) => {
+                    saw_unknown_total |= claim.total_layers == 0;
+                    match claim.range {
+                        Some(range) => {
+                            let layer_mem = if claim.layer_mem_mb > 0 {
+                                claim.layer_mem_mb
+                            } else {
+                                self.config.layer_mem_mb
+                            };
+                            let total_layers = if claim.total_layers > 0 {
+                                claim.total_layers
+                            } else {
+                                self.total_layers
+                            };
+                            let extended = extend_tail_slice_if_fits(
+                                range,
+                                &claim.remaining_uncovered,
+                                total_layers,
+                                layer_mem,
+                                effective_ram_mb.saturating_add(effective_vram_mb),
+                            );
+                            let remaining_uncovered: Vec<LayerRange> = claim
+                                .remaining_uncovered
+                                .into_iter()
+                                .filter(|gap| {
+                                    !(gap.start >= extended.start && gap.end <= extended.end)
+                                })
+                                .collect();
+                            if let Some(diag) = compute_auto_layer_gap_diagnostic(
+                                extended,
+                                remaining_uncovered,
+                                layer_mem,
+                            ) {
+                                warn!("{}", format_auto_layer_gap_warning(&diag));
+                            }
+                            return Ok(Some(ClaimedLayers {
+                                range: extended,
+                                split_donor_peer: claim.split_donor_peer,
+                                split_donor_retained: claim.split_donor_retained,
+                            }));
+                        }
+                        None => last_reason = claim.reason,
+                    }
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("cluster key")
+                        || msg.contains("admission")
+                        || msg.contains("Join rejected")
+                    {
+                        bail!(
+                            "Join rejected: cluster key mismatch. Copy the Join URI or HARMONY_CLUSTER_SECRET from your seed node. ({msg})"
+                        );
+                    }
+                    last_reason = msg;
+                }
+            }
+        }
+
+        if saw_unknown_total {
+            if self.total_layers == 0 {
+                bail!(
+                    "total layer count is unknown; pass --total-layers or start from a model that reports its layer count"
+                );
+            }
+            let pledged_mb = effective_ram_mb.saturating_add(effective_vram_mb);
+            if let Some(range) = self.net.registry().recommend_layer_slice(
+                self.total_layers,
+                self.config.layer_mem_mb,
+                pledged_mb,
+            ) {
+                info!(
+                    start = range.start,
+                    end = range.end,
+                    "bootstrap layer planner has unknown total_layers; using local auto-assignment"
+                );
+                return Ok(Some(ClaimedLayers {
+                    range,
+                    split_donor_peer: None,
+                    split_donor_retained: None,
+                }));
+            }
+        }
+        bail!("could not auto-assign layers: {last_reason}")
+    }
+}
+
+struct ClaimedLayers {
+    range: LayerRange,
+    split_donor_peer: Option<protocol::PeerId>,
+    split_donor_retained: Option<LayerRange>,
+}
+
+/// Maximum trailing uncovered layers absorbed automatically by `--layers auto`
+/// when the joining node's pledged memory budget covers `[start..total_layers)`.
+pub const AUTO_TAIL_ABSORB_MAX_LAYERS: u16 = 6;
+
+/// Extend a claimed `[start..end)` slice to `total_layers` when a small trailing
+/// uncovered gap `[end..total_layers)` (`<= 6` layers) remains and `effective_budget_mb`
+/// can host `[start..total_layers)` without overflowing `total_layers`.
+pub fn extend_tail_slice_if_fits(
+    claimed: LayerRange,
+    remaining_uncovered: &[LayerRange],
+    total_layers: u16,
+    layer_mem_mb: u32,
+    effective_budget_mb: u32,
+) -> LayerRange {
+    if total_layers == 0 || layer_mem_mb == 0 || claimed.end >= total_layers {
+        return claimed;
+    }
+    let tail_remaining = total_layers - claimed.end;
+    if tail_remaining == 0 || tail_remaining > AUTO_TAIL_ABSORB_MAX_LAYERS {
+        return claimed;
+    }
+    let tail_is_uncovered = remaining_uncovered
+        .iter()
+        .any(|gap| gap.start <= claimed.end && gap.end >= total_layers);
+    if !tail_is_uncovered {
+        return claimed;
+    }
+    let needed_layers = u32::from(total_layers.saturating_sub(claimed.start));
+    let needed_mb = needed_layers.saturating_mul(layer_mem_mb);
+    if effective_budget_mb >= needed_mb {
+        LayerRange {
+            start: claimed.start,
+            end: total_layers,
+        }
+    } else {
+        claimed
+    }
+}
+
+/// Actionable coverage diagnostic when `--layers auto` claims only part of the uncovered gap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoLayerGapDiagnostic {
+    pub claimed: LayerRange,
+    pub uncovered_ranges: Vec<LayerRange>,
+    pub uncovered_layers: u16,
+    /// Minimum additional raw RAM (MB) needed with `--kv-quant turboquant` (`4.8x` capacity multiplier).
+    pub min_ram_mb_turboquant: u32,
+    /// Minimum additional dedicated VRAM/RAM (MB) needed in `fp16` (`1.0x` multiplier).
+    pub min_vram_mb_fp16: u32,
+}
+
+/// Compute remaining coverage gap and minimum memory needed when `--layers auto` leaves uncovered spans.
+pub fn compute_auto_layer_gap_diagnostic(
+    claimed: LayerRange,
+    uncovered_ranges: Vec<LayerRange>,
+    layer_mem_mb: u32,
+) -> Option<AutoLayerGapDiagnostic> {
+    let uncovered_layers: u16 = uncovered_ranges
+        .iter()
+        .map(|r| r.end.saturating_sub(r.start))
+        .sum();
+    if uncovered_layers == 0 {
+        return None;
+    }
+    let min_vram_mb_fp16 = u32::from(uncovered_layers).saturating_mul(layer_mem_mb.max(1));
+    let tq_mult = f64::from(KvQuantMode::TurboQuant.capacity_multiplier(false));
+    let min_ram_mb_turboquant = (f64::from(min_vram_mb_fp16) / tq_mult).ceil() as u32;
+    Some(AutoLayerGapDiagnostic {
+        claimed,
+        uncovered_ranges,
+        uncovered_layers,
+        min_ram_mb_turboquant,
+        min_vram_mb_fp16,
+    })
+}
+
+/// Format an actionable warning describing the still-uncovered layer spans and minimum RAM/VRAM required.
+pub fn format_auto_layer_gap_warning(diag: &AutoLayerGapDiagnostic) -> String {
+    let spans: Vec<String> = diag
+        .uncovered_ranges
+        .iter()
+        .map(|r| format!("[{}..{}]", r.start, r.end))
+        .collect();
+    format!(
+        "claimed layers [{}..{}], but {} layer(s) remain uncovered ({}); add another worker with at least {} MB ({:.2} GB) RAM under --kv-quant turboquant or {} MB ({:.2} GB) VRAM/RAM in fp16",
+        diag.claimed.start,
+        diag.claimed.end,
+        diag.uncovered_layers,
+        spans.join(", "),
+        diag.min_ram_mb_turboquant,
+        f64::from(diag.min_ram_mb_turboquant) / 1024.0,
+        diag.min_vram_mb_fp16,
+        f64::from(diag.min_vram_mb_fp16) / 1024.0,
+    )
+}
+
+#[cfg(test)]
+#[path = "membership_tests.rs"]
+mod tests;
