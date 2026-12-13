@@ -13,7 +13,7 @@
 **Please do not open public GitHub issues for suspected security vulnerabilities.**
 
 - **Primary Channel:** [GitHub Private Vulnerability Reporting](https://github.com/harmony-sovereign/harmony/security/advisories/new)
-- **Email:** `kot123@mailfence.com`
+- **Email:** `security@harmonysovereign.com`
 
 Please include the affected component (`node-daemon`, `control-plane`, `knowledge-plane`, `compute-plane`, `protocol`, SDKs, or MCP server), Harmony version or commit SHA, reproduction steps or proof of concept, and impact assessment.
 
