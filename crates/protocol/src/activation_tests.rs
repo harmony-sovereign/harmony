@@ -169,3 +169,90 @@ fn int8_per_token_exact_size_and_all_zero_row_handling() {
         Some(WireDType::Int8PerToken)
     );
 }
+
+#[test]
+fn test_aswt_flag_quant_int8_roundtrip() {
+    assert_eq!(FLAG_QUANT_INT8, 0x02);
+    let values = vec![1.0_f32, -2.0, 3.0, -4.0, 0.5, -0.5, 2.0, -1.0];
+    let int8_payload = TensorPayload::from_int8_per_token(vec![1, 2, 4], &values).unwrap();
+    let hdr = ActivationHeader::from_payload(SessionId(99), &int8_payload).unwrap();
+    assert_eq!(hdr.flags, FLAG_QUANT_INT8);
+    assert_eq!(hdr.dtype, WireTensorDType::Int8PerToken);
+    assert_eq!(hdr.payload_len, 2 * (4 + 4));
+
+    let raw = hdr.encode_to_bytes();
+    assert_eq!(raw.len(), ACTIVATION_HEADER_BYTES);
+    assert_eq!(raw[7], FLAG_QUANT_INT8);
+    let decoded_hdr = ActivationHeader::decode(&raw).unwrap();
+    assert_eq!(decoded_hdr, hdr);
+
+    // Reject unknown flag bits (0x01, 0x04)
+    for bad_flag in [0x01_u8, 0x04, 0x03, 0xFF] {
+        let mut bad = raw;
+        bad[7] = bad_flag;
+        assert!(matches!(
+            ActivationHeader::decode(&bad),
+            Err(ProtocolError::Frame(_))
+        ));
+    }
+
+    // Reject FLAG_QUANT_INT8 on non-Int8PerToken dtypes (e.g. F16)
+    let f16_hdr =
+        ActivationHeader::new(WireTensorDType::F16, SessionId(99), 0, &[1, 2, 4], 16).unwrap();
+    let mut bad_f16 = f16_hdr.encode_to_bytes();
+    bad_f16[7] = FLAG_QUANT_INT8;
+    assert!(matches!(
+        ActivationHeader::decode(&bad_f16),
+        Err(ProtocolError::Frame(_))
+    ));
+}
+
+#[test]
+fn test_aswt_legacy_flag_compatibility_and_dispatch() {
+    let values = vec![0.0_f32, -1.25, 2.5, 3.75, -4.0, 0.5, 1.5, -2.5];
+    let shape = [1_usize, 2, 4];
+
+    // 1. Dispatch round-trip via Fp16Codec (flags = 0x00)
+    let fp16_frame =
+        encode_aswt_frame(SessionId(12), 7, &values, &shape, &crate::Fp16Codec).unwrap();
+    let fp16_hdr = ActivationHeader::decode(&fp16_frame[..ACTIVATION_HEADER_BYTES]).unwrap();
+    assert_eq!(fp16_hdr.flags, 0);
+    assert_eq!(fp16_hdr.dtype, WireTensorDType::F16);
+    let (dec_fp16_hdr, dec_fp16_vals) = decode_aswt_frame(&fp16_frame).unwrap();
+    assert_eq!(dec_fp16_hdr, fp16_hdr);
+    for (&o, &d) in values.iter().zip(dec_fp16_vals.iter()) {
+        assert!((o - d).abs() < 0.01);
+    }
+
+    // 2. Dispatch round-trip via Int8PerTokenCodec (flags = FLAG_QUANT_INT8)
+    let int8_frame =
+        encode_aswt_frame(SessionId(13), 8, &values, &shape, &crate::Int8PerTokenCodec).unwrap();
+    let int8_hdr = ActivationHeader::decode(&int8_frame[..ACTIVATION_HEADER_BYTES]).unwrap();
+    assert_eq!(int8_hdr.flags, FLAG_QUANT_INT8);
+    assert_eq!(int8_hdr.dtype, WireTensorDType::Int8PerToken);
+    let (dec_int8_hdr, dec_int8_vals) = decode_aswt_frame(&int8_frame).unwrap();
+    assert_eq!(dec_int8_hdr, int8_hdr);
+    for (&o, &d) in values.iter().zip(dec_int8_vals.iter()) {
+        assert!((o - d).abs() < 0.05);
+    }
+
+    // 3. Legacy v1 unflagged planar Int8PerToken frame (flags == 0x00) decodes cleanly
+    let legacy_planar = encode_legacy_planar_int8_bytes(&values, 2, 4).unwrap();
+    let legacy_hdr = ActivationHeader::new(
+        WireTensorDType::Int8PerToken,
+        SessionId(14),
+        9,
+        &[1, 2, 4],
+        legacy_planar.len(),
+    )
+    .unwrap();
+    assert_eq!(legacy_hdr.flags, 0);
+    let mut legacy_frame = Vec::with_capacity(ACTIVATION_HEADER_BYTES + legacy_planar.len());
+    legacy_frame.extend_from_slice(&legacy_hdr.encode_to_bytes());
+    legacy_frame.extend_from_slice(&legacy_planar);
+    let (dec_legacy_hdr, dec_legacy_vals) = decode_aswt_frame(&legacy_frame).unwrap();
+    assert_eq!(dec_legacy_hdr.flags, 0);
+    for (&o, &d) in values.iter().zip(dec_legacy_vals.iter()) {
+        assert!((o - d).abs() < 0.05);
+    }
+}

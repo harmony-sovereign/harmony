@@ -61,7 +61,7 @@ examples/**/dist/
 **/*.egg-info/
 
 # ---------instructions------------#
-.github/copilot-instructions.md/
+.github/copilot-instructions.md
 AGENTS.md
 
 # --- Machine-specific Kubernetes local overlay ---

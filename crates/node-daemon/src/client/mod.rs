@@ -71,6 +71,10 @@ pub struct ClientConfig {
     pub wire_dtype: WireDType,
     /// True when `--wire-dtype` or `HARMONY_WIRE_DTYPE` was explicitly specified.
     pub wire_dtype_explicit: bool,
+    /// Wire activation quantization policy (`--wire-quant <fp16|int8|auto>`).
+    pub wire_quant_mode: protocol::WireQuantMode,
+    /// True when `--wire-quant` or `HARMONY_WIRE_QUANT` was explicitly specified.
+    pub wire_quant_explicit: bool,
     /// Tokens per prefill chunk.
     pub prefill_chunk: usize,
     /// Let stages forward activations straight to the next stage.
@@ -123,8 +127,12 @@ impl Default for ClientConfig {
             hidden_dim: 1024,
             draft_k: 5,
             quantize: true,
-            wire_dtype: WireDType::F16,
+            wire_dtype: protocol::DEFAULT_WIRE_QUANT
+                .resolve(None, true)
+                .to_wire_dtype(),
             wire_dtype_explicit: false,
+            wire_quant_mode: protocol::DEFAULT_WIRE_QUANT,
+            wire_quant_explicit: false,
             prefill_chunk: 256,
             direct_chaining: true,
             audit_rate: 0.0,
@@ -529,9 +537,17 @@ impl SwarmClient {
         &self,
         route: &[PeerCapability],
     ) -> Option<WireDType> {
-        if !self.cfg.quantize && !self.cfg.wire_dtype_explicit {
+        if !self.cfg.quantize && !self.cfg.wire_dtype_explicit && !self.cfg.wire_quant_explicit {
             Some(WireDType::F32)
-        } else if self.cfg.wire_dtype_explicit || route.first().is_some_and(|s| s.token_input) {
+        } else if self.cfg.wire_dtype_explicit {
+            Some(self.cfg.wire_dtype)
+        } else if self.cfg.wire_quant_explicit {
+            match self.cfg.wire_quant_mode {
+                protocol::WireQuantMode::Fp16 => Some(WireDType::F16),
+                protocol::WireQuantMode::Int8 => Some(WireDType::Int8PerToken),
+                protocol::WireQuantMode::Auto => None,
+            }
+        } else if route.first().is_some_and(|s| s.token_input) {
             Some(self.cfg.wire_dtype)
         } else {
             None

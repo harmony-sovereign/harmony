@@ -8,22 +8,27 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod activation;
+pub mod codec;
 pub mod error;
 pub mod messages;
 pub mod serialization;
 pub mod traits;
 pub mod turboquant;
 pub mod types;
+pub mod wire_quant;
 
 pub use activation::{
-    ACTIVATION_HEADER_BYTES, ACTIVATION_MAGIC, ACTIVATION_WIRE_VERSION, MAX_ACTIVATION_RANK,
-    MAX_WIRE_SEQ_LEN,
+    decode_aswt_frame, encode_aswt_frame, AswtWireSnapshot, AswtWireTelemetry,
+    ACTIVATION_HEADER_BYTES, ACTIVATION_MAGIC, ACTIVATION_WIRE_VERSION, FLAG_QUANT_INT8,
+    MAX_ACTIVATION_RANK, MAX_WIRE_SEQ_LEN, VALID_ACTIVATION_FLAGS,
 };
+pub use codec::{ActivationCodec, CodecError, Fp16Codec, Int8PerTokenCodec};
 pub use error::{ProtocolError, Result};
 pub use messages::*;
 pub use traits::*;
 pub use turboquant::*;
 pub use types::*;
+pub use wire_quant::{ResolvedWirePrecision, WireQuantMode, DEFAULT_WIRE_QUANT};
 
 #[cfg(test)]
 #[path = "lib_tests.rs"]

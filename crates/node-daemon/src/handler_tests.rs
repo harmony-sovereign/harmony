@@ -756,3 +756,26 @@ async fn rag_query_rejects_oversized_query_text_over_16kb() {
         Some(RpcErrorCode::BadRequest)
     );
 }
+
+#[tokio::test]
+async fn test_supports_native_wire_dtypes_updates_atomically_and_auto_resolves_per_hop() {
+    let h = handler(true)
+        .await
+        .with_wire_quant_mode(protocol::WireQuantMode::Auto);
+    assert!(!h.supports_native_wire_dtypes());
+    h.set_supports_native_wire_dtypes(true);
+    assert!(h.supports_native_wire_dtypes());
+    h.set_supports_native_wire_dtypes(false);
+    assert!(!h.supports_native_wire_dtypes());
+
+    // Without network attached, Auto treats unknown peer as non-loopback -> Int8PerToken
+    assert_eq!(
+        h.resolve_hop_wire_dtype("remote-peer", None),
+        protocol::WireDType::Int8PerToken
+    );
+    // Explicit wire_dtype always wins
+    assert_eq!(
+        h.resolve_hop_wire_dtype("remote-peer", Some(protocol::WireDType::Bf16)),
+        protocol::WireDType::Bf16
+    );
+}

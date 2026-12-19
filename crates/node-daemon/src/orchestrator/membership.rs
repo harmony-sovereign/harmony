@@ -10,7 +10,9 @@ use crate::profiler;
 use anyhow::{anyhow, bail, Context, Result};
 use compute_plane::CandleSliceBackend;
 use control_plane::ControlPlaneNetwork;
-use protocol::{ExecutionMode, KvQuantMode, LayerRange, LoadMetrics, NodeRole, PeerCapability};
+use protocol::{
+    ExecutionMode, InferenceEngine, KvQuantMode, LayerRange, LoadMetrics, NodeRole, PeerCapability,
+};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -221,6 +223,7 @@ impl Orchestrator {
                 let cpu_auto_tq = self.pledge.vram_mb == 0;
                 let max_kv_bytes = super::builders::derive_max_kv_cache_bytes(&self.pledge);
                 let tok_ref = self.tokenizer.clone();
+                let wire_dtype = self.config.effective_wire_dtype();
                 let candle = tokio::task::spawn_blocking(move || {
                     CandleSliceBackend::from_file_with_security(&path, preference, &security).map(
                         |b| {
@@ -229,6 +232,7 @@ impl Orchestrator {
                                 .with_lora_cache_mb(lora_cache_mb)
                                 .with_max_kv_cache_bytes(max_kv_bytes)
                                 .with_early_exit_enabled(early_exit_enabled)
+                                .with_wire_dtype(wire_dtype)
                                 .with_tokenizer(tok_ref.as_ref())
                         },
                     )
@@ -244,6 +248,8 @@ impl Orchestrator {
                 self.handler.set_max_context_len(
                     u32::try_from(candle.max_context_len()).unwrap_or(protocol::MAX_WIRE_SEQ_LEN),
                 );
+                self.handler
+                    .set_supports_native_wire_dtypes(candle.supports_native_wire_dtypes());
                 *engine.lock().await = Box::new(candle);
             } else if self.config.p2p_weights {
                 if let Some(model_path) = self.config.candle_model.clone() {
@@ -265,6 +271,7 @@ impl Orchestrator {
                         let cpu_auto_tq = self.pledge.vram_mb == 0;
                         let max_kv_bytes = super::builders::derive_max_kv_cache_bytes(&self.pledge);
                         let tok_ref = self.tokenizer.clone();
+                        let wire_dtype = self.config.effective_wire_dtype();
                         let candle = tokio::task::spawn_blocking(move || {
                             CandleSliceBackend::from_file_with_security(
                                 &path, preference, &security,
@@ -275,6 +282,7 @@ impl Orchestrator {
                                     .with_lora_cache_mb(lora_cache_mb)
                                     .with_max_kv_cache_bytes(max_kv_bytes)
                                     .with_early_exit_enabled(early_exit_enabled)
+                                    .with_wire_dtype(wire_dtype)
                                     .with_tokenizer(tok_ref.as_ref())
                             })
                         })
@@ -287,6 +295,8 @@ impl Orchestrator {
                             u32::try_from(candle.max_context_len())
                                 .unwrap_or(protocol::MAX_WIRE_SEQ_LEN),
                         );
+                        self.handler
+                            .set_supports_native_wire_dtypes(candle.supports_native_wire_dtypes());
                         *engine.lock().await = Box::new(candle);
                     }
                     let model_id = model_path

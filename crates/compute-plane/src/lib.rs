@@ -14,6 +14,7 @@
 pub mod bridge_backend;
 pub mod cache;
 pub mod candle_backend;
+pub mod candle_bridge;
 pub mod early_exit;
 pub mod engine;
 pub mod grammar;

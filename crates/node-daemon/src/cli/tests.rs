@@ -10,6 +10,7 @@ const TRACKED_ENV_VARS: &[&str] = &[
     "HARMONY_ALLOWED_PEERS_FILE",
     "HARMONY_DNS_SEEDS",
     "HARMONY_WIRE_DTYPE",
+    "HARMONY_WIRE_QUANT",
     "HARMONY_UDP_BUSY_POLL_US",
     "HARMONY_STAGE_TIMEOUT_SECS",
     "HARMONY_ALLOW_UNAUTHENTICATED_SWARM",
@@ -1274,4 +1275,54 @@ fn api_key_file_flag_env_and_cli_secret_argv_detection() {
         ]),
         (false, false)
     );
+}
+
+#[test]
+fn test_wire_quant_cli_and_env_parsing() {
+    use protocol::{WireDType, WireQuantMode, DEFAULT_WIRE_QUANT};
+
+    let _env = EnvGuard::acquire();
+    std::env::remove_var("HARMONY_WIRE_QUANT");
+    std::env::remove_var("HARMONY_WIRE_DTYPE");
+
+    let defaults: Config = parse(&[]).unwrap().into();
+    assert_eq!(defaults.wire_quant_mode, DEFAULT_WIRE_QUANT);
+    assert!(!defaults.wire_quant_explicit);
+
+    for (flag, expected_mode, expected_wd) in [
+        ("fp16", WireQuantMode::Fp16, WireDType::F16),
+        ("INT8", WireQuantMode::Int8, WireDType::Int8PerToken),
+        ("auto", WireQuantMode::Auto, WireDType::F16),
+    ] {
+        let cfg: Config = parse(&["--wire-quant", flag, "serve"]).unwrap().into();
+        assert_eq!(cfg.wire_quant_mode, expected_mode);
+        assert!(cfg.wire_quant_explicit);
+        assert_eq!(cfg.effective_wire_dtype(), expected_wd);
+    }
+
+    assert!(parse(&["--wire-quant", "bogus"]).is_err());
+
+    std::env::set_var("HARMONY_WIRE_QUANT", "int8");
+    let from_env: Config = parse(&["serve"]).unwrap().into();
+    assert_eq!(from_env.wire_quant_mode, WireQuantMode::Int8);
+    assert!(from_env.wire_quant_explicit);
+    assert_eq!(from_env.effective_wire_dtype(), WireDType::Int8PerToken);
+
+    // Invalid HARMONY_WIRE_QUANT logs warning and falls back to DEFAULT_WIRE_QUANT
+    std::env::set_var("HARMONY_WIRE_QUANT", "not-valid");
+    let invalid_env: Config = parse(&[]).unwrap().into();
+    assert_eq!(invalid_env.wire_quant_mode, DEFAULT_WIRE_QUANT);
+    assert!(!invalid_env.wire_quant_explicit);
+
+    // Explicit --wire-dtype overrides --wire-quant
+    let override_cfg: Config = parse(&["--wire-quant", "int8", "--wire-dtype", "bf16"])
+        .unwrap()
+        .into();
+    assert_eq!(override_cfg.wire_dtype, WireDType::Bf16);
+    assert!(override_cfg.wire_dtype_explicit);
+    assert_eq!(override_cfg.effective_wire_dtype(), WireDType::Bf16);
+
+    // --enable-quantization=false still falls back to F32 when neither wire_dtype nor wire_quant is explicit
+    let no_quant: Config = parse(&["--enable-quantization=false"]).unwrap().into();
+    assert_eq!(no_quant.effective_wire_dtype(), WireDType::F32);
 }

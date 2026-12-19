@@ -26,7 +26,10 @@ use protocol::serialization::{
     parse_frame_len, parse_frame_len_with_limit, HEADER_BYTES, LEN_PREFIX_BYTES, MAX_FRAME_LEN,
     MAX_UNADMITTED_FRAME_LEN, WIRE_VERSION,
 };
-use protocol::{Message, MessageType, PeerId, ProtocolError, RpcError, RpcErrorCode};
+use protocol::{
+    AswtWireSnapshot, AswtWireTelemetry, Message, MessageType, PeerId, ProtocolError, RpcError,
+    RpcErrorCode,
+};
 use sim::{FaultySocket, WanSim};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -280,9 +283,19 @@ struct Shared {
     bytes_sent: AtomicU64,
     bytes_received: AtomicU64,
     reused_streams: AtomicU64,
+    aswt_telemetry: AswtWireTelemetry,
 }
 
 impl Shared {
+    fn record_aswt_outbound(&self, msg: &Message) {
+        match msg {
+            Message::ForwardRequest(r) => self.aswt_telemetry.record_outbound(&r.activations),
+            Message::ForwardResponse(r) => self.aswt_telemetry.record_outbound(&r.activations),
+            Message::VerifyBatchRequest(r) => self.aswt_telemetry.record_outbound(&r.activations),
+            _ => {}
+        }
+    }
+
     fn register_connection(
         self: &Arc<Self>,
         peer: PeerId,
@@ -476,6 +489,7 @@ impl Shared {
             send.write_all_chunks(&mut chunks).await.map_err(io_err)?;
             self.bytes_sent
                 .fetch_add(sent_len as u64, Ordering::Relaxed);
+            self.record_aswt_outbound(&response);
         }
     }
 }
@@ -581,6 +595,7 @@ impl QuicTransport {
             bytes_sent: AtomicU64::new(0),
             bytes_received: AtomicU64::new(0),
             reused_streams: AtomicU64::new(0),
+            aswt_telemetry: AswtWireTelemetry::default(),
         });
 
         let accept_endpoint = endpoint.clone();
@@ -659,6 +674,21 @@ impl QuicTransport {
     /// Configured simulated WAN RTT in milliseconds (`0` when disabled).
     pub fn simulated_rtt_ms(&self) -> u64 {
         self.shared.cfg.simulated_rtt_ms
+    }
+
+    /// Snapshot of outbound `ASWT` binary activation wire telemetry.
+    pub fn wire_telemetry(&self) -> AswtWireSnapshot {
+        self.shared.aswt_telemetry.snapshot()
+    }
+
+    /// True if `peer` is local or connected over a loopback socket address.
+    pub fn is_peer_loopback(&self, peer: &str) -> bool {
+        if peer == self.shared.local_id {
+            return true;
+        }
+        lock(&self.shared.pool)
+            .get(peer)
+            .is_some_and(|link| link.conn.remote_address().ip().is_loopback())
     }
 
     /// Peers with a live pooled connection.
@@ -806,6 +836,7 @@ impl QuicTransport {
         self.shared
             .bytes_sent
             .fetch_add(sent_len as u64, Ordering::Relaxed);
+        self.shared.record_aswt_outbound(msg);
         self.shared
             .bytes_received
             .fetch_add((LEN_PREFIX_BYTES + body.len()) as u64, Ordering::Relaxed);

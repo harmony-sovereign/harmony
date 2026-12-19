@@ -773,3 +773,106 @@ async fn identity_file_and_identity_dir_create_restricted_secret_files() {
     transport.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_aswt_wire_telemetry_counters() {
+    use protocol::{
+        ForwardRequest, ForwardResponse, LayerRange, SequenceOffset, SessionId, TensorPayload,
+    };
+
+    struct ForwardEcho;
+
+    #[async_trait]
+    impl RequestHandler for ForwardEcho {
+        async fn handle(&self, _from: &PeerId, request: Message) -> Message {
+            match request {
+                Message::ForwardRequest(r) => Message::ForwardResponse(ForwardResponse {
+                    session_id: r.session_id,
+                    sequence_offset: r.sequence_offset,
+                    layer_range: r.layer_range,
+                    activations: r.activations,
+                    compute_micros: 1,
+                    verification: None,
+                    early_exit: None,
+                    stage_kv_stored_bytes: 0,
+                    stage_kv_fp16_bytes: 0,
+                }),
+                _ => Message::Ack(Ack),
+            }
+        }
+    }
+
+    let server = QuicTransport::bind(
+        loopback(),
+        TransportConfig::default(),
+        Arc::new(ForwardEcho),
+    )
+    .unwrap();
+    let client = QuicTransport::bind(
+        loopback(),
+        TransportConfig::default(),
+        Arc::new(ForwardEcho),
+    )
+    .unwrap();
+    let peer = client
+        .connect(server.local_addr().unwrap(), None)
+        .await
+        .unwrap();
+
+    let values: Vec<f32> = (0..512).map(|i| (i as f32 - 256.0) * 0.01).collect();
+    let fp16_payload = TensorPayload::from_f16(vec![1, 2, 256], &values);
+    let int8_payload = TensorPayload::from_int8_per_token(vec![1, 2, 256], &values).unwrap();
+
+    let mk_req = |activations, wire_dtype| {
+        Message::ForwardRequest(ForwardRequest {
+            session_id: SessionId(7),
+            sequence_offset: SequenceOffset(0),
+            layer_range: LayerRange { start: 0, end: 4 },
+            activations,
+            remaining_hops: Vec::new(),
+            verify_draft_tokens: None,
+            discard_output: false,
+            repetition_penalty: 1.0,
+            penalty_tokens: Vec::new(),
+            draft_id: None,
+            draft_probs: Vec::new(),
+            adapter_id: None,
+            early_exit_threshold: 1.0,
+            grammar: None,
+            prompt_token_len: 0,
+            wire_dtype: Some(wire_dtype),
+        })
+    };
+
+    let _ = client
+        .request(
+            &peer,
+            &mk_req(fp16_payload.clone(), protocol::WireDType::F16),
+        )
+        .await
+        .unwrap();
+    let _ = client
+        .request(
+            &peer,
+            &mk_req(int8_payload.clone(), protocol::WireDType::Int8PerToken),
+        )
+        .await
+        .unwrap();
+
+    let snap = client.wire_telemetry();
+    assert_eq!(snap.frames_fp16, 1);
+    assert_eq!(snap.frames_int8, 1);
+    let expected_raw = (512 * 2) * 2; // 2 frames, 512 elements each, FP16 baseline (2 bytes/elem)
+    assert_eq!(snap.bytes_sent_raw, expected_raw as u64);
+    assert_eq!(
+        snap.bytes_sent_wire,
+        (fp16_payload.data.len() + int8_payload.data.len()) as u64
+    );
+
+    let server_snap = server.wire_telemetry();
+    assert_eq!(server_snap.frames_fp16, 1);
+    assert_eq!(server_snap.frames_int8, 1);
+
+    client.shutdown().await;
+    server.shutdown().await;
+}

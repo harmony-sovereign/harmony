@@ -21,10 +21,11 @@ use protocol::{
     PipelineHop, ProtocolError, QueryAnswerer, RagDocDeleteRequest, RagDocDeleteResponse,
     RagDocListRequest, RagDocListResponse, RagIngestRequest, RagIngestResponse, RagQueryRequest,
     RagQueryResponse, RpcErrorCode, SequenceOffset, SessionId, SubQueryRequest, SubQueryResponse,
-    TensorPayload, VerifyBatchRequest, VerifyBatchResponse, WireDType,
+    TensorPayload, VerifyBatchRequest, VerifyBatchResponse, WireDType, WireQuantMode,
+    DEFAULT_WIRE_QUANT,
 };
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -107,9 +108,11 @@ pub struct NodeHandler {
     /// Resolved KV-cache quantization mode for heartbeat telemetry.
     kv_quant_mode: protocol::KvQuantMode,
     /// True when the attached engine natively decodes/encodes wire activation dtypes.
-    supports_native_wire_dtypes: bool,
+    supports_native_wire_dtypes: AtomicBool,
     /// Default wire activation dtype when `ForwardRequest.wire_dtype` is unset.
     default_wire_dtype: WireDType,
+    /// Wire activation quantization policy (`--wire-quant <fp16|int8|auto>`).
+    wire_quant_mode: WireQuantMode,
     /// Whether remote QUIC peers may mutate this node's RAG store (`--allow-remote-rag-write`).
     allow_remote_rag_write: bool,
     /// Whether this node's RAG corpus is private (`--rag-private`).
@@ -167,8 +170,9 @@ impl NodeHandler {
             net: OnceLock::new(),
             adapters: Arc::new(AdapterStore::default()),
             kv_quant_mode: protocol::KvQuantMode::Auto,
-            supports_native_wire_dtypes,
-            default_wire_dtype: WireDType::F16,
+            supports_native_wire_dtypes: AtomicBool::new(supports_native_wire_dtypes),
+            default_wire_dtype: DEFAULT_WIRE_QUANT.resolve(None, true).to_wire_dtype(),
+            wire_quant_mode: DEFAULT_WIRE_QUANT,
             allow_remote_rag_write: false,
             rag_private: false,
             rag_allowed_peers: HashSet::new(),
@@ -206,6 +210,64 @@ impl NodeHandler {
     pub fn with_wire_dtype(mut self, wire_dtype: WireDType) -> Self {
         self.default_wire_dtype = wire_dtype;
         self
+    }
+
+    /// Configure the wire activation quantization policy (`fp16`, `int8`, `auto`).
+    pub fn with_wire_quant_mode(mut self, mode: WireQuantMode) -> Self {
+        self.wire_quant_mode = mode;
+        self
+    }
+
+    /// Dynamically update whether the attached engine natively decodes/encodes wire dtypes.
+    pub fn set_supports_native_wire_dtypes(&self, enabled: bool) {
+        self.supports_native_wire_dtypes
+            .store(enabled, Ordering::Release);
+    }
+
+    /// True when the attached engine natively decodes/encodes wire activation dtypes.
+    pub fn supports_native_wire_dtypes(&self) -> bool {
+        self.supports_native_wire_dtypes.load(Ordering::Acquire)
+    }
+
+    /// Resolve the concrete [`WireDType`] for an outbound forward hop to `target_peer`.
+    pub fn resolve_hop_wire_dtype(
+        &self,
+        target_peer: &str,
+        explicit_wire_dtype: Option<WireDType>,
+    ) -> WireDType {
+        if let Some(explicit) = explicit_wire_dtype {
+            return explicit;
+        }
+        if !self.quantize_responses {
+            return WireDType::F32;
+        }
+        match self.wire_quant_mode {
+            WireQuantMode::Fp16 => self.default_wire_dtype,
+            WireQuantMode::Int8 => WireDType::Int8PerToken,
+            WireQuantMode::Auto => {
+                if self.default_wire_dtype != WireDType::F16
+                    && self.default_wire_dtype != WireDType::Int8PerToken
+                {
+                    return self.default_wire_dtype;
+                }
+                let (peer_rtt_ms, is_loopback) = match self.network() {
+                    Some(net) => {
+                        let is_lb = net.transport().is_peer_loopback(target_peer);
+                        let wan_rtt = net.effective_wan_rtt_ms(target_peer);
+                        let rtt_opt = if wan_rtt > 0.0 {
+                            Some(wan_rtt)
+                        } else {
+                            net.registry().rtt_ms(target_peer)
+                        };
+                        (rtt_opt, is_lb)
+                    }
+                    None => (None, false),
+                };
+                self.wire_quant_mode
+                    .resolve(peer_rtt_ms, is_loopback)
+                    .to_wire_dtype()
+            }
+        }
     }
 
     /// Set the resolved KV-cache quantization mode advertised in load heartbeats.
@@ -504,7 +566,10 @@ impl NodeHandler {
             prompt_token_len,
             wire_dtype,
         } = req;
-        let target_wire_dtype = wire_dtype.unwrap_or(self.default_wire_dtype);
+        let target_peer_for_wire = remaining_hops
+            .first()
+            .map_or(from.as_str(), |hop| hop.peer_id.as_str());
+        let target_wire_dtype = self.resolve_hop_wire_dtype(target_peer_for_wire, wire_dtype);
 
         if let Some(id) = draft_id {
             if let Some(cached) = self
@@ -574,7 +639,7 @@ impl NodeHandler {
             )));
         }
 
-        let input = if self.supports_native_wire_dtypes
+        let input = if self.supports_native_wire_dtypes()
             && matches!(
                 activations.dtype,
                 DataType::Fp32
@@ -657,7 +722,7 @@ impl NodeHandler {
         let started = Instant::now();
         let output = {
             let mut engine = state.engine.lock().await;
-            if self.supports_native_wire_dtypes {
+            if self.supports_native_wire_dtypes() {
                 engine
                     .forward_activations_wire(
                         input,
@@ -783,12 +848,20 @@ impl NodeHandler {
             .network()
             .map_or(5.0, |n| n.effective_wan_rtt_ms(target_peer));
         let activations = if (!self.quantize_responses && wire_dtype.is_none())
-            || (self.supports_native_wire_dtypes
+            || (self.supports_native_wire_dtypes()
                 && (terminal || output.dtype == target_wire_dtype.to_data_type()))
         {
             output
         } else if let Some(explicit_wd) = wire_dtype {
             match self.to_explicit_wire(output, terminal, explicit_wd).await {
+                Ok(a) => a,
+                Err(e) => return *e,
+            }
+        } else if self.wire_quant_mode == WireQuantMode::Int8 {
+            match self
+                .to_explicit_wire(output, terminal, WireDType::Int8PerToken)
+                .await
+            {
                 Ok(a) => a,
                 Err(e) => return *e,
             }

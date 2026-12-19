@@ -177,6 +177,7 @@ fn saved_swarm_config_toml_round_trips_and_maps_all_runtime_flags() {
         contribute_ram_gb: 8.5,
         contribute_vram_gb: 6.0,
         air_gapped: false,
+        wire_quant: Some(protocol::WireQuantMode::Auto),
         updated_at_unix_ms: 1_700_000_000_000,
     };
 
@@ -218,6 +219,17 @@ fn saved_swarm_config_toml_round_trips_and_maps_all_runtime_flags() {
     assert_eq!(runtime.contribute_ram_gb, Some(8.5));
     assert_eq!(runtime.contribute_vram_gb, Some(6.0));
     assert!(!runtime.air_gapped);
+    assert_eq!(runtime.wire_quant_mode, protocol::WireQuantMode::Auto);
+    assert!(runtime.wire_quant_explicit);
+
+    // Explicit CLI --wire-quant overrides saved config.toml wire_quant
+    let cli_override = CliArgs::try_parse_from(["harmony", "--wire-quant", "int8"]).unwrap();
+    let overridden_rt = build_runtime_config(&loaded, &cli_override).unwrap();
+    assert_eq!(overridden_rt.wire_quant_mode, protocol::WireQuantMode::Int8);
+    assert_eq!(
+        overridden_rt.effective_wire_dtype(),
+        protocol::WireDType::Int8PerToken
+    );
 
     let mut air_gapped_saved = saved.clone();
     air_gapped_saved.listen_addr = "0.0.0.0:7777".to_string();

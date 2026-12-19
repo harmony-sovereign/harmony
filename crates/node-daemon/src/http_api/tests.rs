@@ -2249,6 +2249,55 @@ fn csprng_ids_and_session_seeds_are_128bit_hex_and_unpredictable() {
 }
 
 #[tokio::test]
+async fn test_status_and_metrics_expose_aswt_wire_telemetry() {
+    use super::dashboard_metrics::{metrics, status};
+    use axum::body::to_bytes;
+
+    let state = test_state(None).await;
+    let status_resp = status(
+        State(state.clone()),
+        None,
+        "/v1/swarm/status?format=json".parse().unwrap(),
+        accepts("application/json"),
+    )
+    .await;
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    let body = response_json(status_resp).await;
+    assert!(body["activation_wire"].is_object(), "{body}");
+    assert_eq!(body["activation_wire"]["bytes_sent_raw"].as_u64(), Some(0));
+    assert_eq!(body["activation_wire"]["bytes_sent_wire"].as_u64(), Some(0));
+    assert_eq!(body["activation_wire"]["frames_int8"].as_u64(), Some(0));
+    assert_eq!(body["activation_wire"]["frames_fp16"].as_u64(), Some(0));
+    assert_eq!(
+        body["activation_wire"]["wire_quant_mode"].as_str(),
+        Some("fp16")
+    );
+
+    let m_resp = metrics(
+        State(state.clone()),
+        None,
+        "/metrics?format=prom".parse().unwrap(),
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(m_resp.status(), StatusCode::OK);
+    let prom = String::from_utf8_lossy(&to_bytes(m_resp.into_body(), 1024 * 1024).await.unwrap())
+        .into_owned();
+    assert!(
+        prom.contains("harmony_aswt_bytes_sent_raw_total 0"),
+        "{prom}"
+    );
+    assert!(
+        prom.contains("harmony_aswt_bytes_sent_wire_total 0"),
+        "{prom}"
+    );
+    assert!(prom.contains("harmony_aswt_frames_int8_total 0"), "{prom}");
+    assert!(prom.contains("harmony_aswt_frames_fp16_total 0"), "{prom}");
+
+    state.net.shutdown().await;
+}
+
+#[tokio::test]
 async fn prompt_from_messages_sanitizes_roles_and_blocks_special_token_injection() {
     use compute_plane::HfJsonTokenizer;
     use std::collections::HashMap;

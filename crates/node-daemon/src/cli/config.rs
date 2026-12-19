@@ -4,7 +4,7 @@ use super::{
     listen_addr_is_local_or_private, CliArgs, CliCommand, LayerSpec, NodeMode, NodeRoleArg,
 };
 use crate::orchestrator::scanner::sanitize_secret_option;
-use protocol::{KvQuantMode, WireDType};
+use protocol::{KvQuantMode, WireDType, WireQuantMode, DEFAULT_WIRE_QUANT};
 use std::path::PathBuf;
 use tracing::warn;
 
@@ -19,6 +19,8 @@ pub struct Config {
     pub enable_quantization: bool,
     pub wire_dtype: WireDType,
     pub wire_dtype_explicit: bool,
+    pub wire_quant_mode: WireQuantMode,
+    pub wire_quant_explicit: bool,
     pub udp_busy_poll_us: u32,
     pub quic_timeout_ms: u32,
     pub stage_timeout_secs: Option<u64>,
@@ -224,12 +226,17 @@ impl Config {
             && self.total_layers.is_none()
     }
 
-    /// Resolved wire dtype honoring `--wire-dtype`, `HARMONY_WIRE_DTYPE`, and legacy `--enable-quantization=false`.
+    /// Resolved wire dtype honoring `--wire-dtype`, `--wire-quant`, env vars, and legacy `--enable-quantization=false`.
     pub fn effective_wire_dtype(&self) -> WireDType {
-        if !self.enable_quantization && !self.wire_dtype_explicit {
+        if !self.enable_quantization && !self.wire_dtype_explicit && !self.wire_quant_explicit {
             WireDType::F32
-        } else {
+        } else if self.wire_dtype_explicit {
             self.wire_dtype
+        } else {
+            match self.wire_quant_mode {
+                WireQuantMode::Fp16 | WireQuantMode::Auto => WireDType::F16,
+                WireQuantMode::Int8 => WireDType::Int8PerToken,
+            }
         }
     }
 }
@@ -243,8 +250,10 @@ impl Default for Config {
             bootstrap_peers: Vec::new(),
             kv_quant: KvQuantMode::Auto,
             enable_quantization: true,
-            wire_dtype: WireDType::F16,
+            wire_dtype: DEFAULT_WIRE_QUANT.resolve(None, true).to_wire_dtype(),
             wire_dtype_explicit: false,
+            wire_quant_mode: DEFAULT_WIRE_QUANT,
+            wire_quant_explicit: false,
             udp_busy_poll_us: 50,
             quic_timeout_ms: 5000,
             stage_timeout_secs: None,
@@ -452,6 +461,23 @@ impl From<CliArgs> for Config {
                 })
                 .unwrap_or_default()
         };
+        let (wire_quant_mode, wire_quant_explicit) = if let Some(mode) = a.wire_quant {
+            (mode, true)
+        } else if let Some(raw_wq) = std::env::var("HARMONY_WIRE_QUANT")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            match raw_wq.parse::<WireQuantMode>() {
+                Ok(mode) => (mode, true),
+                Err(err) => {
+                    warn!(error = %err, "ignoring invalid HARMONY_WIRE_QUANT env value; falling back to default");
+                    (DEFAULT_WIRE_QUANT, false)
+                }
+            }
+        } else {
+            (DEFAULT_WIRE_QUANT, false)
+        };
         let (wire_dtype, wire_dtype_explicit) = if let Some(arg) = a.wire_dtype {
             (WireDType::from(arg), true)
         } else if let Some(env_wd) = std::env::var("HARMONY_WIRE_DTYPE")
@@ -461,10 +487,19 @@ impl From<CliArgs> for Config {
             .and_then(|v| v.parse::<WireDType>().ok())
         {
             (env_wd, true)
-        } else if !a.enable_quantization {
+        } else if !a.enable_quantization && !wire_quant_explicit {
             (WireDType::F32, false)
+        } else if wire_quant_explicit {
+            let wd = match wire_quant_mode {
+                WireQuantMode::Fp16 | WireQuantMode::Auto => WireDType::F16,
+                WireQuantMode::Int8 => WireDType::Int8PerToken,
+            };
+            (wd, false)
         } else {
-            (WireDType::F16, false)
+            (
+                DEFAULT_WIRE_QUANT.resolve(None, true).to_wire_dtype(),
+                false,
+            )
         };
         let udp_busy_poll_us = a
             .udp_busy_poll_us
@@ -525,6 +560,8 @@ impl From<CliArgs> for Config {
             enable_quantization: a.enable_quantization,
             wire_dtype,
             wire_dtype_explicit,
+            wire_quant_mode,
+            wire_quant_explicit,
             udp_busy_poll_us,
             quic_timeout_ms: a.quic_timeout_ms,
             stage_timeout_secs: a.stage_timeout_secs.or_else(|| {

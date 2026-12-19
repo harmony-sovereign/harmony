@@ -12,7 +12,7 @@ pub use config::Config;
 use crate::orchestrator::model_catalog::WorkloadKind;
 use crate::orchestrator::scanner::ResourcePreset;
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
-use protocol::{KvQuantMode, NodeRole, WireDType};
+use protocol::{KvQuantMode, NodeRole, WireDType, WireQuantMode};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
@@ -291,6 +291,10 @@ pub struct CliArgs {
     /// Wire activation dtype (`f16`, `bf16`, `int8`, `f32`; also `HARMONY_WIRE_DTYPE`, default: `f16`).
     #[arg(long, value_enum, value_name = "DTYPE", global = true)]
     pub wire_dtype: Option<WireDTypeArg>,
+
+    /// Wire activation quantization policy (`fp16`, `int8`, `auto`; also `HARMONY_WIRE_QUANT`, default: `fp16`).
+    #[arg(long, value_name = "MODE", global = true)]
+    pub wire_quant: Option<WireQuantMode>,
 
     /// Linux `SO_BUSY_POLL` UDP socket polling hint in microseconds (`0` disables; also `HARMONY_UDP_BUSY_POLL_US`).
     #[arg(long, value_name = "US", global = true)]
