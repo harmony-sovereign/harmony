@@ -1,0 +1,130 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../k8s
+
+images:
+  - name: ghcr.io/harmony-sovereign/harmony
+    newName: localhost/harmony
+    newTag: "0e34141-tls"
+
+generatorOptions:
+  disableNameSuffixHash: true
+
+configMapGenerator:
+  - name: harmony-allowed-peers
+    behavior: replace
+    files:
+      - allowed-peers.txt=allowed-peers.txt
+
+patches:
+  # Prevent secret.example.yaml from overwriting your real Secret
+  - target:
+      version: v1
+      kind: Secret
+      name: harmony-cluster
+    patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: harmony-cluster
+
+  # Drop podSelector NetworkPolicies (hostNetwork + external LAN desktop)
+  - target:
+      group: networking.k8s.io
+      version: v1
+      kind: NetworkPolicy
+      name: harmony-worker-quic-ingress
+    patch: |-
+      $patch: delete
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: harmony-worker-quic-ingress
+  - target:
+      group: networking.k8s.io
+      version: v1
+      kind: NetworkPolicy
+      name: harmony-gateway-ingress
+    patch: |-
+      $patch: delete
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: harmony-gateway-ingress
+
+  # Gateway pinned to Lenovo only (HTTP :8787 + QUIC UDP :7777)
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: harmony-gateway
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: harmony-gateway
+      spec:
+        template:
+          spec:
+            hostNetwork: true
+            dnsPolicy: ClusterFirstWithHostNet
+            nodeSelector:
+              kubernetes.io/hostname: lenovo-k8s-m1
+            containers:
+              - name: gateway
+                env:
+                  - name: HARMONY_WIRE_QUANT
+                    value: "fp16"
+                resources:
+                  requests:
+                    cpu: "500m"
+                    memory: "1Gi"
+                  limits:
+                    cpu: "4"
+                    memory: "14Gi"
+
+  # Worker pinned to Dell OptiPlex (QUIC UDP :7777)
+  - target:
+      group: apps
+      version: v1
+      kind: StatefulSet
+      name: harmony-worker
+    patch: |-
+      apiVersion: apps/v1
+      kind: StatefulSet
+      metadata:
+        name: harmony-worker
+      spec:
+        replicas: 1
+        template:
+          spec:
+            hostNetwork: true
+            dnsPolicy: ClusterFirstWithHostNet
+            nodeSelector:
+              kubernetes.io/hostname: optiplex-worker-1
+            containers:
+              - name: worker
+                env:
+                  - name: HARMONY_WIRE_QUANT
+                    value: "fp16"
+                resources:
+                  requests:
+                    cpu: "1"
+                    memory: "2Gi"
+                  limits:
+                    cpu: "4"
+                    memory: "14Gi"
+
+  # Shrink model-cache PVC from 100Gi to 30Gi before first creation on the Dell
+  - target:
+      group: apps
+      version: v1
+      kind: StatefulSet
+      name: harmony-worker
+    patch: |-
+      - op: replace
+        path: /spec/volumeClaimTemplates/0/spec/resources/requests/storage
+        value: 30Gi

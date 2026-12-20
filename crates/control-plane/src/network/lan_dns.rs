@@ -477,6 +477,7 @@ impl ControlPlaneNetwork {
         while let Some(done) = joins.join_next().await {
             match done {
                 Ok(Ok(Some((addr, peer)))) => {
+                    lock(&self.dns_dial_attempts).insert(addr, Instant::now());
                     lock(&self.bootstrap_addrs).insert(peer.clone(), addr);
                     {
                         let mut known = lock(&self.bootstrap);
@@ -648,6 +649,9 @@ impl ControlPlaneNetwork {
             tokio::select! {
                 _ = ticker.tick() => {}
                 _ = shutdown.changed() => return,
+            }
+            if net.local_register().is_none() {
+                continue;
             }
 
             let mut candidates = HashSet::new();

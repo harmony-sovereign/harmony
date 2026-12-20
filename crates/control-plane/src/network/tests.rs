@@ -1763,3 +1763,110 @@ async fn security_audit_logs_emit_structured_events_for_admission_denial_and_qua
 
     net.shutdown().await;
 }
+
+#[tokio::test]
+async fn gateway_absorbs_warming_worker_and_recovers_across_persistent_id_restarts() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let worker_id_dir = std::env::temp_dir().join(format!(
+        "harmony-worker-restart-{}-{stamp}",
+        std::process::id()
+    ));
+
+    let admission = AdmissionConfig {
+        secret_key: [42u8; 32],
+        max_clock_skew: Duration::from_secs(30),
+    };
+
+    let mut gw_cfg = fast_cfg();
+    gw_cfg.plan = LayerPlan {
+        total_layers: 28,
+        ..LayerPlan::default()
+    };
+    gw_cfg.role = NodeRole::ClientEdge;
+    gw_cfg.admission = Some(admission.clone());
+    gw_cfg.allowlist = Some(AllowlistConfig {
+        peers: HashSet::new(),
+        file_path: None,
+        reload_interval: Duration::from_secs(60),
+    });
+    let gateway = start_with(gw_cfg).await;
+
+    let mut wk_cfg = fast_cfg();
+    wk_cfg.plan = LayerPlan {
+        total_layers: 28,
+        ..LayerPlan::default()
+    };
+    wk_cfg.role = NodeRole::ComputeWorker;
+    wk_cfg.admission = Some(admission.clone());
+    wk_cfg.transport.identity_dir = Some(worker_id_dir.clone());
+    wk_cfg.allowlist = Some(AllowlistConfig {
+        peers: HashSet::new(),
+        file_path: None,
+        reload_interval: Duration::from_secs(60),
+    });
+    let mut worker = start_with(wk_cfg.clone()).await;
+
+    let gateway_id = gateway.local_peer_id().clone();
+    let worker_id = worker.local_peer_id().clone();
+    let allowed = HashSet::from([gateway_id.clone(), worker_id.clone()]);
+    gateway.registry().set_allowed_peers(Some(allowed.clone()));
+    worker.registry().set_allowed_peers(Some(allowed.clone()));
+
+    // Phase 1 (Warmup): gateway connects & registers while worker.local_record() is None.
+    gateway
+        .connect_bootstrap(&seed_addr(&worker))
+        .await
+        .unwrap();
+    let mut gw_cap = capability(&gateway_id, LayerRange { start: 0, end: 0 });
+    gw_cap.total_layers = Some(28);
+    gateway.set_local_capability(gw_cap);
+    gateway.register_with_bootstrap().await.unwrap();
+
+    assert!(worker.local_record().is_none());
+    assert_eq!(gateway.mesh_peers().len(), 1);
+    assert!(gateway.registry().registered().is_empty());
+
+    // Phase 2 (Weights ready): worker publishes capability; gateway heartbeat absorbs it.
+    let mut wk_cap = capability(&worker_id, LayerRange { start: 0, end: 28 });
+    wk_cap.total_layers = Some(28);
+    worker.set_local_capability(wk_cap.clone());
+    worker.enable_local_hosting().unwrap();
+
+    wait_until("gateway absorbs warming worker", || {
+        gateway.registry().contains(&worker_id) && gateway.route(28).is_ok()
+    })
+    .await;
+
+    // Phase 3 (Two worker restarts with persistent PeerId).
+    for _ in 0..2 {
+        let worker_addr = worker.local_addr().unwrap();
+        worker.shutdown().await;
+        drop(worker);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut restarted_cfg = wk_cfg.clone();
+        restarted_cfg.listen_addr = worker_addr;
+        worker = start_with(restarted_cfg).await;
+        assert_eq!(worker.local_peer_id(), &worker_id);
+        worker.registry().set_allowed_peers(Some(allowed.clone()));
+
+        let mut restarted_cap = wk_cap.clone();
+        restarted_cap.listen_addr = worker.local_addr().unwrap().to_string();
+        worker.set_local_capability(restarted_cap);
+        worker.enable_local_hosting().unwrap();
+
+        wait_until("gateway re-dials and re-registers restarted worker", || {
+            gateway.transport().is_connected(&worker_id)
+                && gateway.registry().contains(&worker_id)
+                && gateway.route(28).is_ok()
+        })
+        .await;
+    }
+
+    worker.shutdown().await;
+    gateway.shutdown().await;
+    let _ = std::fs::remove_dir_all(worker_id_dir);
+}

@@ -876,3 +876,167 @@ async fn test_aswt_wire_telemetry_counters() {
     client.shutdown().await;
     server.shutdown().await;
 }
+
+#[derive(Default)]
+struct TransportAuditVisitor {
+    event: Option<String>,
+    reason: Option<String>,
+    error: Option<String>,
+}
+
+impl tracing::field::Visit for TransportAuditVisitor {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        match field.name() {
+            "event" => self.event = Some(value.to_string()),
+            "reason" => self.reason = Some(value.to_string()),
+            "error" => self.error = Some(value.to_string()),
+            _ => {}
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let rendered = format!("{value:?}").trim_matches('"').to_string();
+        match field.name() {
+            "event" => self.event = Some(rendered),
+            "reason" => self.reason = Some(rendered),
+            "error" => self.error = Some(rendered),
+            _ => {}
+        }
+    }
+}
+
+type TransportAuditEvents = Arc<Mutex<Vec<(String, Option<String>, Option<String>)>>>;
+
+#[derive(Clone, Default)]
+struct TransportAuditCapture {
+    events: TransportAuditEvents,
+}
+
+impl tracing::Subscriber for TransportAuditCapture {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "harmony::security_audit"
+    }
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if event.metadata().target() != "harmony::security_audit" {
+            return;
+        }
+        let mut visitor = TransportAuditVisitor::default();
+        event.record(&mut visitor);
+        if let Some(ev) = visitor.event {
+            lock(&self.events).push((ev, visitor.reason, visitor.error));
+        }
+    }
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn pre_admission_rejected_frame_logs_underlying_transport_error() {
+    let capture = TransportAuditCapture::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+
+    let gate: AdmissionGate = Arc::new(|_| false);
+    let server = QuicTransport::bind_with_admission_and_acl(
+        loopback(),
+        TransportConfig::default(),
+        Arc::new(Echo),
+        Some(gate),
+        None,
+    )
+    .unwrap();
+    let client = node(TransportConfig::default());
+    let peer = client
+        .connect(server.local_addr().unwrap(), None)
+        .await
+        .unwrap();
+
+    let err = client
+        .request(&peer, &Message::Ack(Ack))
+        .await
+        .expect_err("disallowed pre-admission frame must be rejected");
+    assert!(matches!(err, TransportError::Io(_)), "unexpected err: {err}");
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let recorded = lock(&capture.events).clone();
+    assert!(
+        recorded.iter().any(|(ev, reason, err)| {
+            ev == "peer_admission_denied"
+                && reason.as_deref() == Some("pre-admission frame rejected")
+                && err.as_deref().is_some_and(|e| {
+                    e.contains("message type tag 21 rejected before cluster admission")
+                })
+        }),
+        "expected peer_admission_denied with underlying transport error, got: {recorded:?}"
+    );
+
+    client.shutdown().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn superseded_unadmitted_connection_with_idle_ping_stream_does_not_emit_admission_denied() {
+    let capture = TransportAuditCapture::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+
+    let gate: AdmissionGate = Arc::new(|_| false);
+    let server = QuicTransport::bind_with_admission_and_acl(
+        loopback(),
+        TransportConfig::default(),
+        Arc::new(Echo),
+        Some(gate),
+        None,
+    )
+    .unwrap();
+    let server_addr = server.local_addr().unwrap();
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let id_dir = std::env::temp_dir().join(format!(
+        "harmony-transport-superseded-{}-{stamp}",
+        std::process::id()
+    ));
+    let client_cfg = TransportConfig {
+        identity_dir: Some(id_dir.clone()),
+        ..TransportConfig::default()
+    };
+
+    let client1 = node(client_cfg.clone());
+    let peer1 = client1.connect(server_addr, None).await.unwrap();
+    let pong = client1
+        .request(&peer1, &Message::Ping(Ping { nonce: 1 }))
+        .await
+        .unwrap();
+    assert_eq!(pong, Message::Pong(Pong { nonce: 1 }));
+
+    let client2 = node(client_cfg);
+    let peer2 = client2.connect(server_addr, None).await.unwrap();
+    let pong2 = client2
+        .request(&peer2, &Message::Ping(Ping { nonce: 2 }))
+        .await
+        .unwrap();
+    assert_eq!(pong2, Message::Pong(Pong { nonce: 2 }));
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let denied: Vec<_> = lock(&capture.events)
+        .iter()
+        .filter(|(ev, _, _)| ev == "peer_admission_denied")
+        .cloned()
+        .collect();
+    assert!(
+        denied.is_empty(),
+        "superseding an unadmitted connection with an idle ping stream must not emit peer_admission_denied: {denied:?}"
+    );
+
+    client1.shutdown().await;
+    client2.shutdown().await;
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(id_dir);
+}
+

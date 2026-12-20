@@ -357,16 +357,33 @@ impl Shared {
         self.admission_gate.as_ref().is_none_or(|gate| gate(peer))
     }
 
-    fn close_rejected_connection(&self, peer: &str, conn: &quinn::Connection, reason: &[u8]) {
+    fn close_rejected_connection(
+        &self,
+        peer: &str,
+        conn: &quinn::Connection,
+        reason: &[u8],
+        error: Option<&TransportError>,
+    ) {
         let reason_text = String::from_utf8_lossy(reason);
-        warn!(
-            target: "harmony::security_audit",
-            event = "peer_admission_denied",
-            peer_or_ip = %short(peer),
-            local = %short(&self.local_id),
-            reason = %reason_text,
-            "closing rejected pre-admission connection"
-        );
+        match error {
+            Some(err) => warn!(
+                target: "harmony::security_audit",
+                event = "peer_admission_denied",
+                peer_or_ip = %short(peer),
+                local = %short(&self.local_id),
+                reason = %reason_text,
+                error = %err,
+                "closing rejected pre-admission connection"
+            ),
+            None => warn!(
+                target: "harmony::security_audit",
+                event = "peer_admission_denied",
+                peer_or_ip = %short(peer),
+                local = %short(&self.local_id),
+                reason = %reason_text,
+                "closing rejected pre-admission connection"
+            ),
+        }
         conn.close(1u32.into(), reason);
         let mut pool = lock(&self.pool);
         if pool
@@ -429,9 +446,17 @@ impl Shared {
                 }
                 Ok(Err(e)) => {
                     if !self.is_peer_admitted(peer) {
+                        if matches!(e, TransportError::Io(_)) && conn.close_reason().is_some() {
+                            return Err(e);
+                        }
                         let _ = recv.stop(1u32.into());
                         let _ = send.reset(1u32.into());
-                        self.close_rejected_connection(peer, conn, b"pre-admission frame rejected");
+                        self.close_rejected_connection(
+                            peer,
+                            conn,
+                            b"pre-admission frame rejected",
+                            Some(&e),
+                        );
                     }
                     return Err(e);
                 }
@@ -444,6 +469,7 @@ impl Shared {
                             peer,
                             conn,
                             b"pre-admission stream timed out",
+                            None,
                         );
                         return Err(TransportError::Timeout {
                             op: "pre-admission request",
@@ -458,12 +484,18 @@ impl Shared {
                         }
                         Err(e) => {
                             if !self.is_peer_admitted(peer) {
+                                if matches!(e, TransportError::Io(_))
+                                    && conn.close_reason().is_some()
+                                {
+                                    return Err(e);
+                                }
                                 let _ = recv.stop(1u32.into());
                                 let _ = send.reset(1u32.into());
                                 self.close_rejected_connection(
                                     peer,
                                     conn,
                                     b"pre-admission frame rejected",
+                                    Some(&e),
                                 );
                             }
                             return Err(e);
@@ -917,6 +949,14 @@ impl QuicTransport {
         lock(&self.shared.pool)
             .get(peer)
             .is_some_and(|l| l.conn.close_reason().is_none())
+    }
+
+    /// Stable QUIC connection ID for the live pooled connection to `peer`, if any.
+    pub(crate) fn connection_stable_id(&self, peer: &str) -> Option<usize> {
+        lock(&self.shared.pool)
+            .get(peer)
+            .filter(|l| l.conn.close_reason().is_none())
+            .map(|l| l.conn.stable_id())
     }
 
     /// Drop the pooled connection to `peer`, if any.

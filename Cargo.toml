@@ -35,7 +35,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 rcgen = "0.13"
 sha2 = "0.10"
 sysinfo = { version = "0.33", default-features = false, features = ["system", "disk"] }
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 # axum: lightweight HTTP API server for the OpenAI-compatible /v1 endpoints and SSE streaming.
 axum = { version = "0.8", default-features = false, features = ["json", "http1", "tokio"] }
 # tokio-stream: async stream adapters used to emit SSE chunks.

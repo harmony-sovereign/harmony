@@ -200,6 +200,8 @@ pub struct ControlPlaneNetwork {
     bootstrap_addrs: Mutex<HashMap<PeerId, SocketAddr>>,
     /// Every peer we have registered with (seeds and gossip-discovered).
     mesh: Mutex<HashSet<PeerId>>,
+    /// Connection `stable_id` on which `register_with` last succeeded for each peer.
+    mesh_conn_ids: Mutex<HashMap<PeerId, usize>>,
     dial_attempts: Mutex<HashMap<PeerId, Instant>>,
     dns_dial_attempts: Mutex<HashMap<SocketAddr, Instant>>,
     dns_connected_addrs: Mutex<HashMap<SocketAddr, PeerId>>,
@@ -316,6 +318,7 @@ impl ControlPlaneNetwork {
             bootstrap: Mutex::new(Vec::new()),
             bootstrap_addrs: Mutex::new(HashMap::new()),
             mesh: Mutex::new(HashSet::new()),
+            mesh_conn_ids: Mutex::new(HashMap::new()),
             dial_attempts: Mutex::new(HashMap::new()),
             dns_dial_attempts: Mutex::new(HashMap::new()),
             dns_connected_addrs: Mutex::new(HashMap::new()),
@@ -672,6 +675,9 @@ impl ControlPlaneNetwork {
                 }
                 self.mark_peer_admitted(peer);
                 lock(&self.mesh).insert(peer.to_string());
+                if let Some(cid) = self.transport.connection_stable_id(peer) {
+                    lock(&self.mesh_conn_ids).insert(peer.to_string(), cid);
+                }
                 debug!(peer = %short(peer), known_peers = ack.peers.len(), "registered");
                 self.absorb(peer, ack);
                 Ok(())
@@ -828,7 +834,10 @@ impl ControlPlaneNetwork {
                 });
                 continue;
             }
-            let Some(addr) = dialable_addr(&record.capability.listen_addr) else {
+            let Some(addr) = dialable_addr(&record.capability.listen_addr)
+                .or_else(|| self.transport.remote_addr(&id))
+                .or_else(|| lock(&self.bootstrap_addrs).get(&id).copied())
+            else {
                 continue;
             };
             if started >= MAX_DIALS_PER_SYNC || lock(&self.mesh).len() + started >= MAX_MESH_PEERS {
@@ -1037,6 +1046,7 @@ impl ControlPlaneNetwork {
         self.revoke_peer_admission(peer);
         self.registry.remove(peer);
         lock(&self.mesh).remove(peer);
+        lock(&self.mesh_conn_ids).remove(peer);
         self.transport.disconnect(peer);
     }
 

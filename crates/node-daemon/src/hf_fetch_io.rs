@@ -41,21 +41,7 @@ pub(crate) fn is_allowed_hf_redirect_url(url: &reqwest::Url) -> bool {
 
 pub(crate) fn build_hf_client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= 10 {
-                return attempt.error("too many Hugging Face redirects");
-            }
-            if is_allowed_hf_redirect_url(attempt.url()) {
-                attempt.follow()
-            } else {
-                let msg = format!(
-                    "blocked Hugging Face redirect to disallowed target {}://{}",
-                    attempt.url().scheme(),
-                    attempt.url().host_str().unwrap_or("<unknown>")
-                );
-                attempt.error(msg)
-            }
-        }))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("building Hugging Face HTTP client")
 }
@@ -264,9 +250,21 @@ pub(super) fn hf_url(base: &str, repo_id: &str, revision: Option<&str>, rel_path
     )
 }
 
-pub(super) fn extract_header_sha256(headers: &reqwest::header::HeaderMap) -> Option<String> {
-    for header_name in ["x-linked-etag", "x-checksum-sha256", "etag"] {
-        let Some(raw_val) = headers.get(header_name).and_then(|v| v.to_str().ok()) else {
+const MAX_HF_REDIRECTS: usize = 10;
+const PROGRESS_MIN_BYTES: u64 = 16 * 1024 * 1024;
+const PROGRESS_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+pub(super) fn extract_header_sha256(
+    headers: &reqwest::header::HeaderMap,
+    allow_generic_etag: bool,
+) -> Option<String> {
+    let candidates: &[&str] = if allow_generic_etag {
+        &["x-linked-etag", "x-checksum-sha256", "etag"]
+    } else {
+        &["x-linked-etag", "x-checksum-sha256"]
+    };
+    for header_name in candidates {
+        let Some(raw_val) = headers.get(*header_name).and_then(|v| v.to_str().ok()) else {
             continue;
         };
         let cleaned = raw_val
@@ -280,6 +278,56 @@ pub(super) fn extract_header_sha256(headers: &reqwest::header::HeaderMap) -> Opt
         }
     }
     None
+}
+
+async fn send_hf_get_following_redirects(
+    client: &reqwest::Client,
+    initial_url: &str,
+) -> Result<(reqwest::Response, usize, Option<String>)> {
+    let mut current_url =
+        reqwest::Url::parse(initial_url).with_context(|| format!("parsing {initial_url}"))?;
+    let mut hops = 0usize;
+    let mut redirect_sha: Option<String> = None;
+
+    loop {
+        let resp = client
+            .get(current_url.clone())
+            .send()
+            .await
+            .with_context(|| format!("requesting {initial_url}"))?;
+        match resp.status().as_u16() {
+            301 | 302 | 303 | 307 | 308 => {
+                if hops >= MAX_HF_REDIRECTS {
+                    bail!(
+                        "too many Hugging Face redirects (max {MAX_HF_REDIRECTS}) for {initial_url}"
+                    );
+                }
+                if redirect_sha.is_none() {
+                    redirect_sha = extract_header_sha256(resp.headers(), false);
+                }
+                let loc_str = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| {
+                        anyhow!("Hugging Face redirect missing Location header for {initial_url}")
+                    })?;
+                let next_url = current_url.join(loc_str).with_context(|| {
+                    format!("resolving Hugging Face redirect location for {initial_url}")
+                })?;
+                if !is_allowed_hf_redirect_url(&next_url) {
+                    bail!(
+                        "blocked Hugging Face redirect to disallowed target {}://{}",
+                        next_url.scheme(),
+                        next_url.host_str().unwrap_or("<unknown>")
+                    );
+                }
+                hops += 1;
+                current_url = next_url;
+            }
+            _ => return Ok((resp, hops, redirect_sha)),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -338,11 +386,7 @@ pub(super) async fn download_if_missing_with_options(
     };
 
     let url = hf_url(base_url, repo_id, revision, rel_path);
-    let mut response = client
-        .get(&url)
-        .send()
-        .await
-        .with_context(|| format!("requesting {url}"))?;
+    let (mut response, hops, redirect_sha) = send_hf_get_following_redirects(client, &url).await?;
 
     if response.status() == reqwest::StatusCode::NOT_FOUND && optional {
         return Ok(false);
@@ -352,7 +396,7 @@ pub(super) async fn download_if_missing_with_options(
     }
 
     let manifest_sha = manifest.and_then(|m| m.get(rel_path)).cloned();
-    let header_sha = extract_header_sha256(response.headers());
+    let header_sha = redirect_sha.or_else(|| extract_header_sha256(response.headers(), hops == 0));
     let expected_sha = match (manifest_sha, header_sha) {
         (Some(m), Some(h)) => {
             if m != h {
@@ -413,6 +457,11 @@ async fn stream_verified_to_part(
         .with_context(|| format!("creating {}", part.display()))?;
     let mut writer = BufWriter::new(file);
     let mut hasher = Sha256::new();
+    let total_bytes = response.content_length();
+    let mut downloaded_bytes: u64 = 0;
+    let started = std::time::Instant::now();
+    let mut last_log = started;
+    let mut last_pct_bucket: u64 = 0;
 
     let stream_res: Result<()> = async {
         while let Some(chunk) = response
@@ -425,6 +474,31 @@ async fn stream_verified_to_part(
                 .write_all(&chunk)
                 .await
                 .with_context(|| format!("writing {}", part.display()))?;
+            downloaded_bytes = downloaded_bytes.saturating_add(chunk.len() as u64);
+            if let Some(total) = total_bytes.filter(|&t| t >= PROGRESS_MIN_BYTES) {
+                let pct = (downloaded_bytes.saturating_mul(100)) / total;
+                let pct_bucket = pct.min(100) / 10;
+                if pct_bucket > last_pct_bucket || last_log.elapsed() >= PROGRESS_LOG_INTERVAL {
+                    last_pct_bucket = pct_bucket;
+                    last_log = std::time::Instant::now();
+                    tracing::info!(
+                        artifact = %rel_path,
+                        downloaded_mb = downloaded_bytes / (1024 * 1024),
+                        total_mb = total / (1024 * 1024),
+                        progress_pct = pct,
+                        elapsed_secs = started.elapsed().as_secs(),
+                        "downloading Hugging Face artifact"
+                    );
+                }
+            } else if last_log.elapsed() >= PROGRESS_LOG_INTERVAL {
+                last_log = std::time::Instant::now();
+                tracing::info!(
+                    artifact = %rel_path,
+                    downloaded_mb = downloaded_bytes / (1024 * 1024),
+                    elapsed_secs = started.elapsed().as_secs(),
+                    "downloading Hugging Face artifact"
+                );
+            }
         }
         writer
             .flush()
