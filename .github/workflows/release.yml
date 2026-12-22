@@ -73,7 +73,8 @@ jobs:
         with:
           cuda: "12.6.0"
           method: 'network'
-          sub-packages: '["nvcc", "cudart-dev", "cuobjdump"]'
+          # nvrtc-dev is required at link time for -lnvrtc emitted by cudarc/candle-core (--as-needed drops unused runtime refs).
+          sub-packages: '["nvcc", "cudart-dev", "cuobjdump", "nvrtc-dev"]'
           non-cuda-sub-packages: '["libcublas-dev", "libcurand-dev"]'
           log-file-suffix: ${{ matrix.artifact }}.txt
       - uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
