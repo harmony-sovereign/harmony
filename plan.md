@@ -611,7 +611,7 @@ Status Legend: `[ ]` Not started · `[~]` In progress · `[x]` Complete · `[!]`
 ### PR 2 / Track E (P1, Ships After PR 1 Merges) — Native Multi-GPU Worker Supervision in `harmony contribute`
 
 #### Task `E.1` — PCI-Ordered GPU Discovery Adapter & `CandleDevicePreference::CudaOrdinal`
-- **Status:** `[ ]`
+- **Status:** `[x]`
 - **Allowed Files:**
   - `crates/compute-plane/src/candle_backend/mod.rs`
   - `crates/compute-plane/src/candle_backend/tests.rs`
@@ -645,7 +645,7 @@ Status Legend: `[ ]` Not started · `[~]` In progress · `[x]` Complete · `[!]`
   - Existing 3-column `parse_nvidia_smi` callers and unit tests in `profiler_tests.rs` MUST remain unbroken.
 
 #### Task `E.2` — Compute Capability Gate (`HARMONY_CUDA_MIN_CC`) With Actionable `WARN` Skip
-- **Status:** `[ ]`
+- **Status:** `[x]`
 - **Allowed Files:**
   - `crates/node-daemon/src/supervisor/gpu_discovery.rs`
   - `crates/node-daemon/src/supervisor/tests.rs`
@@ -668,7 +668,7 @@ Status Legend: `[ ]` Not started · `[~]` In progress · `[x]` Complete · `[!]`
   - Confirm `sm_61` + `sm_75` both pass when `HARMONY_CUDA_MIN_CC == Some(61)`.
 
 #### Task `E.3` — Pure VRAM-Weighted Layer Partitioner With Configurable WDDM/OS Headroom
-- **Status:** `[ ]`
+- **Status:** `[x]`
 - **Allowed Files:**
   - `crates/node-daemon/src/supervisor/partitioner.rs` *(new)*
   - `crates/node-daemon/src/supervisor/mod.rs`
@@ -694,7 +694,7 @@ Status Legend: `[ ]` Not started · `[~]` In progress · `[x]` Complete · `[!]`
   - Assert invariant `slices[i].end == slices[i+1].start` and union equals requested span whenever an explicit `--layers` range is partitioned.
 
 #### Task `E.4` — Dynamic / Ephemeral Free UDP Port Allocator (Avoiding `os error 10048`)
-- **Status:** `[ ]`
+- **Status:** `[x]`
 - **Allowed Files:**
   - `crates/node-daemon/src/supervisor/port_alloc.rs` *(new)*
   - `crates/node-daemon/src/supervisor/mod.rs`
@@ -716,7 +716,7 @@ Status Legend: `[ ]` Not started · `[~]` In progress · `[x]` Complete · `[!]`
   - Preserve IPv4 vs IPv6 bind family (`0.0.0.0` vs `[::]` vs explicit NIC IP `192.168.0.179`).
 
 #### Task `E.5` — Child-Process Supervisor Lifecycle, Isolated `gpu-<N>/` State, `Ctrl+C`, and Crash Backoff
-- **Status:** `[ ]`
+- **Status:** `[x]`
 - **Allowed Files:**
   - `crates/node-daemon/src/supervisor/process.rs` *(new)*
   - `crates/node-daemon/src/supervisor/mod.rs`

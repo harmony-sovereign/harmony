@@ -19,6 +19,7 @@ pub mod rag;
 pub mod rebalance_handler;
 pub mod rlm_dispatch;
 pub mod rlm_planner;
+pub mod supervisor;
 
 pub use cli::{Config, NodeMode};
 pub use orchestrator::{discover_local_runtimes, Orchestrator};

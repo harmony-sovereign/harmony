@@ -1401,3 +1401,44 @@ fn test_cli_mtu_upper_bound_accepts_9000_jumbo() {
     std::env::remove_var("HARMONY_MTU_UPPER_BOUND");
     assert_eq!(cli_override.mtu_upper_bound, 1452);
 }
+
+#[test]
+fn test_multi_gpu_cli_flags_and_env_parsing() {
+    let _env = EnvGuard::acquire();
+    std::env::remove_var("HARMONY_GPU_INDEX");
+    std::env::remove_var("HARMONY_NO_MULTI_GPU");
+    std::env::remove_var("HARMONY_VRAM_HEADROOM_MB");
+
+    let defaults: Config = parse(&["contribute"]).unwrap().into();
+    assert_eq!(defaults.gpu_index, None);
+    assert!(!defaults.no_multi_gpu);
+    assert_eq!(defaults.vram_headroom_mb, None);
+    assert!(!defaults.supervisor_child);
+
+    let explicit: Config = parse(&[
+        "--gpu-index",
+        "0,1",
+        "--no-multi-gpu",
+        "--vram-headroom-mb",
+        "1024",
+        "--supervisor-child",
+        "contribute",
+    ])
+    .unwrap()
+    .into();
+    assert_eq!(explicit.gpu_index, Some(vec![0, 1]));
+    assert!(explicit.no_multi_gpu);
+    assert_eq!(explicit.vram_headroom_mb, Some(1024));
+    assert!(explicit.supervisor_child);
+
+    std::env::set_var("HARMONY_GPU_INDEX", "1");
+    std::env::set_var("HARMONY_NO_MULTI_GPU", "1");
+    std::env::set_var("HARMONY_VRAM_HEADROOM_MB", "768");
+    let from_env: Config = parse(&["contribute"]).unwrap().into();
+    std::env::remove_var("HARMONY_GPU_INDEX");
+    std::env::remove_var("HARMONY_NO_MULTI_GPU");
+    std::env::remove_var("HARMONY_VRAM_HEADROOM_MB");
+    assert_eq!(from_env.gpu_index, Some(vec![1]));
+    assert!(from_env.no_multi_gpu);
+    assert_eq!(from_env.vram_headroom_mb, Some(768));
+}

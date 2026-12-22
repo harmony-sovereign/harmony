@@ -185,6 +185,31 @@ async fn detect_gpus(total_ram_mb: u32) -> Vec<GpuInfo> {
 }
 
 async fn detect_nvidia() -> Vec<GpuInfo> {
+    let provider = crate::supervisor::gpu_discovery::NvidiaSmiDiscoveryProvider;
+    let discovered = crate::supervisor::gpu_discovery::GpuDiscoveryProvider::discover_nvidia_gpus(
+        &provider,
+    )
+    .await;
+    if !discovered.is_empty() {
+        let cuda_visible = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+        let visible = crate::supervisor::gpu_discovery::filter_visible_gpus(
+            &discovered,
+            cuda_visible.as_deref(),
+            None,
+        )
+        .unwrap_or(discovered);
+        return visible
+            .into_iter()
+            .map(|g| GpuInfo {
+                vendor: GpuVendor::Nvidia,
+                name: g.name,
+                vram_total_mb: g.vram_total_mb,
+                vram_free_mb: g.vram_free_mb,
+                unified_memory: false,
+            })
+            .collect();
+    }
+
     let output = tokio::time::timeout(
         GPU_PROBE_TIMEOUT,
         tokio::process::Command::new("nvidia-smi")
