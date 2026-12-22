@@ -4,6 +4,9 @@ on:
   push:
     tags:
       - "v*"
+    # TEMPORARY dry-run trigger; remove before merging
+    branches:
+      - "feat/pr3-f2-cuda-release-packaging"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -65,18 +68,20 @@ jobs:
             cuda_archs: "61,75,86,89"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: Jimver/cuda-toolkit@95b5a29a2823ef87666dcd45ec236fc4f82498d0 # v0.2.22
+      - uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
         if: ${{ matrix.cuda == true && runner.os == 'Linux' }}
         with:
           cuda: "12.6.0"
           method: 'network'
-          sub-packages: '["nvcc", "cudart-dev", "nvrtc-dev"]'
+          sub-packages: '["nvcc", "cudart-dev", "cuobjdump"]'
           non-cuda-sub-packages: '["libcublas-dev", "libcurand-dev"]'
-      - uses: Jimver/cuda-toolkit@95b5a29a2823ef87666dcd45ec236fc4f82498d0 # v0.2.22
+          log-file-suffix: ${{ matrix.artifact }}.txt
+      - uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
         if: ${{ matrix.cuda == true && runner.os == 'Windows' }}
         with:
           cuda: "12.6.0"
           method: network
+          log-file-suffix: ${{ matrix.artifact }}.txt
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
@@ -104,7 +109,7 @@ jobs:
         shell: bash
         env:
           HARMONY_CUDA_ARCHS: ${{ matrix.cuda == true && matrix.cuda_archs || '' }}
-          RUSTFLAGS: ${{ (matrix.cuda == true && runner.os == 'Linux') && '-C link-arg=-Wl,-rpath,$ORIGIN' || '' }}
+          RUSTFLAGS: ${{ (matrix.cuda == true && runner.os == 'Linux') && '-C link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN' || '' }}
         run: |
           if [ -n "${{ matrix.features }}" ]; then
             cargo build --release --locked --target "${{ matrix.target }}" --bin harmony --features "${{ matrix.features }}"
@@ -134,6 +139,13 @@ jobs:
             echo "ERROR: missing expected forward-compatibility PTX (sm_89) in $BIN" >&2
             exit 1
           fi
+      - name: Generate CycloneDX SBOM via Syft
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
+        with:
+          file: target/${{ matrix.target }}/release/${{ matrix.bin_name }}
+          format: cyclonedx-json
+          output-file: dist-artifacts/${{ matrix.artifact }}.cdx.json
+          upload-artifact: false
       - name: Audit Windows runtime DLLs & package CUDA bundle
         if: ${{ matrix.cuda == true && runner.os == 'Windows' }}
         shell: pwsh
@@ -213,6 +225,10 @@ jobs:
         run: |
           set -euo pipefail
           BIN="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          readelf -d "$BIN" | grep -E 'RPATH|RUNPATH' | grep -q '\$ORIGIN' || {
+            echo "ERROR: expected \$ORIGIN RPATH/RUNPATH missing in $BIN" >&2
+            exit 1
+          }
           LDD_OUT="$(ldd "$BIN")"
           echo "$LDD_OUT"
           if echo "$LDD_OUT" | grep -q "not found"; then
@@ -220,13 +236,30 @@ jobs:
             exit 1
           fi
 
+          ALLOW_REGEX='^(libcudart\.so\.12|libcublas\.so\.12|libcublasLt\.so\.12|libcurand\.so\.10)$'
+          CUDA_REGEX='^lib(cudart|cublas|curand|nvrtc|cudnn|cufft|cusparse|cusolver).*\.so'
+          while read -r soname; do
+            [ -z "$soname" ] && continue
+            if [[ "$soname" =~ $CUDA_REGEX ]] && ! [[ "$soname" =~ $ALLOW_REGEX ]]; then
+              echo "ERROR: unexpected CUDA shared library dependency '$soname' in $BIN" >&2
+              exit 1
+            fi
+          done < <(echo "$LDD_OUT" | awk '{print $1}')
+
+          for req in libcudart.so.12 libcublas.so.12 libcurand.so.10; do
+            if ! echo "$LDD_OUT" | awk '{print $1}' | grep -qx "$req"; then
+              echo "ERROR: expected CUDA runtime library '$req' missing from ldd output" >&2
+              exit 1
+            fi
+          done
+
           STAGE="cuda-pkg"
           mkdir -p "$STAGE"
           cp "$BIN" "$STAGE/harmony"
           chmod +x "$STAGE/harmony"
 
           for pat in libcudart.so.12 libcublas.so.12 libcublasLt.so.12 libcurand.so.10; do
-            MATCH="$(echo "$LDD_OUT" | awk -v p="$pat" '$1 ~ "^"p {print $3; exit}')"
+            MATCH="$(echo "$LDD_OUT" | awk -v p="$pat" '$1 == p {print $3; exit}')"
             if [ -z "$MATCH" ]; then
               MATCH="$(find /usr/local/cuda /usr/lib/x86_64-linux-gnu -name "${pat}*" 2>/dev/null | head -n 1 || true)"
             fi
@@ -235,6 +268,37 @@ jobs:
               exit 1
             fi
             cp -L "$MATCH" "$STAGE/$pat"
+          done
+
+          STAGE_REAL="$(realpath "$STAGE")"
+          STAGE_LDD="$(env -u LD_LIBRARY_PATH ldd "$STAGE/harmony")"
+          echo "$STAGE_LDD"
+          if echo "$STAGE_LDD" | grep -q "not found"; then
+            echo "ERROR: unresolved shared library in staged binary ldd output" >&2
+            exit 1
+          fi
+          for pat in libcudart.so.12 libcublas.so.12 libcublasLt.so.12 libcurand.so.10; do
+            RESOLVED="$(echo "$STAGE_LDD" | awk -v p="$pat" '$1 == p {print $3; exit}')"
+            if [[ "$RESOLVED" != "$STAGE_REAL/$pat" ]]; then
+              echo "ERROR: staged $pat resolved to '$RESOLVED' instead of '$STAGE_REAL/$pat'" >&2
+              exit 1
+            fi
+          done
+
+          for pat in libcudart.so.12 libcublas.so.12 libcublasLt.so.12 libcurand.so.10; do
+            SUB_LDD="$(LD_LIBRARY_PATH="$STAGE" ldd "$STAGE/$pat")"
+            if echo "$SUB_LDD" | grep -q "not found"; then
+              echo "ERROR: unresolved transitive dependency in $pat" >&2
+              echo "$SUB_LDD" >&2
+              exit 1
+            fi
+            while read -r sub; do
+              [ -z "$sub" ] && continue
+              if [[ "$sub" =~ $CUDA_REGEX ]] && ! [[ "$sub" =~ $ALLOW_REGEX ]]; then
+                echo "ERROR: transitive CUDA library '$sub' required by '$pat' is missing from bundle allowlist" >&2
+                exit 1
+              fi
+            done < <(echo "$SUB_LDD" | awk '{print $1}')
           done
 
           cat <<'EOF' > "$STAGE/README.txt"
@@ -256,13 +320,6 @@ jobs:
 
           tar -C "$STAGE" -czf "dist-artifacts/${{ matrix.artifact }}" .
 
-      - name: Generate CycloneDX SBOM via Syft
-        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
-        with:
-          file: target/${{ matrix.target }}/release/${{ matrix.bin_name }}
-          format: cyclonedx-json
-          output-file: dist-artifacts/${{ matrix.artifact }}.cdx.json
-          upload-artifact: false
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: bin-${{ matrix.artifact }}
@@ -271,7 +328,7 @@ jobs:
   docker-multiarch:
     name: Multi-Arch GHCR Container Image
     needs: [ci-gate]
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run != true }}
+    if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -297,7 +354,7 @@ jobs:
   github-release:
     name: Publish GitHub Release + Checksums + Compose Bundle
     needs: [build-binaries, docker-multiarch]
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run != true }}
+    if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -346,7 +403,7 @@ jobs:
   publish-npm:
     name: Publish npm Packages (@harmony-sovereign/sdk, @harmony-sovereign/mcp-server)
     needs: [github-release]
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run != true }}
+    if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -375,7 +432,7 @@ jobs:
   publish-pypi:
       name: Publish PyPI Package (harmony-sovereign)
       needs: [github-release]
-      if: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run != true }}
+      if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false) }}
       runs-on: ubuntu-latest
       steps:
         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -397,7 +454,7 @@ jobs:
   publish-crates:
     name: Publish Permissive Crates (harmony-node)
     needs: [github-release]
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.dry_run != true }}
+    if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

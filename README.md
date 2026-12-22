@@ -59,7 +59,7 @@ grep '  harmony-linux-x86_64$' SHA256SUMS.txt | sha256sum -c - && \
 chmod +x ./harmony-linux-x86_64 && mv ./harmony-linux-x86_64 ./harmony && ./harmony --open
 ```
 
-> *NVIDIA CUDA builds (`harmony-windows-x86_64-cuda.exe`, `harmony-linux-x86_64-cuda`) and Linux ARM64 (`harmony-linux-arm64`) are also available on [GitHub Releases](https://github.com/harmony-sovereign/harmony/releases/latest), or build from source with `cargo build --release --bin harmony` (requires only Rust and a standard C linker for `ring` — no `cmake`, `libclang`, or CUDA toolkit needed).*
+> *NVIDIA CUDA all-in-one bundles (`harmony-x86_64-pc-windows-msvc-cuda12.zip`, `harmony-x86_64-unknown-linux-gnu-cuda12.tar.gz`) and Linux ARM64 (`harmony-linux-arm64`) are also available on [GitHub Releases](https://github.com/harmony-sovereign/harmony/releases/latest), or build from source with `cargo build --release --bin harmony` (requires only Rust and a standard C linker for `ring` — no `cmake`, `libclang`, or CUDA toolkit needed).*
 
 ### Step 2 — Complete the 3-Prompt Hardware Wizard
 
