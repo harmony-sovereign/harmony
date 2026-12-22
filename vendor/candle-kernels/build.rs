@@ -155,14 +155,14 @@ fn main() -> Result<()> {
         if target.contains("msvc") {
             is_target_msvc = true;
             let target_features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
-            let crt_flag = if target_features.split(',').any(|f| f == "crt-static") {
-                "/MT"
+            let xcompiler_crt_flag = if target_features.split(',').any(|f| f == "crt-static") {
+                "-Xcompiler=/MT"
             } else {
-                "/MD"
+                "-Xcompiler=/MD"
             };
             moe_builder = moe_builder
                 .arg("-D_USE_MATH_DEFINES")
-                .arg(format!("-Xcompiler={crt_flag}"));
+                .arg(xcompiler_crt_flag);
         }
     }
 
