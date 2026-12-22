@@ -1,18 +1,18 @@
 //! Hardware, local runtime, LAN/bootstrap mesh capacity scanner (`1` / `2` / `3+` replicas),
 //! workload-aware setup recommender, and atomic `node-profile.json` persistence.
 
-use super::advisor_commands::{AdvisorCommandPlan, build_advisor_command_plan};
+use super::advisor_commands::{build_advisor_command_plan, AdvisorCommandPlan};
 use super::model_catalog::{
-    BlueprintExecutionMode, ModelArchitecture, ModelBlueprint, WorkloadKind, builtin_model_catalog,
-    rank_blueprints_for_cluster,
+    builtin_model_catalog, rank_blueprints_for_cluster, BlueprintExecutionMode, ModelArchitecture,
+    ModelBlueprint, WorkloadKind,
 };
 use super::model_providers::{ProviderRegistry, TrustTier};
-use crate::profiler::{GpuVendor, ProbeOptions, detect as detect_hardware};
-use anyhow::{Context, Result, anyhow, bail};
+use crate::profiler::{detect as detect_hardware, GpuVendor, ProbeOptions};
+use anyhow::{anyhow, bail, Context, Result};
 use clap::ValueEnum;
 use compute_plane::RuntimeKind;
+use control_plane::network::{sweep_lan_beacons, AdmissionConfig};
 use control_plane::ControlPlaneNetwork;
-use control_plane::network::{AdmissionConfig, sweep_lan_beacons};
 use protocol::LayerRange;
 use serde::{Deserialize, Serialize};
 use std::io::ErrorKind;

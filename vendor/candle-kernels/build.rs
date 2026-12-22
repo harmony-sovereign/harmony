@@ -154,7 +154,15 @@ fn main() -> Result<()> {
     if let Ok(target) = std::env::var("TARGET") {
         if target.contains("msvc") {
             is_target_msvc = true;
-            moe_builder = moe_builder.arg("-D_USE_MATH_DEFINES");
+            let target_features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+            let xcompiler_crt_flag = if target_features.split(',').any(|f| f == "crt-static") {
+                "-Xcompiler=/MT"
+            } else {
+                "-Xcompiler=/MD"
+            };
+            moe_builder = moe_builder
+                .arg("-D_USE_MATH_DEFINES")
+                .arg(xcompiler_crt_flag);
         }
     }
 

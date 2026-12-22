@@ -2,20 +2,20 @@
 //! inference (`answer_query`), and Starlark deep-research orchestration
 //! (`deep_research`).
 
-use super::{DEEP_RESEARCH_MIN_TOP_K, MAX_CONTEXT_TOKENS, Orchestrator, QueryReport, session_seed};
+use super::{session_seed, Orchestrator, QueryReport, DEEP_RESEARCH_MIN_TOP_K, MAX_CONTEXT_TOKENS};
 use crate::client::{ClientConfig, SwarmClient};
 use crate::http_api::{
     build_research_turns, prompt_from_messages, sanitize_research_completion, truncate_at_stop,
 };
 use crate::rag::{self, QuicFederatedRetriever};
 use crate::rlm_dispatch::{self, RlmOptions, SubQueryDispatcher};
-use crate::rlm_planner::{DEFAULT_SCRIPT, PlannerInput, PlannerLimits};
-use anyhow::{Context, Result, anyhow};
+use crate::rlm_planner::{PlannerInput, PlannerLimits, DEFAULT_SCRIPT};
+use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use compute_plane::{ChatPromptFormat, SwarmTokenizer};
 use knowledge_plane::{
-    ChunkReranker, FederatedRetriever, HybridChunkReranker, RetrievedChunk, merge_top_k,
-    swarm_hasher,
+    merge_top_k, swarm_hasher, ChunkReranker, FederatedRetriever, HybridChunkReranker,
+    RetrievedChunk,
 };
 use latency_engine::AsyncPrefillScheduler;
 use protocol::{DraftGenerator, ProtocolError, QueryAnswerTiming, QueryAnswerer, SessionId};

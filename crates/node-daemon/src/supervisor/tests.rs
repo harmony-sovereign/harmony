@@ -31,7 +31,8 @@ fn test_parse_extended_nvidia_smi_orders_by_pci_bus_id() {
 fn test_filter_visible_gpus_respects_cuda_visible_devices_index_and_uuid() {
     let gpus = parse_extended_nvidia_smi(sample_dual_gpus_stdout());
 
-    let only_1070 = filter_visible_gpus(&gpus, Some("1"), None).expect("filter CUDA_VISIBLE_DEVICES=1");
+    let only_1070 =
+        filter_visible_gpus(&gpus, Some("1"), None).expect("filter CUDA_VISIBLE_DEVICES=1");
     assert_eq!(only_1070.len(), 1);
     assert_eq!(only_1070[0].name, "NVIDIA GeForce GTX 1070");
 
@@ -509,9 +510,8 @@ async fn test_supervisor_propagates_shutdown_signal_to_all_children() {
         },
     ];
 
-    let handle = tokio::spawn(async move {
-        run_supervised_workers(specs, spawner, shutdown_rx).await
-    });
+    let handle =
+        tokio::spawn(async move { run_supervised_workers(specs, spawner, shutdown_rx).await });
     tokio::task::yield_now().await;
     let _ = shutdown_tx.send(true);
     let res = handle.await.unwrap();
@@ -715,4 +715,3 @@ fn test_partition_redistributes_remaining_layers_when_one_gpu_hits_cap() {
         Some(LayerRange { start: 7, end: 19 })
     );
 }
-

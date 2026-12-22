@@ -4,6 +4,13 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build & verify artifacts without publishing releases, images, or packages"
+        type: boolean
+        required: true
+        default: true
 
 permissions:
   contents: write
@@ -38,38 +45,41 @@ jobs:
             features: ""
             bin_name: harmony.exe
           - artifact: harmony-macos-arm64
-            os: macos-15
+            os: macos-latest
             target: aarch64-apple-darwin
             features: ""
             bin_name: harmony
-          - artifact: harmony-linux-x86_64-cuda
+          - artifact: harmony-x86_64-unknown-linux-gnu-cuda12.tar.gz
             os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             features: "cuda"
             bin_name: harmony
             cuda: true
-            cuda_compute_cap: "80"
-          - artifact: harmony-windows-x86_64-cuda.exe
+            cuda_archs: "61,75,86,89"
+          - artifact: harmony-x86_64-pc-windows-msvc-cuda12.zip
             os: windows-2022
             target: x86_64-pc-windows-msvc
             features: "cuda"
             bin_name: harmony.exe
             cuda: true
-            cuda_compute_cap: "80"
+            cuda_archs: "61,75,86,89"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: Jimver/cuda-toolkit@95b5a29a2823ef87666dcd45ec236fc4f82498d0 # v0.2.22
+      - uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
         if: ${{ matrix.cuda == true && runner.os == 'Linux' }}
         with:
           cuda: "12.6.0"
           method: 'network'
-          sub-packages: '["nvcc", "cudart-dev", "nvrtc-dev"]'
+          # nvrtc-dev is required at link time for -lnvrtc emitted by cudarc/candle-core (--as-needed drops unused runtime refs).
+          sub-packages: '["nvcc", "cudart-dev", "cuobjdump", "nvrtc-dev"]'
           non-cuda-sub-packages: '["libcublas-dev", "libcurand-dev"]'
-      - uses: Jimver/cuda-toolkit@95b5a29a2823ef87666dcd45ec236fc4f82498d0 # v0.2.22
+          log-file-suffix: ${{ matrix.artifact }}.txt
+      - uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
         if: ${{ matrix.cuda == true && runner.os == 'Windows' }}
         with:
           cuda: "12.6.0"
           method: network
+          log-file-suffix: ${{ matrix.artifact }}.txt
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
@@ -86,12 +96,18 @@ jobs:
           if (-not $cl) {
             throw "Failed to locate Hostx64\\x64\\cl.exe for NVCC_CCBIN."
           }
+          $dumpbin = Join-Path $cl.DirectoryName "dumpbin.exe"
+          if (-not (Test-Path -LiteralPath $dumpbin)) {
+            throw "Failed to locate dumpbin.exe at $dumpbin."
+          }
           "NVCC_CCBIN=$($cl.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "DUMPBIN_EXE=$dumpbin" | Out-File -FilePath $env:GITHUB_ENV -Append
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build release binary
         shell: bash
         env:
-          CUDA_COMPUTE_CAP: ${{ matrix.cuda == true && matrix.cuda_compute_cap || '' }}
+          HARMONY_CUDA_ARCHS: ${{ matrix.cuda == true && matrix.cuda_archs || '' }}
+          RUSTFLAGS: ${{ (matrix.cuda == true && runner.os == 'Linux') && '-C link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN' || '' }}
         run: |
           if [ -n "${{ matrix.features }}" ]; then
             cargo build --release --locked --target "${{ matrix.target }}" --bin harmony --features "${{ matrix.features }}"
@@ -99,14 +115,209 @@ jobs:
             cargo build --release --locked --target "${{ matrix.target }}" --bin harmony
           fi
           mkdir -p dist-artifacts
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist-artifacts/${{ matrix.artifact }}"
+          if [ "${{ matrix.cuda }}" != "true" ]; then
+            cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist-artifacts/${{ matrix.artifact }}"
+          fi
+      - name: Verify CUDA fatbin architectures (cuobjdump)
+        if: ${{ matrix.cuda == true }}
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          ELF_OUT="$(cuobjdump --list-elf "$BIN")"
+          echo "$ELF_OUT"
+          for arch in sm_61 sm_75 sm_86 sm_89; do
+            if ! echo "$ELF_OUT" | grep -q "$arch"; then
+              echo "ERROR: missing expected CUDA cubin architecture $arch in $BIN" >&2
+              exit 1
+            fi
+          done
+          PTX_OUT="$(cuobjdump --list-ptx "$BIN")"
+          echo "$PTX_OUT"
+          if ! echo "$PTX_OUT" | grep -q "sm_89"; then
+            echo "ERROR: missing expected forward-compatibility PTX (sm_89) in $BIN" >&2
+            exit 1
+          fi
       - name: Generate CycloneDX SBOM via Syft
         uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
         with:
-          file: dist-artifacts/${{ matrix.artifact }}
+          file: target/${{ matrix.target }}/release/${{ matrix.bin_name }}
           format: cyclonedx-json
           output-file: dist-artifacts/${{ matrix.artifact }}.cdx.json
           upload-artifact: false
+      - name: Audit Windows runtime DLLs & package CUDA bundle
+        if: ${{ matrix.cuda == true && runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          $bin = "target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          $depsOut = & "$env:DUMPBIN_EXE" /DEPENDENTS $bin
+          $depsOut | ForEach-Object { Write-Host $_ }
+          $imported = $depsOut | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '\.dll$' }
+          $expectedCuda = @("cudart64_12.dll", "cublas64_12.dll", "curand64_10.dll")
+          foreach ($dll in $imported) {
+            if ($dll -match '^(cudart|cublas|curand|nvrtc|cudnn|cufft|cusparse|cusolver).*\.dll$' -and ($expectedCuda -notcontains $dll)) {
+              throw "Unexpected CUDA Toolkit DLL import '$dll' not in bundle allowlist: $($expectedCuda -join ', ')"
+            }
+          }
+          foreach ($req in $expectedCuda) {
+            if ($imported -notcontains $req) {
+              throw "Expected CUDA Toolkit DLL '$req' missing from dumpbin /DEPENDENTS output."
+            }
+          }
+
+          $cudaBin = Join-Path $env:CUDA_PATH "bin"
+          $bundleDlls = @("cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll", "curand64_10.dll")
+          $stageDir = "cuda-pkg"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item -LiteralPath $bin -Destination (Join-Path $stageDir "harmony.exe")
+          Copy-Item -LiteralPath "deploy/scripts/configure-windows-firewall.ps1" -Destination (Join-Path $stageDir "configure-windows-firewall.ps1")
+          foreach ($dll in $bundleDlls) {
+            $src = Join-Path $cudaBin $dll
+            if (-not (Test-Path -LiteralPath $src)) {
+              throw "Required CUDA runtime DLL not found at $src"
+            }
+            Copy-Item -LiteralPath $src -Destination (Join-Path $stageDir $dll)
+          }
+
+          foreach ($dll in $bundleDlls) {
+            $dllDeps = (& "$env:DUMPBIN_EXE" /DEPENDENTS (Join-Path $stageDir $dll)) | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '\.dll$' }
+            foreach ($sub in $dllDeps) {
+              if ($sub -match '^(cudart|cublas|curand|nvrtc|cudnn|cufft|cusparse|cusolver).*\.dll$' -and ($bundleDlls -notcontains $sub)) {
+                throw "Transitive CUDA DLL '$sub' required by '$dll' is missing from bundle list."
+              }
+            }
+          }
+
+          @"
+          Harmony Sovereign — Windows x86_64 CUDA 12 Bundle
+          =================================================
+
+          Prerequisites:
+          1. NVIDIA Display Driver supporting CUDA 12.x (provides nvcuda.dll).
+          2. Microsoft Visual C++ 2015-2022 Redistributable (x64) (provides VCRUNTIME140.dll).
+             https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist
+
+          Quick Start:
+          1. Extract all files into a folder (e.g. C:\harmony\) keeping the bundled CUDA DLLs alongside harmony.exe.
+          2. (Optional) Configure least-privilege Windows Firewall UDP rules (7777-7785, LocalSubnet):
+               powershell -ExecutionPolicy Bypass -File .\configure-windows-firewall.ps1
+          3. Join or create a swarm:
+               .\harmony.exe --open
+
+          Redistributed NVIDIA CUDA Runtime Components:
+          This archive redistributes NVIDIA CUDA Runtime (cudart64_12.dll), cuBLAS (cublas64_12.dll,
+          cublasLt64_12.dll), and cuRAND (curand64_10.dll) in accordance with Attachment A of the
+          NVIDIA CUDA Toolkit End User License Agreement (https://docs.nvidia.com/cuda/eula/index.html).
+          "@ | Set-Content -Path (Join-Path $stageDir "README.txt") -Encoding UTF8
+
+          $outZip = "dist-artifacts/${{ matrix.artifact }}"
+          if (Get-Command 7z -ErrorAction SilentlyContinue) {
+            & 7z a -tzip $outZip "$stageDir\*" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "7z failed with exit code $LASTEXITCODE" }
+          } else {
+            & tar -a -cf $outZip -C $stageDir .
+            if ($LASTEXITCODE -ne 0) { throw "tar failed with exit code $LASTEXITCODE" }
+          }
+      - name: Audit Linux runtime libs & package CUDA bundle
+        if: ${{ matrix.cuda == true && runner.os == 'Linux' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          readelf -d "$BIN" | grep -E 'RPATH|RUNPATH' | grep -q '\$ORIGIN' || {
+            echo "ERROR: expected \$ORIGIN RPATH/RUNPATH missing in $BIN" >&2
+            exit 1
+          }
+          LDD_OUT="$(ldd "$BIN")"
+          echo "$LDD_OUT"
+          if echo "$LDD_OUT" | grep "not found" | grep -vq 'libcuda\.so\.1'; then
+            echo "ERROR: unresolved shared library in ldd output" >&2
+            exit 1
+          fi
+
+          ALLOW_REGEX='^(libcudart\.so\.12|libcublas\.so\.12|libcublasLt\.so\.12|libcurand\.so\.10)$'
+          CUDA_REGEX='^lib(cudart|cublas|curand|nvrtc|cudnn|cufft|cusparse|cusolver).*\.so'
+          while read -r soname; do
+            [ -z "$soname" ] && continue
+            if [[ "$soname" =~ $CUDA_REGEX ]] && ! [[ "$soname" =~ $ALLOW_REGEX ]]; then
+              echo "ERROR: unexpected CUDA shared library dependency '$soname' in $BIN" >&2
+              exit 1
+            fi
+          done < <(echo "$LDD_OUT" | awk '{print $1}')
+
+          for req in libcudart.so.12 libcublas.so.12 libcurand.so.10; do
+            if ! echo "$LDD_OUT" | awk '{print $1}' | grep -qx "$req"; then
+              echo "ERROR: expected CUDA runtime library '$req' missing from ldd output" >&2
+              exit 1
+            fi
+          done
+
+          STAGE="cuda-pkg"
+          mkdir -p "$STAGE"
+          cp "$BIN" "$STAGE/harmony"
+          chmod +x "$STAGE/harmony"
+
+          for pat in libcudart.so.12 libcublas.so.12 libcublasLt.so.12 libcurand.so.10; do
+            MATCH="$(echo "$LDD_OUT" | awk -v p="$pat" '$1 == p {print $3; exit}')"
+            if [ -z "$MATCH" ]; then
+              MATCH="$(find /usr/local/cuda /usr/lib/x86_64-linux-gnu -name "${pat}*" 2>/dev/null | head -n 1 || true)"
+            fi
+            if [ -z "$MATCH" ] || [ ! -e "$MATCH" ]; then
+              echo "ERROR: required CUDA runtime library $pat not found" >&2
+              exit 1
+            fi
+            cp -L "$MATCH" "$STAGE/$pat"
+          done
+
+          STAGE_REAL="$(realpath "$STAGE")"
+          STAGE_LDD="$(env -u LD_LIBRARY_PATH ldd "$STAGE/harmony")"
+          echo "$STAGE_LDD"
+          if echo "$LDD_OUT" | grep "not found" | grep -vq 'libcuda\.so\.1'; then
+            echo "ERROR: unresolved shared library in staged binary ldd output" >&2
+            exit 1
+          fi
+          for pat in libcudart.so.12 libcublas.so.12 libcublasLt.so.12 libcurand.so.10; do
+            RESOLVED="$(echo "$STAGE_LDD" | awk -v p="$pat" '$1 == p {print $3; exit}')"
+            if [[ "$RESOLVED" != "$STAGE_REAL/$pat" ]]; then
+              echo "ERROR: staged $pat resolved to '$RESOLVED' instead of '$STAGE_REAL/$pat'" >&2
+              exit 1
+            fi
+          done
+
+          for pat in libcudart.so.12 libcublas.so.12 libcublasLt.so.12 libcurand.so.10; do
+            SUB_LDD="$(LD_LIBRARY_PATH="$STAGE" ldd "$STAGE/$pat")"
+            if echo "$LDD_OUT" | grep "not found" | grep -vq 'libcuda\.so\.1'; then
+              echo "ERROR: unresolved transitive dependency in $pat" >&2
+              echo "$SUB_LDD" >&2
+              exit 1
+            fi
+            while read -r sub; do
+              [ -z "$sub" ] && continue
+              if [[ "$sub" =~ $CUDA_REGEX ]] && ! [[ "$sub" =~ $ALLOW_REGEX ]]; then
+                echo "ERROR: transitive CUDA library '$sub' required by '$pat' is missing from bundle allowlist" >&2
+                exit 1
+              fi
+            done < <(echo "$SUB_LDD" | awk '{print $1}')
+          done
+
+          cat <<'EOF' > "$STAGE/README.txt"
+          Harmony Sovereign — Linux x86_64 CUDA 12 Bundle
+          ===============================================
+
+          Prerequisites:
+          1. NVIDIA Linux Display Driver supporting CUDA 12.x (provides libcuda.so.1).
+
+          Quick Start:
+          Extract this archive (keeping the bundled .so files alongside harmony) and run:
+            ./harmony --open
+
+          Redistributed NVIDIA CUDA Runtime Components:
+          This archive redistributes NVIDIA CUDA Runtime (libcudart.so.12), cuBLAS (libcublas.so.12,
+          libcublasLt.so.12), and cuRAND (libcurand.so.10) in accordance with Attachment A of the
+          NVIDIA CUDA Toolkit End User License Agreement (https://docs.nvidia.com/cuda/eula/index.html).
+          EOF
+
+          tar -C "$STAGE" -czf "dist-artifacts/${{ matrix.artifact }}" .
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: bin-${{ matrix.artifact }}
@@ -115,6 +326,7 @@ jobs:
   docker-multiarch:
     name: Multi-Arch GHCR Container Image
     needs: [ci-gate]
+    if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -140,6 +352,7 @@ jobs:
   github-release:
     name: Publish GitHub Release + Checksums + Compose Bundle
     needs: [build-binaries, docker-multiarch]
+    if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -188,6 +401,7 @@ jobs:
   publish-npm:
     name: Publish npm Packages (@harmony-sovereign/sdk, @harmony-sovereign/mcp-server)
     needs: [github-release]
+    if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -216,6 +430,7 @@ jobs:
   publish-pypi:
       name: Publish PyPI Package (harmony-sovereign)
       needs: [github-release]
+      if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false) }}
       runs-on: ubuntu-latest
       steps:
         - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -237,6 +452,7 @@ jobs:
   publish-crates:
     name: Publish Permissive Crates (harmony-node)
     needs: [github-release]
+    if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

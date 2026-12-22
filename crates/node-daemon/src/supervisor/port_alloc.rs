@@ -56,7 +56,11 @@ pub fn allocate_worker_listen_addrs(
             None => UdpSocket::bind(SocketAddr::new(ip, 0))?,
         };
         let actual_addr = sock.local_addr()?;
-        if worker_idx == 0 && base_port > 0 && actual_addr.port() != base_port && bound_sock_was_ephemeral(base_port, actual_addr.port()) {
+        if worker_idx == 0
+            && base_port > 0
+            && actual_addr.port() != base_port
+            && bound_sock_was_ephemeral(base_port, actual_addr.port())
+        {
             info!(
                 requested = %base_listen,
                 fallback_addr = %actual_addr,
@@ -75,4 +79,3 @@ pub fn allocate_worker_listen_addrs(
 fn bound_sock_was_ephemeral(base_port: u16, actual_port: u16) -> bool {
     actual_port < base_port || actual_port.saturating_sub(base_port) >= MAX_SEQUENTIAL_PROBES
 }
-

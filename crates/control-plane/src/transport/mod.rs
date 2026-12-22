@@ -23,9 +23,9 @@ mod tests;
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use protocol::serialization::{
-    HEADER_BYTES, LEN_PREFIX_BYTES, MAX_FRAME_LEN, MAX_UNADMITTED_FRAME_LEN, WIRE_VERSION,
     decode_frame_body_bytes, decode_frame_body_bytes_with_limit, encode_frame_chunks,
-    parse_frame_len, parse_frame_len_with_limit,
+    parse_frame_len, parse_frame_len_with_limit, HEADER_BYTES, LEN_PREFIX_BYTES, MAX_FRAME_LEN,
+    MAX_UNADMITTED_FRAME_LEN, WIRE_VERSION,
 };
 use protocol::{
     AswtWireSnapshot, AswtWireTelemetry, Message, MessageType, PeerId, ProtocolError, RpcError,
@@ -38,8 +38,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use thiserror::Error;
-pub use tls::{PeerTlsAcl, load_or_create_identity_dir, load_or_create_identity_file};
-use tls::{SERVER_NAME, build_identity, peer_id_of};
+use tls::{build_identity, peer_id_of, SERVER_NAME};
+pub use tls::{load_or_create_identity_dir, load_or_create_identity_file, PeerTlsAcl};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 

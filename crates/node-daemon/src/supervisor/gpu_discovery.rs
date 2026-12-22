@@ -136,10 +136,7 @@ pub fn filter_visible_gpus(
     let visible: Vec<DiscoveredGpu> = match cuda_visible_devices {
         Some(raw) => {
             let trimmed = raw.trim();
-            if trimmed.is_empty()
-                || trimmed == "-1"
-                || trimmed.eq_ignore_ascii_case("nodevfiles")
-            {
+            if trimmed.is_empty() || trimmed == "-1" || trimmed.eq_ignore_ascii_case("nodevfiles") {
                 Vec::new()
             } else {
                 let mut selected = Vec::new();
@@ -200,7 +197,8 @@ pub fn partition_supported_gpus(
     for gpu in gpus {
         match min_cc {
             None => {
-                let reason = "binary built without CUDA support (HARMONY_CUDA_MIN_CC is None)".to_string();
+                let reason =
+                    "binary built without CUDA support (HARMONY_CUDA_MIN_CC is None)".to_string();
                 warn!(
                     gpu_index = gpu.pci_ordinal,
                     name = %gpu.name,

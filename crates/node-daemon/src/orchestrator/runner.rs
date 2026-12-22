@@ -1,8 +1,8 @@
 //! Runtime execution loop (`Orchestrator::run`) and run-plan helpers.
 
-use super::{Orchestrator, session_seed, short};
+use super::{session_seed, short, Orchestrator};
 use crate::cli::NodeMode;
-use crate::client::{GenerationTarget, synthetic_prompt};
+use crate::client::{synthetic_prompt, GenerationTarget};
 use crate::rlm_dispatch;
 use anyhow::{Context, Result};
 use protocol::SessionId;
