@@ -33,7 +33,10 @@ use tracing::{info, warn};
 /// Returns `Ok(true)` if supervision ran and completed, or `Ok(false)` to fall
 /// through to normal single-process `Orchestrator::start`.
 pub async fn maybe_run_multi_gpu_supervisor(config: &Config) -> Result<bool> {
-    if config.supervisor_child || config.no_multi_gpu || config.mode != crate::cli::NodeMode::SwarmNode {
+    if config.supervisor_child
+        || config.no_multi_gpu
+        || config.mode != crate::cli::NodeMode::SwarmNode
+    {
         return Ok(false);
     }
 
@@ -48,7 +51,8 @@ pub async fn maybe_run_multi_gpu_supervisor(config: &Config) -> Result<bool> {
         cuda_visible.as_deref(),
         config.gpu_index.as_deref(),
     )?;
-    let (supported, skipped) = partition_supported_gpus(visible, compute_plane::HARMONY_CUDA_MIN_CC);
+    let (supported, skipped) =
+        partition_supported_gpus(visible, compute_plane::HARMONY_CUDA_MIN_CC);
     ensure_explicit_gpus_supported(
         &skipped,
         config.gpu_index.as_deref(),
@@ -62,9 +66,7 @@ pub async fn maybe_run_multi_gpu_supervisor(config: &Config) -> Result<bool> {
     let headroom_mb = config
         .vram_headroom_mb
         .unwrap_or_else(default_vram_headroom_mb);
-    let requested_range = config
-        .layers
-        .map(|(start, end)| LayerRange { start, end });
+    let requested_range = config.layers.map(|(start, end)| LayerRange { start, end });
     let assignments = plan_multi_gpu_slices(&MultiGpuPartitionInput {
         gpus: supported,
         headroom_mb,
@@ -94,13 +96,8 @@ pub async fn maybe_run_multi_gpu_supervisor(config: &Config) -> Result<bool> {
     );
     let mut specs = Vec::with_capacity(assignments.len());
     for (idx, (assignment, listen_addr)) in assignments.iter().zip(listen_addrs).enumerate() {
-        let spec = build_child_command_spec(
-            config,
-            assignment,
-            listen_addr,
-            &base_data_dir,
-            idx > 0,
-        );
+        let spec =
+            build_child_command_spec(config, assignment, listen_addr, &base_data_dir, idx > 0);
         let peer_id = control_plane::load_or_create_identity_dir(&spec.data_dir)?;
         println!(
             "  gpu-{} ({}, sm_{}): sha256:{} -> {}",

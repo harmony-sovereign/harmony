@@ -12,11 +12,9 @@ fn test_catalog_coding_surfaces_qwen_coder_zero_auth_apache_first() {
     assert!(top.repo_id.starts_with("Qwen/Qwen2.5-Coder-"));
     assert_eq!(top.spdx_license, "Apache-2.0");
     assert!(!top.requires_hf_token);
-    assert!(
-        ranked
-            .iter()
-            .all(|(bp, _, _)| bp.provider_id == "huggingface")
-    );
+    assert!(ranked
+        .iter()
+        .all(|(bp, _, _)| bp.provider_id == "huggingface"));
 }
 
 #[test]

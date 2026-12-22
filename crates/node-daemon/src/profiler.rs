@@ -186,10 +186,9 @@ async fn detect_gpus(total_ram_mb: u32) -> Vec<GpuInfo> {
 
 async fn detect_nvidia() -> Vec<GpuInfo> {
     let provider = crate::supervisor::gpu_discovery::NvidiaSmiDiscoveryProvider;
-    let discovered = crate::supervisor::gpu_discovery::GpuDiscoveryProvider::discover_nvidia_gpus(
-        &provider,
-    )
-    .await;
+    let discovered =
+        crate::supervisor::gpu_discovery::GpuDiscoveryProvider::discover_nvidia_gpus(&provider)
+            .await;
     if !discovered.is_empty() {
         let cuda_visible = std::env::var("CUDA_VISIBLE_DEVICES").ok();
         let visible = crate::supervisor::gpu_discovery::filter_visible_gpus(

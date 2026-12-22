@@ -1,15 +1,16 @@
 //! Engine, drafter, tokenizer, knowledge store, hardware profiler, and
 //! security/admission helpers for [`Orchestrator`](super::Orchestrator).
 
-use super::{DEFAULT_TOTAL_LAYERS, EngineKind, Orchestrator, UNKNOWN_TOTAL_LAYERS};
+use super::{EngineKind, Orchestrator, DEFAULT_TOTAL_LAYERS, UNKNOWN_TOTAL_LAYERS};
 use crate::cli::{Config, NodeMode};
 use crate::hf_fetch;
 use crate::profiler::{self, HardwareProfile, ProbeOptions, ResourcePledge};
 use crate::rag::{self, KnowledgeState};
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use compute_plane::{
-    BridgeConfig, CandleDevicePreference, CandleDrafter, CandleSliceBackend, LocalAiBridgeBackend,
-    MockBackend, ModelLoadSecurity, RuntimeKind, SwarmTokenizer, load_tokenizer_with_security,
+    load_tokenizer_with_security, BridgeConfig, CandleDevicePreference, CandleDrafter,
+    CandleSliceBackend, LocalAiBridgeBackend, MockBackend, ModelLoadSecurity, RuntimeKind,
+    SwarmTokenizer,
 };
 use knowledge_plane::{ChunkEnricher, ContextualChunkEnricher, EmbeddingProvider};
 use protocol::{DraftGenerator, InferenceEngine, QueryAnswerer};

@@ -1105,7 +1105,6 @@ async fn context_window_overflow_returns_invalid_activation_and_lru_byte_budget_
     assert_eq!(bounded.cached_tokens(SessionId(12)), 4);
 }
 
-
 #[test]
 fn cuda_ordinal_device_preference_respects_vram_budget() {
     let pref = CandleDevicePreference::CudaOrdinal {
@@ -1124,4 +1123,3 @@ fn cuda_ordinal_device_preference_respects_vram_budget() {
     };
     let _ = select_device(ok_pref, 64);
 }
-

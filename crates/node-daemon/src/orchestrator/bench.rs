@@ -2,10 +2,10 @@
 //! and auto-spawned local 2-stage swarm fallback when no `--bootstrap-peers`
 //! are provided.
 
-use super::{DEFAULT_TOTAL_LAYERS, EngineKind, Orchestrator, session_seed};
+use super::{session_seed, EngineKind, Orchestrator, DEFAULT_TOTAL_LAYERS};
 use crate::cli::{Config, NodeMode};
 use crate::client::synthetic_prompt;
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use compute_plane::MockBackend;
 use protocol::SessionId;
 use serde::Serialize;

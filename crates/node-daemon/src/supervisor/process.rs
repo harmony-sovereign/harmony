@@ -88,7 +88,11 @@ impl ChildProcessSpawner for TokioChildSpawner {
         }
 
         let mut child = cmd.spawn()?;
-        let tag = format!("[gpu-{} | {}]", spec.gpu_ordinal, short_gpu_label(&spec.gpu_name));
+        let tag = format!(
+            "[gpu-{} | {}]",
+            spec.gpu_ordinal,
+            short_gpu_label(&spec.gpu_name)
+        );
         if let Some(stdout) = child.stdout.take() {
             let tag_out = tag.clone();
             tokio::spawn(async move {
@@ -298,7 +302,10 @@ async fn supervise_single_slot(
                     "failed to spawn GPU worker child"
                 );
                 if rapid_crashes > policy.max_consecutive_rapid_crashes {
-                    error!(gpu_ordinal = spec.gpu_ordinal, "halting GPU slot after repeated spawn failures");
+                    error!(
+                        gpu_ordinal = spec.gpu_ordinal,
+                        "halting GPU slot after repeated spawn failures"
+                    );
                     return;
                 }
                 tokio::select! {

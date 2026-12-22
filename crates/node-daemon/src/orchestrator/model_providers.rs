@@ -4,7 +4,7 @@
 //! opt-in extension hooks (`LocalMirrorProvider`, `OllamaProvider`, `NvidiaNgcProvider`)
 //! activated only when explicitly listed in `--trusted-providers`.
 
-use anyhow::{Result, bail};
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

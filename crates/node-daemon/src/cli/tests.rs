@@ -235,24 +235,20 @@ fn phase_five_flags_parse() {
     assert_eq!(d.max_rlm_iterations, 3);
     assert!(parse(&["--max-rlm-iterations", "0"]).is_err());
     assert!(parse(&["--candle-model", "m", "--model-path", "g"]).is_err());
-    assert!(
-        parse(&[
-            "--candle-model",
-            "m",
-            "--local-runtime-url",
-            "http://127.0.0.1:1"
-        ])
-        .is_err()
-    );
-    assert!(
-        parse(&[
-            "--hf-model",
-            "Qwen/Qwen2.5-1.5B-Instruct",
-            "--candle-model",
-            "m"
-        ])
-        .is_err()
-    );
+    assert!(parse(&[
+        "--candle-model",
+        "m",
+        "--local-runtime-url",
+        "http://127.0.0.1:1"
+    ])
+    .is_err());
+    assert!(parse(&[
+        "--hf-model",
+        "Qwen/Qwen2.5-1.5B-Instruct",
+        "--candle-model",
+        "m"
+    ])
+    .is_err());
 }
 
 #[test]
@@ -283,15 +279,13 @@ fn invalid_input_is_rejected() {
     assert!(parse(&["--contribute-ram-gb", "-2"]).is_err());
     assert!(parse(&["--contribute-ram-gb", "nan"]).is_err());
     assert!(parse(&["--layers", "0-8", "--auto-layers"]).is_err());
-    assert!(
-        parse(&[
-            "--local-runtime-url",
-            "http://127.0.0.1:1",
-            "--model-path",
-            "m.gguf"
-        ])
-        .is_err()
-    );
+    assert!(parse(&[
+        "--local-runtime-url",
+        "http://127.0.0.1:1",
+        "--model-path",
+        "m.gguf"
+    ])
+    .is_err());
 }
 
 #[test]
@@ -1285,7 +1279,7 @@ fn api_key_file_flag_env_and_cli_secret_argv_detection() {
 
 #[test]
 fn test_wire_quant_cli_and_env_parsing() {
-    use protocol::{DEFAULT_WIRE_QUANT, WireDType, WireQuantMode};
+    use protocol::{WireDType, WireQuantMode, DEFAULT_WIRE_QUANT};
 
     let _env = EnvGuard::acquire();
     std::env::remove_var("HARMONY_WIRE_QUANT");
