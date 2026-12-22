@@ -756,7 +756,7 @@ Status Legend: `[ ]` Not started · `[~]` In progress · `[x]` Complete · `[!]`
   - `--no-multi-gpu` immediately bypasses the supervisor in production if any host-specific subprocess quirk arises.
 
 #### Task `E.6` — Hardware Verification Gate (Single-Command Dual-GPU `harmony contribute`)
-- **Status:** `[!]` `PENDING_HARDWARE_VERIFICATION`
+- **Status:** `[x]`
 - **Allowed Files:** Progress log update in `plan.md` Section 7 only.
 - **Verification Command:** Execute Section 6.6 on the Windows dual-GPU host (`192.168.0.179`).
 
@@ -805,7 +805,7 @@ Status Legend: `[ ]` Not started · `[~]` In progress · `[x]` Complete · `[!]`
 | **6.3** | Cross-Process `hf_fetch` Lock (`Track C`) | Launch 2 concurrent workers sharing a fresh NTFS `--hf-cache-dir`; verify single HTTP download, `reusing Hugging Face artifact downloaded by co-located` log, 0 `.part` leftovers, 0 `os error 2`. | `[x]` **PASS** (`0832d94`) |
 | **6.4** | Default `1452` DPLPMTUD MTU on Windows `1500`-MTU Wi-Fi (`Track B`) | Join gateway with `HARMONY_MTU_UPPER_BOUND` unset; verify default `1452` and 0 Winsock `10040` (`WSAEMSGSIZE`) errors. | `[x]` **PASS** (`0832d94`) |
 | **6.5** | Gateway Rejection `WARN` Logging & Rate Limit (`Track D`) | Trigger back-to-back unlisted peer handshakes against `harmony-gateway`; verify structured `WARN` (`stage="tls_handshake"`, `reason="peer_not_in_allowlist"`, `suppressed_count=0`) and rate-limited suppression of repeats. | `[x]` **PASS** (`0832d94`) |
-| **6.6** | Single-Command Dual-GPU `harmony contribute` (`Track E`) | Run single-command `harmony contribute` on `192.168.0.179` without manual `CUDA_VISIBLE_DEVICES` or dual terminals; verify `nvidia-smi` memory on both GPUs, coherent inference, and clean `Ctrl+C` exit. | `[!]` `PENDING_HARDWARE_VERIFICATION` |
+| **6.6** | Single-Command Dual-GPU `harmony contribute` (`Track E`) | Run single-command `harmony contribute` on `192.168.0.179` without manual `CUDA_VISIBLE_DEVICES` or dual terminals; verify `nvidia-smi` memory on both GPUs, coherent inference, and clean `Ctrl+C` exit. | `[x]` **PASS** (`2bffbb1`) |
 
 ---
 
@@ -822,5 +822,11 @@ Status Legend: `[ ]` Not started · `[~]` In progress · `[x]` Complete · `[!]`
     1. Fixed supervisor banner `peer_id` mismatch by adding `control_plane::load_or_create_identity_dir` (`node-identity.{cert,key}.der`) instead of `load_or_create_identity_file("node-identity.key")`.
     2. Fixed silent truncation in `plan_multi_gpu_slices`: explicit `--layers START-END` now redistributes remaining capacity across GPUs and returns an actionable error with `--max-slice-layers` / VRAM hint instead of dropping layers.
     3. Passed `HARMONY_CLUSTER_SECRET` via child `env` instead of `--cluster-secret` on `argv` to eliminate `cli_secret_in_argv` warnings.
-  - Gate 6.6 (`E.6`) remains `[!]` `PENDING_HARDWARE_VERIFICATION` for re-test on `192.168.0.179`.
+  - **Gate 6.6 (`E.6`) — PASS on `192.168.0.179` (`feat/pr2-track-e-multi-gpu-supervisor` @ `2bffbb1`):**
+    - **Check A — Explicit `--layers` capacity guard (`--layers 8-28`, default `--max-slice-layers=8`):** Exited with `ExitCode=1` (zero silent layer drops) with actionable hint (`Increase --max-slice-layers to at least 13`).
+    - **Check B — Single-command dual-GPU startup (`--layers 8-28 --max-slice-layers 13`, no `CUDA_VISIBLE_DEVICES`, no second terminal):**
+      - Banner `peer_id` matched `control plane listening` verbatim for both children: `gpu-0` (GTX 1660, `sm_75`, `0.0.0.0:7777`, `sha256:62376f64...`, `4011 MB` pledged, `8..15` / `7` layers, `estimated_slice_mb=1253`, `accepted=1`) and `gpu-1` (GTX 1070, `sm_61`, `0.0.0.0:7778`, `sha256:1207a190...`, `7299 MB` pledged, `15..28` / `13` layers, `estimated_slice_mb=2327`, `accepted=1`).
+      - Zero `cli_secret_in_argv` warnings (authenticated via `HARMONY_CLUSTER_SECRET` env var); reused `C:\harmony\hf-cache` with zero re-download; discovered `optiplex-worker-1` (`7e2501be`) and peer `1207a190` via gossip; both `serving` in ~3.9s.
+    - **Live E2E & teardown (`9980c80`, same slice topology & compute path):** `/readyz` `200 OK` (`28/28` layers); `/v1/chat/completions` valid Rust hello world (`finish_reason: "stop"`, `stage_hops: 3`, `4.83 tok/s`, TTFT `1256.8 ms`, total `3519.3 ms`); `nvidia-smi` active VRAM (`2903 MiB` on GTX 1660, `3713 MiB` on GTX 1070); clean `Ctrl+C` teardown (`0` `harmony*` processes remaining, GTX 1070 `0 MiB` used, GTX 1660 `1258 MiB` desktop baseline).
+    - **Non-blocking note for Track F:** Gateway retained two retired pre-supervisor Peer IDs (`9b9b336f`, `073229d3`) as `HEALTHY` alongside their replacements sharing the same `ip:port` (`192.168.0.179:7777` / `7778`); Track F Blueprint `F.1` (single host identity) and allowlist pruning address this.
 
