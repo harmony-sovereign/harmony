@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use thiserror::Error;
-pub use tls::{PeerTlsAcl, load_or_create_identity_file};
+pub use tls::{PeerTlsAcl, load_or_create_identity_dir, load_or_create_identity_file};
 use tls::{SERVER_NAME, build_identity, peer_id_of};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};

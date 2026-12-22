@@ -185,10 +185,6 @@ pub fn build_child_command_spec(
         args.push("--bootstrap-peers".to_string());
         args.push(peer.clone());
     }
-    if let Some(secret) = &config.cluster_secret {
-        args.push("--cluster-secret".to_string());
-        args.push(secret.clone());
-    }
     if let Some(path) = &config.cluster_secret_file {
         args.push("--cluster-secret-file".to_string());
         args.push(path.display().to_string());
@@ -207,16 +203,23 @@ pub fn build_child_command_spec(
     }
     args.push("contribute".to_string());
 
+    let mut env = vec![
+        ("CUDA_DEVICE_ORDER".to_string(), "PCI_BUS_ID".to_string()),
+        ("CUDA_VISIBLE_DEVICES".to_string(), gpu_idx.to_string()),
+    ];
+    if config.cluster_secret_file.is_none() {
+        if let Some(secret) = &config.cluster_secret {
+            env.push(("HARMONY_CLUSTER_SECRET".to_string(), secret.clone()));
+        }
+    }
+
     ChildCommandSpec {
         gpu_ordinal: gpu_idx,
         gpu_name: assignment.gpu.name.clone(),
         data_dir,
         listen_addr,
         args,
-        env: vec![
-            ("CUDA_DEVICE_ORDER".to_string(), "PCI_BUS_ID".to_string()),
-            ("CUDA_VISIBLE_DEVICES".to_string(), gpu_idx.to_string()),
-        ],
+        env,
     }
 }
 

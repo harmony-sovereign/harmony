@@ -817,4 +817,10 @@ Status Legend: `[ ]` Not started · `[~]` In progress · `[x]` Complete · `[!]`
   - **Gate 6.3 (`Track C`):** Two concurrent workers on `C:\harmony\hf-cache-locktest` downloaded `model.safetensors` (`3,087,467,144` B) once; second worker reused it cleanly (`0` `.part` files, `0` `os error 2`; follow-up note: manifest lockfile uses `.harmony-lock..harmony-sha256.lock.lock` double-dot naming).
   - **Gate 6.4 (`Track B`):** Default `1452` MTU joined `192.168.0.10:7777` with `0` Winsock `10040` warnings.
   - **Gate 6.5 (`Track D`):** `localhost/harmony:0832d94` gateway emitted 1 rate-limited `WARN` for two unlisted joins ~1.6s apart (`peer_id=423494c3...`, `stage="tls_handshake"`, `reason="peer_not_in_allowlist"`, `suppressed_count=0`).
+- **PR 2 / Track E (`feat/pr2-track-e-multi-gpu-supervisor`) — Gate 6.6 Initial Run & Fixes:**
+  - Initial Gate 6.6 on `192.168.0.179` verified PCI discovery (`gpu-0` GTX 1660 `sm_75`, `gpu-1` GTX 1070 `sm_61`), WDDM `768 MB` headroom (`4008 MB` / `7299 MB`), distinct ports (`7777` / `7778`), shared `hf-cache`, and bounded crash backoff (`1s -> 16s`, halted at `rapid_crashes=6`), while exposing 2 bugs + 1 polish item:
+    1. Fixed supervisor banner `peer_id` mismatch by adding `control_plane::load_or_create_identity_dir` (`node-identity.{cert,key}.der`) instead of `load_or_create_identity_file("node-identity.key")`.
+    2. Fixed silent truncation in `plan_multi_gpu_slices`: explicit `--layers START-END` now redistributes remaining capacity across GPUs and returns an actionable error with `--max-slice-layers` / VRAM hint instead of dropping layers.
+    3. Passed `HARMONY_CLUSTER_SECRET` via child `env` instead of `--cluster-secret` on `argv` to eliminate `cli_secret_in_argv` warnings.
+  - Gate 6.6 (`E.6`) remains `[!]` `PENDING_HARDWARE_VERIFICATION` for re-test on `192.168.0.179`.
 

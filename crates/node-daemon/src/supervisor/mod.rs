@@ -71,7 +71,7 @@ pub async fn maybe_run_multi_gpu_supervisor(config: &Config) -> Result<bool> {
         requested_range,
         layer_mem_mb: Some(config.layer_mem_mb),
         max_slice_layers: Some(config.max_slice_layers),
-    });
+    })?;
 
     if assignments.len() < 2 {
         warn!(
@@ -101,17 +101,15 @@ pub async fn maybe_run_multi_gpu_supervisor(config: &Config) -> Result<bool> {
             &base_data_dir,
             idx > 0,
         );
-        let id_path = spec.data_dir.join("node-identity.key");
-        if let Ok(peer_id) = control_plane::load_or_create_identity_file(&id_path) {
-            println!(
-                "  gpu-{} ({}, sm_{}): sha256:{} -> {}",
-                assignment.gpu.pci_ordinal,
-                assignment.gpu.name,
-                assignment.gpu.compute_cap,
-                peer_id,
-                listen_addr
-            );
-        }
+        let peer_id = control_plane::load_or_create_identity_dir(&spec.data_dir)?;
+        println!(
+            "  gpu-{} ({}, sm_{}): sha256:{} -> {}",
+            assignment.gpu.pci_ordinal,
+            assignment.gpu.name,
+            assignment.gpu.compute_cap,
+            peer_id,
+            listen_addr
+        );
         specs.push(spec);
     }
 
