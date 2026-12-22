@@ -271,7 +271,7 @@ jobs:
           STAGE_REAL="$(realpath "$STAGE")"
           STAGE_LDD="$(env -u LD_LIBRARY_PATH ldd "$STAGE/harmony")"
           echo "$STAGE_LDD"
-          if echo "$LDD_OUT" | grep "not found" | grep -vq 'libcuda\.so\.1'; then
+          if echo "$STAGE_LDD" | grep "not found" | grep -vq 'libcuda\.so\.1'; then
             echo "ERROR: unresolved shared library in staged binary ldd output" >&2
             exit 1
           fi
@@ -285,7 +285,7 @@ jobs:
 
           for pat in libcudart.so.12 libcublas.so.12 libcublasLt.so.12 libcurand.so.10; do
             SUB_LDD="$(LD_LIBRARY_PATH="$STAGE" ldd "$STAGE/$pat")"
-            if echo "$LDD_OUT" | grep "not found" | grep -vq 'libcuda\.so\.1'; then
+            if echo "$SUB_LDD" | grep "not found" | grep -vq 'libcuda\.so\.1'; then
               echo "ERROR: unresolved transitive dependency in $pat" >&2
               echo "$SUB_LDD" >&2
               exit 1
