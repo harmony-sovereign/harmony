@@ -235,20 +235,24 @@ fn phase_five_flags_parse() {
     assert_eq!(d.max_rlm_iterations, 3);
     assert!(parse(&["--max-rlm-iterations", "0"]).is_err());
     assert!(parse(&["--candle-model", "m", "--model-path", "g"]).is_err());
-    assert!(parse(&[
-        "--candle-model",
-        "m",
-        "--local-runtime-url",
-        "http://127.0.0.1:1"
-    ])
-    .is_err());
-    assert!(parse(&[
-        "--hf-model",
-        "Qwen/Qwen2.5-1.5B-Instruct",
-        "--candle-model",
-        "m"
-    ])
-    .is_err());
+    assert!(
+        parse(&[
+            "--candle-model",
+            "m",
+            "--local-runtime-url",
+            "http://127.0.0.1:1"
+        ])
+        .is_err()
+    );
+    assert!(
+        parse(&[
+            "--hf-model",
+            "Qwen/Qwen2.5-1.5B-Instruct",
+            "--candle-model",
+            "m"
+        ])
+        .is_err()
+    );
 }
 
 #[test]
@@ -279,13 +283,15 @@ fn invalid_input_is_rejected() {
     assert!(parse(&["--contribute-ram-gb", "-2"]).is_err());
     assert!(parse(&["--contribute-ram-gb", "nan"]).is_err());
     assert!(parse(&["--layers", "0-8", "--auto-layers"]).is_err());
-    assert!(parse(&[
-        "--local-runtime-url",
-        "http://127.0.0.1:1",
-        "--model-path",
-        "m.gguf"
-    ])
-    .is_err());
+    assert!(
+        parse(&[
+            "--local-runtime-url",
+            "http://127.0.0.1:1",
+            "--model-path",
+            "m.gguf"
+        ])
+        .is_err()
+    );
 }
 
 #[test]
@@ -1279,7 +1285,7 @@ fn api_key_file_flag_env_and_cli_secret_argv_detection() {
 
 #[test]
 fn test_wire_quant_cli_and_env_parsing() {
-    use protocol::{WireDType, WireQuantMode, DEFAULT_WIRE_QUANT};
+    use protocol::{DEFAULT_WIRE_QUANT, WireDType, WireQuantMode};
 
     let _env = EnvGuard::acquire();
     std::env::remove_var("HARMONY_WIRE_QUANT");
@@ -1325,4 +1331,73 @@ fn test_wire_quant_cli_and_env_parsing() {
     // --enable-quantization=false still falls back to F32 when neither wire_dtype nor wire_quant is explicit
     let no_quant: Config = parse(&["--enable-quantization=false"]).unwrap().into();
     assert_eq!(no_quant.effective_wire_dtype(), WireDType::F32);
+}
+
+#[test]
+fn test_cli_mtu_upper_bound_defaults_to_1452() {
+    let _env = EnvGuard::acquire();
+    std::env::remove_var("HARMONY_MTU_UPPER_BOUND");
+
+    let defaults: Config = parse(&[]).unwrap().into();
+    assert_eq!(defaults.mtu_upper_bound, 1452);
+    assert_eq!(Config::default().mtu_upper_bound, 1452);
+}
+
+#[test]
+fn test_cli_mtu_upper_bound_zero_disables_dplpmtud() {
+    let _env = EnvGuard::acquire();
+    std::env::remove_var("HARMONY_MTU_UPPER_BOUND");
+
+    let cfg: Config = parse(&["--mtu-upper-bound", "0", "contribute"])
+        .unwrap()
+        .into();
+    assert_eq!(cfg.mtu_upper_bound, 0);
+
+    std::env::set_var("HARMONY_MTU_UPPER_BOUND", "0");
+    let env_cfg: Config = parse(&["contribute"]).unwrap().into();
+    std::env::remove_var("HARMONY_MTU_UPPER_BOUND");
+    assert_eq!(env_cfg.mtu_upper_bound, 0);
+}
+
+#[test]
+fn test_cli_mtu_upper_bound_rejects_sub_1200() {
+    let _env = EnvGuard::acquire();
+    std::env::remove_var("HARMONY_MTU_UPPER_BOUND");
+
+    for bad in ["1", "576", "1199", "65528"] {
+        let err = parse(&["--mtu-upper-bound", bad, "serve"]).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("0") && msg.contains("1200"),
+            "rejection for '{bad}' must mention 0 and 1200, got: {msg}"
+        );
+    }
+
+    // Invalid env value falls back to safe default 1452.
+    std::env::set_var("HARMONY_MTU_UPPER_BOUND", "1199");
+    let env_fallback: Config = parse(&["serve"]).unwrap().into();
+    std::env::remove_var("HARMONY_MTU_UPPER_BOUND");
+    assert_eq!(env_fallback.mtu_upper_bound, 1452);
+}
+
+#[test]
+fn test_cli_mtu_upper_bound_accepts_9000_jumbo() {
+    let _env = EnvGuard::acquire();
+    std::env::remove_var("HARMONY_MTU_UPPER_BOUND");
+
+    let cfg: Config = parse(&["--mtu-upper-bound", "9000", "contribute"])
+        .unwrap()
+        .into();
+    assert_eq!(cfg.mtu_upper_bound, 9000);
+
+    std::env::set_var("HARMONY_MTU_UPPER_BOUND", "9000");
+    let env_cfg: Config = parse(&["contribute"]).unwrap().into();
+    assert_eq!(env_cfg.mtu_upper_bound, 9000);
+
+    // Explicit CLI flag overrides env var.
+    let cli_override: Config = parse(&["--mtu-upper-bound", "1452", "contribute"])
+        .unwrap()
+        .into();
+    std::env::remove_var("HARMONY_MTU_UPPER_BOUND");
+    assert_eq!(cli_override.mtu_upper_bound, 1452);
 }

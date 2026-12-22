@@ -1,7 +1,7 @@
 //! Deterministic WAN delay simulation and silent-crash UDP socket fault injection
 //! for reproducible chaos and latency benchmarks.
 
-use super::{lock, TransportConfig};
+use super::{TransportConfig, lock};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};

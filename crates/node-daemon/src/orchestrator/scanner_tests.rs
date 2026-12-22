@@ -120,9 +120,11 @@ fn test_replica_tiers_across_1_node_16gb_4_node_32gb_and_12_node_96gb_pools() {
         .find(|m| m.model_id == "qwen2.5-coder-7b")
         .expect("qwen2.5-coder-7b present");
     assert!(coder7b_12.available_replicas >= 3);
-    assert!(coder7b_12
-        .replica_tier_label
-        .contains("High Throughput + Dedicated RAG"));
+    assert!(
+        coder7b_12
+            .replica_tier_label
+            .contains("High Throughput + Dedicated RAG")
+    );
 }
 
 #[test]
@@ -243,9 +245,11 @@ fn test_node_profile_atomic_save_and_load_round_trip() {
         .unwrap_or(1);
     let temp_dir = std::env::temp_dir().join(format!("harmony_profile_test_{unique}"));
 
-    assert!(load_node_profile(&temp_dir)
-        .expect("missing dir returns Ok(None)")
-        .is_none());
+    assert!(
+        load_node_profile(&temp_dir)
+            .expect("missing dir returns Ok(None)")
+            .is_none()
+    );
 
     let profile = NodeProfile {
         schema_version: 1,
@@ -447,15 +451,21 @@ fn test_single_node_fit_emits_two_primary_commands_and_optional_replica_commands
     );
 
     assert_eq!(coder7b.replica_node_commands.len(), 3);
-    assert!(coder7b.replica_node_commands[0]
-        .command
-        .contains("--layers auto"));
-    assert!(coder7b.replica_node_commands[1]
-        .command
-        .contains("--layers auto"));
-    assert!(!coder7b.replica_node_commands[1]
-        .command
-        .contains("--layers 14-28"));
+    assert!(
+        coder7b.replica_node_commands[0]
+            .command
+            .contains("--layers auto")
+    );
+    assert!(
+        coder7b.replica_node_commands[1]
+            .command
+            .contains("--layers auto")
+    );
+    assert!(
+        !coder7b.replica_node_commands[1]
+            .command
+            .contains("--layers 14-28")
+    );
     assert!(
         coder7b.replica_node_commands[0]
             .command
@@ -658,15 +668,21 @@ fn test_seed_bootstrap_resolver_strictly_prefers_port_7777_over_7778_and_7779() 
         "127.0.0.1:8787",
         false,
     );
-    assert!(cmds[1]
-        .command
-        .contains("--bootstrap-peers <WORKER_1_PEER_ID>@127.0.0.1:7777"));
-    assert!(cmds[2]
-        .command
-        .contains("--bootstrap-peers <WORKER_1_PEER_ID>@127.0.0.1:7777"));
-    assert!(!cmds[1]
-        .command
-        .contains("--bootstrap-peers aaa-worker2@127.0.0.1:7778"));
+    assert!(
+        cmds[1]
+            .command
+            .contains("--bootstrap-peers <WORKER_1_PEER_ID>@127.0.0.1:7777")
+    );
+    assert!(
+        cmds[2]
+            .command
+            .contains("--bootstrap-peers <WORKER_1_PEER_ID>@127.0.0.1:7777")
+    );
+    assert!(
+        !cmds[1]
+            .command
+            .contains("--bootstrap-peers aaa-worker2@127.0.0.1:7778")
+    );
     assert!(!cmds[2].command.contains("127.0.0.1:7778"));
 
     let mut peer_7777 = synthetic_peer(2, 8192, LayerRange { start: 0, end: 14 }, Some(28));
@@ -694,12 +710,16 @@ fn test_seed_bootstrap_resolver_strictly_prefers_port_7777_over_7778_and_7779() 
         "127.0.0.1:8787",
         false,
     );
-    assert!(cmds_seed[1]
-        .command
-        .contains("--bootstrap-peers zzz-seed@127.0.0.1:7777"));
-    assert!(cmds_seed[2]
-        .command
-        .contains("--bootstrap-peers zzz-seed@127.0.0.1:7777"));
+    assert!(
+        cmds_seed[1]
+            .command
+            .contains("--bootstrap-peers zzz-seed@127.0.0.1:7777")
+    );
+    assert!(
+        cmds_seed[2]
+            .command
+            .contains("--bootstrap-peers zzz-seed@127.0.0.1:7777")
+    );
 
     let mut lan_worker = synthetic_peer(3, 8192, LayerRange { start: 0, end: 14 }, Some(28));
     lan_worker.listen_addr = "10.0.0.22:7778".into();
@@ -724,9 +744,11 @@ fn test_seed_bootstrap_resolver_strictly_prefers_port_7777_over_7778_and_7779() 
         "127.0.0.1:8787",
         false,
     );
-    assert!(cmds_lan[2]
-        .command
-        .contains("--bootstrap-peers <WORKER_1_PEER_ID>@<SEED_IP>:7777"));
+    assert!(
+        cmds_lan[2]
+            .command
+            .contains("--bootstrap-peers <WORKER_1_PEER_ID>@<SEED_IP>:7777")
+    );
     for cmd in &cmds_lan {
         assert!(
             cmd.command.contains("--cluster-secret <CLUSTER_SECRET>"),
@@ -753,12 +775,16 @@ fn test_seed_bootstrap_resolver_strictly_prefers_port_7777_over_7778_and_7779() 
         false,
     );
     assert_eq!(plan_lan.replica_node_commands.len(), 3);
-    assert!(plan_lan.replica_node_commands[0]
-        .command
-        .contains("--listen-addr 0.0.0.0:7777"));
-    assert!(plan_lan.replica_node_commands[1]
-        .command
-        .contains("--listen-addr 0.0.0.0:7778"));
+    assert!(
+        plan_lan.replica_node_commands[0]
+            .command
+            .contains("--listen-addr 0.0.0.0:7777")
+    );
+    assert!(
+        plan_lan.replica_node_commands[1]
+            .command
+            .contains("--listen-addr 0.0.0.0:7778")
+    );
     for cmd in &plan_lan.replica_node_commands {
         assert!(
             cmd.command.contains("--cluster-secret <CLUSTER_SECRET>"),
@@ -881,9 +907,11 @@ fn test_api_token_csprng_persistence_and_rotation() {
     assert_eq!(created_tok.len(), 64);
     assert!(path.ends_with(NODE_PROFILE_FILENAME));
     // Token-only node-profile.json must NOT mark workload setup as configured.
-    assert!(load_node_profile(&temp_dir)
-        .expect("load profile")
-        .is_none());
+    assert!(
+        load_node_profile(&temp_dir)
+            .expect("load profile")
+            .is_none()
+    );
 
     #[cfg(unix)]
     {

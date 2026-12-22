@@ -189,7 +189,10 @@ pub fn builtin_model_catalog() -> Vec<ModelBlueprint> {
             false,
             vec![Coding, AllRounder],
             "High-efficiency polyglot software engineering and refactoring model.",
-            &["Strong multi-language coding", "Fits 16 GB nodes & HA 2-replica clusters"],
+            &[
+                "Strong multi-language coding",
+                "Fits 16 GB nodes & HA 2-replica clusters",
+            ],
         ),
         bp(
             "qwen2.5-coder-14b",

@@ -4,6 +4,8 @@
 
 #[path = "hf_fetch_io.rs"]
 mod io;
+#[path = "shard_lock.rs"]
+pub(crate) mod shard_lock;
 
 use anyhow::{anyhow, bail, Context, Result};
 use compute_plane::{

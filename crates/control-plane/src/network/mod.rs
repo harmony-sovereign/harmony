@@ -22,8 +22,11 @@ mod handler;
 mod lan_dns;
 pub mod p2p_weights;
 mod receipt_key;
+pub mod rejection_log;
 mod rtt_receipts;
 
+#[cfg(test)]
+pub(crate) mod rejection_log_tests;
 #[cfg(test)]
 mod tests;
 
@@ -210,6 +213,7 @@ pub struct ControlPlaneNetwork {
     admission: Option<AdmissionConfig>,
     admitted_peers: Arc<Mutex<HashSet<PeerId>>>,
     admission_replay_cache: Mutex<HashMap<(PeerId, u64, u64), u64>>,
+    pub(super) rejection_limiter: Arc<rejection_log::RejectionLogLimiter>,
     receipt_signing_key: SigningKey,
     receipt_verifying_key: VerifyingKey,
     work_receipt_observer: RwLock<Option<WorkReceiptObserver>>,
@@ -327,6 +331,7 @@ impl ControlPlaneNetwork {
             admission: cfg.admission.clone(),
             admitted_peers,
             admission_replay_cache: Mutex::new(HashMap::new()),
+            rejection_limiter: Arc::new(rejection_log::RejectionLogLimiter::default()),
             receipt_signing_key,
             receipt_verifying_key,
             work_receipt_observer: RwLock::new(None),
@@ -415,6 +420,13 @@ impl ControlPlaneNetwork {
 
     pub(super) fn revoke_peer_admission(&self, peer_id: &str) {
         lock(&self.admitted_peers).remove(peer_id);
+    }
+
+    pub(super) fn is_peer_revoked(&self, peer_id: &str) -> bool {
+        self.registry
+            .revoked_peers_handle()
+            .read()
+            .is_ok_and(|revoked| revoked.contains(peer_id))
     }
 
     /// Dial one bootstrap peer (`[peer_id@]host:port`), take an initial RTT

@@ -5,6 +5,7 @@
 //! still pass pinned-identity TLS, admission proofs, and allowlist validation.
 
 use super::admission::{constant_time_tag_eq, hex_decode, hex_encode, lan_beacon_tag};
+use super::rejection_log::{RejectionReason, RejectionStage};
 use super::{
     lock, now_unix_ms, short, ControlPlaneNetwork, DEFAULT_QUIC_PORT, DIAL_BACKOFF,
     LAN_BEACON_MAGIC,
@@ -590,10 +591,30 @@ impl ControlPlaneNetwork {
                     if beacon.wire_version != WIRE_VERSION || beacon.peer_id == *net.local_peer_id() {
                         continue;
                     }
+                    if !net.registry.is_allowed_peer(&beacon.peer_id) {
+                        let reason = if net.is_peer_revoked(&beacon.peer_id) {
+                            RejectionReason::PeerRevoked
+                        } else {
+                            RejectionReason::PeerNotInAllowlist
+                        };
+                        net.rejection_limiter.emit_rejection_warn(
+                            Some(&beacon.peer_id),
+                            Some(from),
+                            RejectionStage::LanBeacon,
+                            reason,
+                        );
+                        continue;
+                    }
                     if net.should_ignore_lan_beacon_peer(&beacon.peer_id) {
                         continue;
                     }
                     if !net.verify_lan_beacon_admission(&beacon) {
+                        net.rejection_limiter.emit_rejection_warn(
+                            Some(&beacon.peer_id),
+                            Some(from),
+                            RejectionStage::LanBeacon,
+                            RejectionReason::AdmissionProofInvalid,
+                        );
                         continue;
                     }
 

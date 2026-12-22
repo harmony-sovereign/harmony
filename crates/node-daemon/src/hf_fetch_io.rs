@@ -1,6 +1,7 @@
 //! HTTP client, redirect allowlisting, streaming `.part` downloads, and
 //! SHA-256 verification helpers for [`hf_fetch`](super).
 
+use super::shard_lock::{acquire_artifact_lock_async, sweep_orphaned_parts, PartFileGuard};
 use super::{
     is_allowed_artifact_rel_path, needed_shards_for_range, validate_hf_revision, validate_repo_id,
     HfModelMetadata,
@@ -14,8 +15,8 @@ use compute_plane::{
 use protocol::LayerRange;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::io::{ErrorKind, Write};
+use std::path::Path;
 use tokio::io::{AsyncWriteExt, BufWriter};
 
 /// Return `true` when `url` is an HTTPS Hugging Face Hub or CDN/LFS/Xet redirect target.
@@ -89,6 +90,9 @@ async fn record_verified_lock_entry(
     sha256_hex: &str,
     security: &ModelLoadSecurity,
 ) -> Result<()> {
+    let _manifest_lock =
+        acquire_artifact_lock_async(cache_dir, VERIFIED_LOCK_FILENAME, security.allow_symlinks)
+            .await?;
     let dir = cache_dir.to_path_buf();
     let name = rel_path.to_string();
     let digest = sha256_hex.to_ascii_lowercase();
@@ -114,11 +118,25 @@ async fn record_verified_lock_entry(
             out.push_str(&format!("{hash}  {file}\n"));
         }
         let target = dir.join(VERIFIED_LOCK_FILENAME);
-        let part = dir.join(format!("{VERIFIED_LOCK_FILENAME}.part"));
-        std::fs::write(&part, out.as_bytes())
-            .with_context(|| format!("writing {}", part.display()))?;
-        std::fs::rename(&part, &target)
-            .with_context(|| format!("renaming {} -> {}", part.display(), target.display()))?;
+        let mut part_guard = PartFileGuard::new(&target);
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(part_guard.path())
+                .with_context(|| format!("creating {}", part_guard.path().display()))?;
+            f.write_all(out.as_bytes())
+                .with_context(|| format!("writing {}", part_guard.path().display()))?;
+            f.sync_all()
+                .with_context(|| format!("syncing {}", part_guard.path().display()))?;
+        }
+        part_guard.commit_rename(&target).with_context(|| {
+            format!(
+                "renaming {} -> {}",
+                part_guard.path().display(),
+                target.display()
+            )
+        })?;
         Ok::<(), anyhow::Error>(())
     })
     .await
@@ -185,6 +203,23 @@ pub(super) async fn verify_cached_artifact(
     Ok(())
 }
 
+fn merge_manifests(
+    caller_manifest: Option<&HashMap<String, String>>,
+    disk_manifest: Option<HashMap<String, String>>,
+) -> Option<HashMap<String, String>> {
+    match (caller_manifest, disk_manifest) {
+        (None, None) => None,
+        (Some(c), None) => Some(c.clone()),
+        (None, Some(d)) => Some(d),
+        (Some(c), Some(mut d)) => {
+            for (k, v) in c {
+                d.insert(k.clone(), v.clone());
+            }
+            Some(d)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn ensure_shard_downloaded(
     p2p_net: Option<&control_plane::ControlPlaneNetwork>,
@@ -198,6 +233,44 @@ pub(super) async fn ensure_shard_downloaded(
     security: &ModelLoadSecurity,
     manifest: Option<&HashMap<String, String>>,
 ) -> Result<()> {
+    validate_repo_id(repo_id)?;
+    if let Some(rev) = revision {
+        validate_hf_revision(rev)?;
+    }
+    if !is_allowed_artifact_rel_path(shard) {
+        bail!("refusing unsafe Hugging Face artifact path '{shard}'");
+    }
+    tokio::fs::create_dir_all(cache_dir)
+        .await
+        .with_context(|| format!("creating {}", cache_dir.display()))?;
+    let _shard_lock =
+        acquire_artifact_lock_async(cache_dir, shard, security.allow_symlinks).await?;
+
+    let fresh_manifest = load_manifest_async(cache_dir, security).await?;
+    let effective_manifest = merge_manifests(manifest, fresh_manifest);
+    match tokio::fs::symlink_metadata(target).await {
+        Ok(_) => {
+            verify_cached_artifact(
+                cache_dir,
+                shard,
+                security,
+                effective_manifest.as_ref(),
+                security.require_checksums,
+                true,
+            )
+            .await?;
+            tracing::info!(
+                artifact = %shard,
+                "reusing Hugging Face artifact downloaded by co-located worker"
+            );
+            return Ok(());
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("checking {}", target.display()));
+        }
+    }
+
     let fetched_p2p = match p2p_net {
         Some(net) => match net.fetch_shard_p2p(repo_id, shard, target).await {
             Ok(hit) => hit,
@@ -209,7 +282,7 @@ pub(super) async fn ensure_shard_downloaded(
         None => false,
     };
     if fetched_p2p {
-        if let Some(m) = manifest {
+        if let Some(m) = effective_manifest.as_ref() {
             let shard_clone = shard.to_string();
             let target_clone = target.to_path_buf();
             let m_clone = m.clone();
@@ -231,8 +304,16 @@ pub(super) async fn ensure_shard_downloaded(
         }
         return Ok(());
     }
-    download_if_missing_with_options(
-        client, base_url, repo_id, revision, shard, cache_dir, false, security, manifest,
+    download_if_missing_holding_lock(
+        client,
+        base_url,
+        repo_id,
+        revision,
+        shard,
+        cache_dir,
+        false,
+        security,
+        effective_manifest.as_ref(),
     )
     .await
     .with_context(|| format!("downloading required shard {shard}"))?;
@@ -371,6 +452,73 @@ pub(super) async fn download_if_missing_with_options(
         }
     }
 
+    tokio::fs::create_dir_all(cache_dir)
+        .await
+        .with_context(|| format!("creating {}", cache_dir.display()))?;
+    let _artifact_lock =
+        acquire_artifact_lock_async(cache_dir, rel_path, security.allow_symlinks).await?;
+    let fresh_manifest = load_manifest_async(cache_dir, security).await?;
+    let effective_manifest = merge_manifests(manifest, fresh_manifest);
+
+    match tokio::fs::symlink_metadata(&target).await {
+        Ok(_) => {
+            let is_weight = is_valid_safetensors_filename(rel_path)
+                || rel_path == "model.safetensors.index.json";
+            verify_cached_artifact(
+                cache_dir,
+                rel_path,
+                security,
+                effective_manifest.as_ref(),
+                security.require_checksums,
+                is_weight,
+            )
+            .await?;
+            tracing::info!(
+                artifact = %rel_path,
+                "reusing Hugging Face artifact downloaded by co-located worker"
+            );
+            return Ok(true);
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("checking {}", target.display()));
+        }
+    }
+
+    download_if_missing_holding_lock(
+        client,
+        base_url,
+        repo_id,
+        revision,
+        rel_path,
+        cache_dir,
+        optional,
+        security,
+        effective_manifest.as_ref(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_if_missing_holding_lock(
+    client: Option<&reqwest::Client>,
+    base_url: &str,
+    repo_id: &str,
+    revision: Option<&str>,
+    rel_path: &str,
+    cache_dir: &Path,
+    optional: bool,
+    security: &ModelLoadSecurity,
+    manifest: Option<&HashMap<String, String>>,
+) -> Result<bool> {
+    let dir_for_sweep = cache_dir.to_path_buf();
+    let name_for_sweep = rel_path.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        sweep_orphaned_parts(&dir_for_sweep, &name_for_sweep, std::time::Duration::ZERO)
+    })
+    .await;
+
+    let target = cache_dir.join(rel_path);
     let Some(client) = client else {
         if optional
             && rel_path == "model.safetensors.index.json"
@@ -451,7 +599,8 @@ async fn stream_verified_to_part(
     tokio::fs::create_dir_all(parent)
         .await
         .with_context(|| format!("creating {}", parent.display()))?;
-    let part = PathBuf::from(format!("{}.part", target.display()));
+    let mut part_guard = PartFileGuard::new(target);
+    let part = part_guard.path().to_path_buf();
     let file = tokio::fs::File::create(&part)
         .await
         .with_context(|| format!("creating {}", part.display()))?;
@@ -514,25 +663,18 @@ async fn stream_verified_to_part(
     .await;
     drop(writer);
 
-    if let Err(err) = stream_res {
-        let _ = tokio::fs::remove_file(&part).await;
-        return Err(err);
-    }
+    stream_res?;
 
     let actual_sha256 = encode_hex_lower(&hasher.finalize());
     if let Some(expected) = expected_sha256 {
         if actual_sha256 != expected {
-            let _ = tokio::fs::remove_file(&part).await;
             bail!("SHA-256 mismatch for '{rel_path}': expected {expected}, got {actual_sha256}");
         }
     }
 
-    if let Err(err) = tokio::fs::rename(&part, target)
+    part_guard
+        .commit_rename_async(target)
         .await
-        .with_context(|| format!("renaming {} -> {}", part.display(), target.display()))
-    {
-        let _ = tokio::fs::remove_file(&part).await;
-        return Err(err);
-    }
+        .with_context(|| format!("renaming {} -> {}", part.display(), target.display()))?;
     Ok(())
 }

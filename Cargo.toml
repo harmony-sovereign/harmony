@@ -61,6 +61,8 @@ half = { version = "2.7", default-features = false, features = ["std", "bytemuck
 bytemuck = "1.25"
 # libc: Linux-only SO_BUSY_POLL UDP socket tuning in control-plane.
 libc = "0.2"
+# windows-sys: Windows LockFileEx OS file locking in node-daemon.
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
 # rayon: data-parallel worker pool for CPU-bound TurboQuant batch quantization and dot-product kernels.
 rayon = "1.12"
 # tantivy: pure-Rust MIT embedded full-text BM25 lexical search engine for hybrid federated RAG.
@@ -89,3 +91,6 @@ opt-level = 1
 # kernels (candle, gemm) are otherwise 10-50x too slow for the debug-profile tests.
 [profile.dev.package."*"]
 opt-level = 3
+
+[patch.crates-io]
+candle-kernels = { path = "vendor/candle-kernels" }

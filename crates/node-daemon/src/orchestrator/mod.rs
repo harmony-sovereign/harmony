@@ -20,21 +20,20 @@ pub mod scanner;
 mod tests;
 
 use crate::audit_log::spawn_work_receipt_audit_log;
-use crate::cli::swarm_config::{detect_primary_lan_ip, SwarmJoinUri};
 use crate::cli::Config;
+use crate::cli::swarm_config::{SwarmJoinUri, detect_primary_lan_ip};
 use crate::client::{ClientConfig, GenerationReport, SwarmClient};
 use crate::handler::{HandlerStats, NodeHandler, SharedEngine};
-use crate::http_api::{spawn_http_api_with_tls, HttpApiState, HttpTlsConfig};
-use crate::lora_sync::{load_adapters_from_dir_with_security, AdapterStore};
+use crate::http_api::{HttpApiState, HttpTlsConfig, spawn_http_api_with_tls};
+use crate::lora_sync::{AdapterStore, load_adapters_from_dir_with_security};
 use crate::profiler::{HardwareProfile, ResourcePledge};
 use crate::rag::{self, KnowledgeState};
 use crate::rlm_dispatch::DeepResearchReport;
 use crate::rlm_planner::DEFAULT_SCRIPT;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use builders::{
-    build_drafter, build_engine, derive_cluster_secret_key, fallback_total_layers,
+    BuiltEngine, build_drafter, build_engine, derive_cluster_secret_key, fallback_total_layers,
     read_allowed_peers_from_file, read_api_key_from_file, read_cluster_secret_from_file,
-    BuiltEngine,
 };
 pub use builders::{
     default_gpu_vram_pledge_gb, infer_total_layers_from_sibling_config, read_api_key_file_sync,
@@ -47,7 +46,7 @@ use control_plane::{
 use knowledge_plane::{EmbeddingProvider, RetrievedChunk};
 use latency_engine::ActivationQuantizer;
 pub use membership::{
-    compute_auto_layer_gap_diagnostic, format_auto_layer_gap_warning, AutoLayerGapDiagnostic,
+    AutoLayerGapDiagnostic, compute_auto_layer_gap_diagnostic, format_auto_layer_gap_warning,
 };
 use membership::{node_role, resolve_addr, spawn_load_reporter, spawn_session_reaper};
 use protocol::{
@@ -109,7 +108,7 @@ impl EngineKind {
 }
 
 #[cfg(test)]
-use runner::{run_plan, RunPlan};
+use runner::{RunPlan, run_plan};
 
 /// Outcome of [`Orchestrator::answer_query`].
 #[derive(Debug, Clone)]
@@ -684,6 +683,7 @@ impl Orchestrator {
                 max_idle_timeout: idle_timeout,
                 keep_alive_interval: keep_alive,
                 udp_busy_poll_us: config.udp_busy_poll_us,
+                mtu_discovery_upper_bound: config.mtu_upper_bound,
                 simulated_rtt_ms: config.simulate_wan_rtt_ms,
                 simulated_jitter_ms: config.simulate_wan_jitter_ms,
                 identity_dir: config.data_dir.clone(),

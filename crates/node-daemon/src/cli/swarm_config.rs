@@ -363,6 +363,8 @@ pub struct SavedSwarmConfig {
     pub air_gapped: bool,
     #[serde(default)]
     pub wire_quant: Option<protocol::WireQuantMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu_upper_bound: Option<u16>,
     pub updated_at_unix_ms: u64,
 }
 
@@ -534,6 +536,14 @@ pub fn build_runtime_config(saved: &SavedSwarmConfig, base_args: &CliArgs) -> Re
             cfg.wire_quant_mode = wq;
             cfg.wire_quant_explicit = true;
             cfg.wire_dtype = cfg.effective_wire_dtype();
+        }
+    }
+    if base_args.mtu_upper_bound.is_none() {
+        if let Some(mtu) = saved.mtu_upper_bound {
+            if mtu != 0 && !(1200..=65527).contains(&mtu) {
+                bail!("saved config.toml mtu_upper_bound must be 0 or 1200..=65527, got {mtu}");
+            }
+            cfg.mtu_upper_bound = mtu;
         }
     }
     Ok(cfg)

@@ -127,9 +127,9 @@ async fn query_requires_a_query_driving_mode() {
 
 fn write_test_chatml_tokenizer(name: &str) -> std::path::PathBuf {
     use std::collections::HashMap;
+    use tokenizers::AddedToken;
     use tokenizers::models::wordlevel::WordLevel;
     use tokenizers::pre_tokenizers::whitespace::Whitespace;
-    use tokenizers::AddedToken;
 
     let words = [
         "[UNK]",
@@ -538,8 +538,8 @@ async fn test_standalone_seed_auto_layers_claims_local_slice_without_bootstrap_p
 }
 
 #[tokio::test]
-async fn test_gateway_with_candle_tokenizer_kind_and_no_assigned_layers_clamps_synthetic_speculation(
-) {
+async fn test_gateway_with_candle_tokenizer_kind_and_no_assigned_layers_clamps_synthetic_speculation()
+ {
     let gateway = Orchestrator::start_with_engine(
         Config {
             mode: NodeMode::Hybrid,
@@ -595,9 +595,11 @@ async fn non_loopback_auto_generates_and_persists_cluster_secret() {
         .to_string();
     assert_eq!(secret_probe.len(), 64);
     assert!(dir_probe.join("cluster.secret").is_file());
-    assert!(node_probe
-        .join_uri()
-        .is_some_and(|u| u.starts_with("swarm://") && u.contains(&secret_probe)));
+    assert!(
+        node_probe
+            .join_uri()
+            .is_some_and(|u| u.starts_with("swarm://") && u.contains(&secret_probe))
+    );
     assert!(node_probe.network().has_admission_control());
     node_probe.shutdown().await;
 

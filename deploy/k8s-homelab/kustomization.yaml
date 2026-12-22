@@ -7,7 +7,7 @@ resources:
 images:
   - name: ghcr.io/harmony-sovereign/harmony
     newName: localhost/harmony
-    newTag: "0e34141-tls"
+    newTag: "8cafd7b"
 
 generatorOptions:
   disableNameSuffixHash: true

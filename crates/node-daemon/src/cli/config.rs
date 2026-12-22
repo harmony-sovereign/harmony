@@ -22,6 +22,7 @@ pub struct Config {
     pub wire_quant_mode: WireQuantMode,
     pub wire_quant_explicit: bool,
     pub udp_busy_poll_us: u32,
+    pub mtu_upper_bound: u16,
     pub quic_timeout_ms: u32,
     pub stage_timeout_secs: Option<u64>,
     pub quic_idle_timeout_ms: u32,
@@ -255,6 +256,7 @@ impl Default for Config {
             wire_quant_mode: DEFAULT_WIRE_QUANT,
             wire_quant_explicit: false,
             udp_busy_poll_us: 50,
+            mtu_upper_bound: 1452,
             quic_timeout_ms: 5000,
             stage_timeout_secs: None,
             quic_idle_timeout_ms: 1200,
@@ -509,6 +511,36 @@ impl From<CliArgs> for Config {
                     .and_then(|v| v.trim().parse::<u32>().ok())
             })
             .unwrap_or(50);
+        let mtu_upper_bound = a
+            .mtu_upper_bound
+            .or_else(|| {
+                std::env::var("HARMONY_MTU_UPPER_BOUND")
+                    .ok()
+                    .and_then(|v| {
+                        let trimmed = v.trim();
+                        if trimmed.is_empty() {
+                            return None;
+                        }
+                        match trimmed.parse::<u16>() {
+                            Ok(b) if b == 0 || (1200..=65527).contains(&b) => Some(b),
+                            Ok(b) => {
+                                warn!(
+                                    bound = b,
+                                    "ignoring invalid HARMONY_MTU_UPPER_BOUND (must be 0 or 1200..=65527); using default 1452"
+                                );
+                                None
+                            }
+                            Err(err) => {
+                                warn!(
+                                    error = %err,
+                                    "ignoring unparseable HARMONY_MTU_UPPER_BOUND; using default 1452"
+                                );
+                                None
+                            }
+                        }
+                    })
+            })
+            .unwrap_or(1452);
         let (api_key, api_key_was_placeholder) =
             sanitize_secret_option(a.api_key.or_else(|| std::env::var("HARMONY_API_KEY").ok()));
         if api_key_was_placeholder {
@@ -563,6 +595,7 @@ impl From<CliArgs> for Config {
             wire_quant_mode,
             wire_quant_explicit,
             udp_busy_poll_us,
+            mtu_upper_bound,
             quic_timeout_ms: a.quic_timeout_ms,
             stage_timeout_secs: a.stage_timeout_secs.or_else(|| {
                 std::env::var("HARMONY_STAGE_TIMEOUT_SECS")

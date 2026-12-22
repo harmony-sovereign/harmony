@@ -387,7 +387,11 @@ async fn test_wan_bbr_flow_windows_and_persistent_bidi_stream_pooling() {
     assert_eq!(cfg.connection_receive_window_bytes, 32 * 1024 * 1024);
     assert_eq!(cfg.send_window_bytes, 32 * 1024 * 1024);
     assert_eq!(cfg.initial_rtt, Duration::from_millis(10));
-    assert_eq!(cfg.mtu_discovery_upper_bound, 9000);
+    assert_eq!(
+        cfg.mtu_discovery_upper_bound,
+        DEFAULT_MTU_DISCOVERY_UPPER_BOUND
+    );
+    assert_eq!(cfg.mtu_discovery_upper_bound, 1452);
     assert_eq!(cfg.udp_recv_buffer_bytes, 16 * 1024 * 1024);
     assert_eq!(cfg.udp_send_buffer_bytes, 16 * 1024 * 1024);
     assert_eq!(cfg.udp_busy_poll_us, 50);
@@ -959,7 +963,10 @@ async fn pre_admission_rejected_frame_logs_underlying_transport_error() {
         .request(&peer, &Message::Ack(Ack))
         .await
         .expect_err("disallowed pre-admission frame must be rejected");
-    assert!(matches!(err, TransportError::Io(_)), "unexpected err: {err}");
+    assert!(
+        matches!(err, TransportError::Io(_)),
+        "unexpected err: {err}"
+    );
 
     tokio::time::sleep(Duration::from_millis(50)).await;
     let recorded = lock(&capture.events).clone();
@@ -1040,3 +1047,118 @@ async fn superseded_unadmitted_connection_with_idle_ping_stream_does_not_emit_ad
     let _ = std::fs::remove_dir_all(id_dir);
 }
 
+#[tokio::test]
+async fn test_validate_mtu_upper_bound_zero_disables() {
+    assert_eq!(validate_mtu_discovery_upper_bound(0), Ok(0));
+
+    let cfg = TransportConfig {
+        mtu_discovery_upper_bound: 0,
+        ..TransportConfig::default()
+    };
+    let server = node(cfg.clone());
+    let client = node(cfg);
+    let peer = client
+        .connect(server.local_addr().unwrap(), None)
+        .await
+        .unwrap();
+    let reply = client
+        .request(&peer, &Message::Ping(Ping { nonce: 42 }))
+        .await
+        .unwrap();
+    assert_eq!(reply, Message::Pong(Pong { nonce: 42 }));
+
+    client.shutdown().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_validate_mtu_upper_bound_rejects_below_1200() {
+    for invalid in [1u16, 576, 1199] {
+        let err = validate_mtu_discovery_upper_bound(invalid)
+            .expect_err("sub-1200 non-zero MTU upper bound must be rejected");
+        assert!(
+            err.contains("1200") && err.contains("0"),
+            "error should mention 0 and 1200: {err}"
+        );
+    }
+
+    let err = QuicTransport::bind(
+        loopback(),
+        TransportConfig {
+            mtu_discovery_upper_bound: 1199,
+            ..TransportConfig::default()
+        },
+        Arc::new(Echo),
+    )
+    .err()
+    .expect("QuicTransport::bind must reject mtu_discovery_upper_bound < 1200");
+    assert!(
+        matches!(err, TransportError::Bind(_)),
+        "expected TransportError::Bind, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_validate_mtu_upper_bound_accepts_1452_and_9000() {
+    assert_eq!(MIN_QUIC_MTU_UPPER_BOUND, 1200);
+    assert_eq!(DEFAULT_MTU_DISCOVERY_UPPER_BOUND, 1452);
+
+    for valid in [1200u16, 1452, 9000, 65527] {
+        assert_eq!(validate_mtu_discovery_upper_bound(valid), Ok(valid));
+    }
+
+    for bound in [1452u16, 9000] {
+        let cfg = TransportConfig {
+            mtu_discovery_upper_bound: bound,
+            ..TransportConfig::default()
+        };
+        let server = node(cfg.clone());
+        let client = node(cfg);
+        let peer = client
+            .connect(server.local_addr().unwrap(), None)
+            .await
+            .unwrap();
+        let reply = client
+            .request(
+                &peer,
+                &Message::Ping(Ping {
+                    nonce: u64::from(bound),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            reply,
+            Message::Pong(Pong {
+                nonce: u64::from(bound)
+            })
+        );
+
+        client.shutdown().await;
+        server.shutdown().await;
+    }
+}
+
+#[test]
+fn test_validate_mtu_upper_bound_rejects_above_max_udp_payload() {
+    for invalid in [65528u16, u16::MAX] {
+        let err = validate_mtu_discovery_upper_bound(invalid)
+            .expect_err("MTU upper bound > 65527 must be rejected");
+        assert!(err.contains("65527"), "unexpected error: {err}");
+    }
+
+    let err = QuicTransport::bind(
+        loopback(),
+        TransportConfig {
+            mtu_discovery_upper_bound: 65528,
+            ..TransportConfig::default()
+        },
+        Arc::new(Echo),
+    )
+    .err()
+    .expect("QuicTransport::bind must reject mtu_discovery_upper_bound > 65527");
+    assert!(
+        matches!(err, TransportError::Bind(_)),
+        "expected TransportError::Bind, got {err:?}"
+    );
+}

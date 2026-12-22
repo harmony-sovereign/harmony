@@ -236,6 +236,16 @@ fn parse_early_exit_threshold(s: &str) -> Result<f32, String> {
     Ok(v)
 }
 
+fn parse_mtu_upper_bound(s: &str) -> Result<u16, String> {
+    let v: u16 = s.parse().map_err(|_| format!("'{s}' is not a valid u16"))?;
+    if v != 0 && !(1200..=65527).contains(&v) {
+        return Err(format!(
+            "--mtu-upper-bound must be 0 (disable DPLPMTUD) or >= 1200 (RFC 9000 QUIC minimum, max 65527), got {v}"
+        ));
+    }
+    Ok(v)
+}
+
 pub(super) fn listen_addr_is_local_or_private(addr: &str) -> bool {
     let Ok(sock) = addr.parse::<SocketAddr>() else {
         return false;
@@ -299,6 +309,10 @@ pub struct CliArgs {
     /// Linux `SO_BUSY_POLL` UDP socket polling hint in microseconds (`0` disables; also `HARMONY_UDP_BUSY_POLL_US`).
     #[arg(long, value_name = "US", global = true)]
     pub udp_busy_poll_us: Option<u32>,
+
+    /// DPLPMTUD maximum UDP payload probe bound in bytes (`0` disables DPLPMTUD, `1200..=65527` enables; also `HARMONY_MTU_UPPER_BOUND`, default: `1452`).
+    #[arg(long, value_parser = parse_mtu_upper_bound, value_name = "BYTES", global = true)]
+    pub mtu_upper_bound: Option<u16>,
 
     /// Per-hop QUIC request timeout in milliseconds.
     #[arg(long, default_value_t = 5000)]

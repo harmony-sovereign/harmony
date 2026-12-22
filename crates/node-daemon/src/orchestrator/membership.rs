@@ -2,12 +2,12 @@
 //! advertisement, and background load-reporter / session-reaper loops.
 
 use super::builders::candle_device_preference;
-use super::{short, EngineKind, Orchestrator};
+use super::{EngineKind, Orchestrator, short};
 use crate::cli::NodeMode;
 use crate::handler::{NodeHandler, SharedEngine};
 use crate::hf_fetch;
 use crate::profiler;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use compute_plane::CandleSliceBackend;
 use control_plane::ControlPlaneNetwork;
 use protocol::{

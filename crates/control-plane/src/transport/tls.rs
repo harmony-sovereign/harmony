@@ -7,12 +7,12 @@
 //! without holding its private key and unauthorized/revoked peers are rejected
 //! during the TLS handshake.
 
-use super::{tls_err, TransportConfig, TransportResult};
+use super::{TransportConfig, TransportResult, tls_err};
 use protocol::PeerId;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{
-    verify_tls12_signature, verify_tls13_signature, CryptoProvider, WebPkiSupportedAlgorithms,
+    CryptoProvider, WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
@@ -50,6 +50,10 @@ impl PeerCertVerifier {
         match self.acl.revoked_peers.read() {
             Ok(revoked) => {
                 if revoked.contains(&peer_id) {
+                    super::rejection::record_tls_rejection(
+                        &peer_id,
+                        super::rejection::TlsRejectionReason::PeerRevoked,
+                    );
                     return Err(rustls::Error::InvalidCertificate(
                         rustls::CertificateError::Revoked,
                     ));
@@ -63,6 +67,10 @@ impl PeerCertVerifier {
             Ok(allowed) => {
                 if let Some(set) = allowed.as_ref() {
                     if !set.contains(&peer_id) {
+                        super::rejection::record_tls_rejection(
+                            &peer_id,
+                            super::rejection::TlsRejectionReason::PeerNotInAllowlist,
+                        );
                         return Err(rustls::Error::InvalidCertificate(
                             rustls::CertificateError::ApplicationVerificationFailure,
                         ));
@@ -341,7 +349,9 @@ pub(super) fn build_identity(
         cfg.initial_rtt
     };
     transport.initial_rtt(init_rtt.max(Duration::from_millis(1)));
-    if cfg.mtu_discovery_upper_bound >= 1200 {
+    if cfg.mtu_discovery_upper_bound == 0 {
+        transport.mtu_discovery_config(None);
+    } else if cfg.mtu_discovery_upper_bound >= super::MIN_QUIC_MTU_UPPER_BOUND {
         let mut mtu = quinn::MtuDiscoveryConfig::default();
         mtu.upper_bound(cfg.mtu_discovery_upper_bound);
         transport.mtu_discovery_config(Some(mtu));
