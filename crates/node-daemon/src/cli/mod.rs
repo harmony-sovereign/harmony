@@ -12,7 +12,7 @@ pub use config::Config;
 use crate::orchestrator::model_catalog::WorkloadKind;
 use crate::orchestrator::scanner::ResourcePreset;
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
-use protocol::{KvQuantMode, NodeRole, WireDType};
+use protocol::{KvQuantMode, NodeRole, WireDType, WireQuantMode};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
@@ -236,6 +236,16 @@ fn parse_early_exit_threshold(s: &str) -> Result<f32, String> {
     Ok(v)
 }
 
+fn parse_mtu_upper_bound(s: &str) -> Result<u16, String> {
+    let v: u16 = s.parse().map_err(|_| format!("'{s}' is not a valid u16"))?;
+    if v != 0 && !(1200..=65527).contains(&v) {
+        return Err(format!(
+            "--mtu-upper-bound must be 0 (disable DPLPMTUD) or >= 1200 (RFC 9000 QUIC minimum, max 65527), got {v}"
+        ));
+    }
+    Ok(v)
+}
+
 pub(super) fn listen_addr_is_local_or_private(addr: &str) -> bool {
     let Ok(sock) = addr.parse::<SocketAddr>() else {
         return false;
@@ -292,9 +302,17 @@ pub struct CliArgs {
     #[arg(long, value_enum, value_name = "DTYPE", global = true)]
     pub wire_dtype: Option<WireDTypeArg>,
 
+    /// Wire activation quantization policy (`fp16`, `int8`, `auto`; also `HARMONY_WIRE_QUANT`, default: `fp16`).
+    #[arg(long, value_name = "MODE", global = true)]
+    pub wire_quant: Option<WireQuantMode>,
+
     /// Linux `SO_BUSY_POLL` UDP socket polling hint in microseconds (`0` disables; also `HARMONY_UDP_BUSY_POLL_US`).
     #[arg(long, value_name = "US", global = true)]
     pub udp_busy_poll_us: Option<u32>,
+
+    /// DPLPMTUD maximum UDP payload probe bound in bytes (`0` disables DPLPMTUD, `1200..=65527` enables; also `HARMONY_MTU_UPPER_BOUND`, default: `1452`).
+    #[arg(long, value_parser = parse_mtu_upper_bound, value_name = "BYTES", global = true)]
+    pub mtu_upper_bound: Option<u16>,
 
     /// Per-hop QUIC request timeout in milliseconds.
     #[arg(long, default_value_t = 5000)]
@@ -783,6 +801,22 @@ pub struct CliArgs {
     /// Disable the animated CLI startup display and render a single static frame.
     #[arg(long, action = ArgAction::SetTrue, global = true)]
     pub no_anim: bool,
+
+    /// Comma-separated PCI-ordered CUDA GPU indices to use (e.g. `1` or `0,1`; also `HARMONY_GPU_INDEX`).
+    #[arg(long, value_delimiter = ',', value_name = "INDICES", global = true)]
+    pub gpu_index: Vec<usize>,
+
+    /// Disable automatic multi-GPU supervisor fan-out when >= 2 GPUs are detected (also `HARMONY_NO_MULTI_GPU=1`).
+    #[arg(long, action = ArgAction::SetTrue, global = true)]
+    pub no_multi_gpu: bool,
+
+    /// VRAM headroom in MB reserved per GPU for WDDM/OS/CUDA context before layer partitioning (also `HARMONY_VRAM_HEADROOM_MB`).
+    #[arg(long, value_name = "MB", global = true)]
+    pub vram_headroom_mb: Option<u32>,
+
+    /// Internal guard flag set by the multi-GPU supervisor when spawning per-GPU child workers.
+    #[arg(long, hide = true, action = ArgAction::SetTrue, global = true)]
+    pub supervisor_child: bool,
 }
 
 impl CliArgs {

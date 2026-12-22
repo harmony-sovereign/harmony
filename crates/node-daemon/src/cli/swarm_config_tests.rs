@@ -177,6 +177,8 @@ fn saved_swarm_config_toml_round_trips_and_maps_all_runtime_flags() {
         contribute_ram_gb: 8.5,
         contribute_vram_gb: 6.0,
         air_gapped: false,
+        wire_quant: Some(protocol::WireQuantMode::Auto),
+        mtu_upper_bound: None,
         updated_at_unix_ms: 1_700_000_000_000,
     };
 
@@ -218,6 +220,17 @@ fn saved_swarm_config_toml_round_trips_and_maps_all_runtime_flags() {
     assert_eq!(runtime.contribute_ram_gb, Some(8.5));
     assert_eq!(runtime.contribute_vram_gb, Some(6.0));
     assert!(!runtime.air_gapped);
+    assert_eq!(runtime.wire_quant_mode, protocol::WireQuantMode::Auto);
+    assert!(runtime.wire_quant_explicit);
+
+    // Explicit CLI --wire-quant overrides saved config.toml wire_quant
+    let cli_override = CliArgs::try_parse_from(["harmony", "--wire-quant", "int8"]).unwrap();
+    let overridden_rt = build_runtime_config(&loaded, &cli_override).unwrap();
+    assert_eq!(overridden_rt.wire_quant_mode, protocol::WireQuantMode::Int8);
+    assert_eq!(
+        overridden_rt.effective_wire_dtype(),
+        protocol::WireDType::Int8PerToken
+    );
 
     let mut air_gapped_saved = saved.clone();
     air_gapped_saved.listen_addr = "0.0.0.0:7777".to_string();
@@ -226,6 +239,54 @@ fn saved_swarm_config_toml_round_trips_and_maps_all_runtime_flags() {
     assert!(air_gapped_rt.air_gapped);
     assert!(!air_gapped_rt.lan_discovery);
     assert!(air_gapped_rt.trusted_providers.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_saved_swarm_config_roundtrips_mtu_upper_bound() {
+    let _env = crate::cli::tests::EnvGuard::acquire();
+    std::env::remove_var("HARMONY_MTU_UPPER_BOUND");
+    let dir = temp_test_dir("toml_mtu_cfg");
+    let model_dir = dir.join("qwen-local");
+    std::fs::create_dir_all(&model_dir).unwrap();
+    let tok_path = model_dir.join("tokenizer.json");
+    std::fs::write(&tok_path, "{}").unwrap();
+
+    let saved = SavedSwarmConfig {
+        schema_version: 1,
+        role: SwarmRole::GatewayWorker,
+        listen_addr: "0.0.0.0:7777".to_string(),
+        http_listen_addr: "127.0.0.1:8787".to_string(),
+        identity_file: dir.join("identity.key"),
+        cluster_secret_file: dir.join("cluster.secret"),
+        bootstrap_peers: vec![format!("{}@192.168.1.10:7777", "b".repeat(64))],
+        model_source: ModelSourceConfig::Local {
+            candle_model: model_dir,
+            tokenizer_path: tok_path,
+        },
+        layers: "auto".to_string(),
+        resource_preset: WizardResourcePreset::Balanced,
+        contribute_ram_gb: 8.0,
+        contribute_vram_gb: 6.0,
+        air_gapped: false,
+        wire_quant: None,
+        mtu_upper_bound: Some(9000),
+        updated_at_unix_ms: 1_700_000_000_000,
+    };
+
+    save_swarm_config(&dir, &saved).unwrap();
+    let loaded = load_swarm_config(&dir).unwrap().unwrap();
+    assert_eq!(loaded.mtu_upper_bound, Some(9000));
+
+    let base_args = CliArgs::try_parse_from(["harmony"]).unwrap();
+    let runtime = build_runtime_config(&loaded, &base_args).unwrap();
+    assert_eq!(runtime.mtu_upper_bound, 9000);
+
+    // Explicit CLI --mtu-upper-bound overrides saved config.toml value.
+    let cli_override = CliArgs::try_parse_from(["harmony", "--mtu-upper-bound", "0"]).unwrap();
+    let overridden = build_runtime_config(&loaded, &cli_override).unwrap();
+    assert_eq!(overridden.mtu_upper_bound, 0);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -544,6 +544,8 @@ pub fn run_wizard_with_opts<R: BufRead, W: Write>(
                             contribute_ram_gb: existing.contribute_ram_gb,
                             contribute_vram_gb: existing.contribute_vram_gb,
                             air_gapped: existing.air_gapped || base_args.effective_air_gapped(),
+                            wire_quant: base_args.wire_quant.or(existing.wire_quant),
+                            mtu_upper_bound: base_args.mtu_upper_bound.or(existing.mtu_upper_bound),
                             updated_at_unix_ms: now_unix_ms(),
                         };
                         save_swarm_config(&isolated_dir, &secondary_saved)?;
@@ -616,6 +618,8 @@ pub fn run_wizard_with_opts<R: BufRead, W: Write>(
         contribute_ram_gb,
         contribute_vram_gb,
         air_gapped: base_args.effective_air_gapped(),
+        wire_quant: base_args.wire_quant,
+        mtu_upper_bound: base_args.mtu_upper_bound,
         updated_at_unix_ms: now_unix_ms(),
     };
     save_swarm_config(&opts.data_dir, &saved)?;

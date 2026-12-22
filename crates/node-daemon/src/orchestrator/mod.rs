@@ -504,6 +504,28 @@ impl Orchestrator {
                 );
             }
         }
+        if config.wire_dtype_explicit {
+            info!(
+                wire_dtype = config.effective_wire_dtype().as_str(),
+                "Wire activation codec: {} (explicit --wire-dtype)",
+                config.effective_wire_dtype().as_str()
+            );
+        } else {
+            match (config.wire_quant_mode, config.wire_quant_explicit) {
+                (protocol::WireQuantMode::Fp16, false) => {
+                    info!("Wire activation codec: fp16 (default)");
+                }
+                (protocol::WireQuantMode::Fp16, true) => {
+                    info!("Wire activation codec: fp16");
+                }
+                (protocol::WireQuantMode::Int8, _) => {
+                    info!("Wire activation codec: int8 (per-token symmetric)");
+                }
+                (protocol::WireQuantMode::Auto, _) => {
+                    info!("Wire activation codec: auto (adaptive fp16 <-> int8)");
+                }
+            }
+        }
         let adapter_cache_bytes = usize::try_from(config.lora_cache_mb)
             .unwrap_or(usize::MAX)
             .saturating_mul(1024 * 1024);
@@ -554,6 +576,7 @@ impl Orchestrator {
         .with_adapter_store(adapter_store)
         .with_kv_quant_mode(resolved_kv_mode)
         .with_wire_dtype(config.effective_wire_dtype())
+        .with_wire_quant_mode(config.wire_quant_mode)
         .with_allow_remote_rag_write(config.allow_remote_rag_write)
         .with_rag_private(config.rag_private)
         .with_rag_allowed_peers(config.rag_allowed_peers.iter().map(String::as_str));
@@ -661,6 +684,7 @@ impl Orchestrator {
                 max_idle_timeout: idle_timeout,
                 keep_alive_interval: keep_alive,
                 udp_busy_poll_us: config.udp_busy_poll_us,
+                mtu_discovery_upper_bound: config.mtu_upper_bound,
                 simulated_rtt_ms: config.simulate_wan_rtt_ms,
                 simulated_jitter_ms: config.simulate_wan_jitter_ms,
                 identity_dir: config.data_dir.clone(),
@@ -982,6 +1006,8 @@ impl Orchestrator {
             quantize: self.config.enable_quantization,
             wire_dtype: self.config.effective_wire_dtype(),
             wire_dtype_explicit: self.config.wire_dtype_explicit,
+            wire_quant_mode: self.config.wire_quant_mode,
+            wire_quant_explicit: self.config.wire_quant_explicit,
             direct_chaining: self.config.direct_chaining,
             fused_verify: self.config.fused_verify,
             adaptive_draft,

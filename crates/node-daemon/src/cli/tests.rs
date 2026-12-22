@@ -10,6 +10,7 @@ const TRACKED_ENV_VARS: &[&str] = &[
     "HARMONY_ALLOWED_PEERS_FILE",
     "HARMONY_DNS_SEEDS",
     "HARMONY_WIRE_DTYPE",
+    "HARMONY_WIRE_QUANT",
     "HARMONY_UDP_BUSY_POLL_US",
     "HARMONY_STAGE_TIMEOUT_SECS",
     "HARMONY_ALLOW_UNAUTHENTICATED_SWARM",
@@ -1274,4 +1275,164 @@ fn api_key_file_flag_env_and_cli_secret_argv_detection() {
         ]),
         (false, false)
     );
+}
+
+#[test]
+fn test_wire_quant_cli_and_env_parsing() {
+    use protocol::{WireDType, WireQuantMode, DEFAULT_WIRE_QUANT};
+
+    let _env = EnvGuard::acquire();
+    std::env::remove_var("HARMONY_WIRE_QUANT");
+    std::env::remove_var("HARMONY_WIRE_DTYPE");
+
+    let defaults: Config = parse(&[]).unwrap().into();
+    assert_eq!(defaults.wire_quant_mode, DEFAULT_WIRE_QUANT);
+    assert!(!defaults.wire_quant_explicit);
+
+    for (flag, expected_mode, expected_wd) in [
+        ("fp16", WireQuantMode::Fp16, WireDType::F16),
+        ("INT8", WireQuantMode::Int8, WireDType::Int8PerToken),
+        ("auto", WireQuantMode::Auto, WireDType::F16),
+    ] {
+        let cfg: Config = parse(&["--wire-quant", flag, "serve"]).unwrap().into();
+        assert_eq!(cfg.wire_quant_mode, expected_mode);
+        assert!(cfg.wire_quant_explicit);
+        assert_eq!(cfg.effective_wire_dtype(), expected_wd);
+    }
+
+    assert!(parse(&["--wire-quant", "bogus"]).is_err());
+
+    std::env::set_var("HARMONY_WIRE_QUANT", "int8");
+    let from_env: Config = parse(&["serve"]).unwrap().into();
+    assert_eq!(from_env.wire_quant_mode, WireQuantMode::Int8);
+    assert!(from_env.wire_quant_explicit);
+    assert_eq!(from_env.effective_wire_dtype(), WireDType::Int8PerToken);
+
+    // Invalid HARMONY_WIRE_QUANT logs warning and falls back to DEFAULT_WIRE_QUANT
+    std::env::set_var("HARMONY_WIRE_QUANT", "not-valid");
+    let invalid_env: Config = parse(&[]).unwrap().into();
+    assert_eq!(invalid_env.wire_quant_mode, DEFAULT_WIRE_QUANT);
+    assert!(!invalid_env.wire_quant_explicit);
+
+    // Explicit --wire-dtype overrides --wire-quant
+    let override_cfg: Config = parse(&["--wire-quant", "int8", "--wire-dtype", "bf16"])
+        .unwrap()
+        .into();
+    assert_eq!(override_cfg.wire_dtype, WireDType::Bf16);
+    assert!(override_cfg.wire_dtype_explicit);
+    assert_eq!(override_cfg.effective_wire_dtype(), WireDType::Bf16);
+
+    // --enable-quantization=false still falls back to F32 when neither wire_dtype nor wire_quant is explicit
+    let no_quant: Config = parse(&["--enable-quantization=false"]).unwrap().into();
+    assert_eq!(no_quant.effective_wire_dtype(), WireDType::F32);
+}
+
+#[test]
+fn test_cli_mtu_upper_bound_defaults_to_1452() {
+    let _env = EnvGuard::acquire();
+    std::env::remove_var("HARMONY_MTU_UPPER_BOUND");
+
+    let defaults: Config = parse(&[]).unwrap().into();
+    assert_eq!(defaults.mtu_upper_bound, 1452);
+    assert_eq!(Config::default().mtu_upper_bound, 1452);
+}
+
+#[test]
+fn test_cli_mtu_upper_bound_zero_disables_dplpmtud() {
+    let _env = EnvGuard::acquire();
+    std::env::remove_var("HARMONY_MTU_UPPER_BOUND");
+
+    let cfg: Config = parse(&["--mtu-upper-bound", "0", "contribute"])
+        .unwrap()
+        .into();
+    assert_eq!(cfg.mtu_upper_bound, 0);
+
+    std::env::set_var("HARMONY_MTU_UPPER_BOUND", "0");
+    let env_cfg: Config = parse(&["contribute"]).unwrap().into();
+    std::env::remove_var("HARMONY_MTU_UPPER_BOUND");
+    assert_eq!(env_cfg.mtu_upper_bound, 0);
+}
+
+#[test]
+fn test_cli_mtu_upper_bound_rejects_sub_1200() {
+    let _env = EnvGuard::acquire();
+    std::env::remove_var("HARMONY_MTU_UPPER_BOUND");
+
+    for bad in ["1", "576", "1199", "65528"] {
+        let err = parse(&["--mtu-upper-bound", bad, "serve"]).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("0") && msg.contains("1200"),
+            "rejection for '{bad}' must mention 0 and 1200, got: {msg}"
+        );
+    }
+
+    // Invalid env value falls back to safe default 1452.
+    std::env::set_var("HARMONY_MTU_UPPER_BOUND", "1199");
+    let env_fallback: Config = parse(&["serve"]).unwrap().into();
+    std::env::remove_var("HARMONY_MTU_UPPER_BOUND");
+    assert_eq!(env_fallback.mtu_upper_bound, 1452);
+}
+
+#[test]
+fn test_cli_mtu_upper_bound_accepts_9000_jumbo() {
+    let _env = EnvGuard::acquire();
+    std::env::remove_var("HARMONY_MTU_UPPER_BOUND");
+
+    let cfg: Config = parse(&["--mtu-upper-bound", "9000", "contribute"])
+        .unwrap()
+        .into();
+    assert_eq!(cfg.mtu_upper_bound, 9000);
+
+    std::env::set_var("HARMONY_MTU_UPPER_BOUND", "9000");
+    let env_cfg: Config = parse(&["contribute"]).unwrap().into();
+    assert_eq!(env_cfg.mtu_upper_bound, 9000);
+
+    // Explicit CLI flag overrides env var.
+    let cli_override: Config = parse(&["--mtu-upper-bound", "1452", "contribute"])
+        .unwrap()
+        .into();
+    std::env::remove_var("HARMONY_MTU_UPPER_BOUND");
+    assert_eq!(cli_override.mtu_upper_bound, 1452);
+}
+
+#[test]
+fn test_multi_gpu_cli_flags_and_env_parsing() {
+    let _env = EnvGuard::acquire();
+    std::env::remove_var("HARMONY_GPU_INDEX");
+    std::env::remove_var("HARMONY_NO_MULTI_GPU");
+    std::env::remove_var("HARMONY_VRAM_HEADROOM_MB");
+
+    let defaults: Config = parse(&["contribute"]).unwrap().into();
+    assert_eq!(defaults.gpu_index, None);
+    assert!(!defaults.no_multi_gpu);
+    assert_eq!(defaults.vram_headroom_mb, None);
+    assert!(!defaults.supervisor_child);
+
+    let explicit: Config = parse(&[
+        "--gpu-index",
+        "0,1",
+        "--no-multi-gpu",
+        "--vram-headroom-mb",
+        "1024",
+        "--supervisor-child",
+        "contribute",
+    ])
+    .unwrap()
+    .into();
+    assert_eq!(explicit.gpu_index, Some(vec![0, 1]));
+    assert!(explicit.no_multi_gpu);
+    assert_eq!(explicit.vram_headroom_mb, Some(1024));
+    assert!(explicit.supervisor_child);
+
+    std::env::set_var("HARMONY_GPU_INDEX", "1");
+    std::env::set_var("HARMONY_NO_MULTI_GPU", "1");
+    std::env::set_var("HARMONY_VRAM_HEADROOM_MB", "768");
+    let from_env: Config = parse(&["contribute"]).unwrap().into();
+    std::env::remove_var("HARMONY_GPU_INDEX");
+    std::env::remove_var("HARMONY_NO_MULTI_GPU");
+    std::env::remove_var("HARMONY_VRAM_HEADROOM_MB");
+    assert_eq!(from_env.gpu_index, Some(vec![1]));
+    assert!(from_env.no_multi_gpu);
+    assert_eq!(from_env.vram_headroom_mb, Some(768));
 }

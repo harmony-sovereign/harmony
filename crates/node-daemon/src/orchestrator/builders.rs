@@ -104,9 +104,23 @@ pub(super) fn fallback_total_layers(config: &Config) -> u16 {
     }
 }
 
-pub(super) fn candle_device_preference(pledge: &ResourcePledge) -> CandleDevicePreference {
+pub(super) fn candle_device_preference(
+    pledge: &ResourcePledge,
+    config: &Config,
+) -> CandleDevicePreference {
     if pledge.vram_mb == 0 {
         CandleDevicePreference::Cpu
+    } else if !config.supervisor_child {
+        if let Some([ordinal]) = config.gpu_index.as_deref() {
+            CandleDevicePreference::CudaOrdinal {
+                ordinal: *ordinal,
+                max_vram_mb: pledge.vram_mb,
+            }
+        } else {
+            CandleDevicePreference::Auto {
+                max_vram_mb: pledge.vram_mb,
+            }
+        }
     } else {
         CandleDevicePreference::Auto {
             max_vram_mb: pledge.vram_mb,
@@ -200,7 +214,7 @@ pub(super) async fn build_engine(
 ) -> Result<BuiltEngine> {
     if let Some(path) = &config.candle_model {
         let file = path.clone();
-        let preference = candle_device_preference(pledge);
+        let preference = candle_device_preference(pledge, config);
         let security = model_load_security(config);
         let kv_quant = config.kv_quant;
         let lora_cache_mb = config.lora_cache_mb;

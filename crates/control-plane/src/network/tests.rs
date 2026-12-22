@@ -1763,3 +1763,280 @@ async fn security_audit_logs_emit_structured_events_for_admission_denial_and_qua
 
     net.shutdown().await;
 }
+
+#[tokio::test]
+async fn gateway_absorbs_warming_worker_and_recovers_across_persistent_id_restarts() {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let worker_id_dir = std::env::temp_dir().join(format!(
+        "harmony-worker-restart-{}-{stamp}",
+        std::process::id()
+    ));
+
+    let admission = AdmissionConfig {
+        secret_key: [42u8; 32],
+        max_clock_skew: Duration::from_secs(30),
+    };
+
+    let mut gw_cfg = fast_cfg();
+    gw_cfg.plan = LayerPlan {
+        total_layers: 28,
+        ..LayerPlan::default()
+    };
+    gw_cfg.role = NodeRole::ClientEdge;
+    gw_cfg.admission = Some(admission.clone());
+    gw_cfg.allowlist = Some(AllowlistConfig {
+        peers: HashSet::new(),
+        file_path: None,
+        reload_interval: Duration::from_secs(60),
+    });
+    let gateway = start_with(gw_cfg).await;
+
+    let mut wk_cfg = fast_cfg();
+    wk_cfg.plan = LayerPlan {
+        total_layers: 28,
+        ..LayerPlan::default()
+    };
+    wk_cfg.role = NodeRole::ComputeWorker;
+    wk_cfg.admission = Some(admission.clone());
+    wk_cfg.transport.identity_dir = Some(worker_id_dir.clone());
+    wk_cfg.allowlist = Some(AllowlistConfig {
+        peers: HashSet::new(),
+        file_path: None,
+        reload_interval: Duration::from_secs(60),
+    });
+    let mut worker = start_with(wk_cfg.clone()).await;
+
+    let gateway_id = gateway.local_peer_id().clone();
+    let worker_id = worker.local_peer_id().clone();
+    let allowed = HashSet::from([gateway_id.clone(), worker_id.clone()]);
+    gateway.registry().set_allowed_peers(Some(allowed.clone()));
+    worker.registry().set_allowed_peers(Some(allowed.clone()));
+
+    // Phase 1 (Warmup): gateway connects & registers while worker.local_record() is None.
+    gateway
+        .connect_bootstrap(&seed_addr(&worker))
+        .await
+        .unwrap();
+    let mut gw_cap = capability(&gateway_id, LayerRange { start: 0, end: 0 });
+    gw_cap.total_layers = Some(28);
+    gateway.set_local_capability(gw_cap);
+    gateway.register_with_bootstrap().await.unwrap();
+
+    assert!(worker.local_record().is_none());
+    assert_eq!(gateway.mesh_peers().len(), 1);
+    assert!(gateway.registry().registered().is_empty());
+
+    // Phase 2 (Weights ready): worker publishes capability; gateway heartbeat absorbs it.
+    let mut wk_cap = capability(&worker_id, LayerRange { start: 0, end: 28 });
+    wk_cap.total_layers = Some(28);
+    worker.set_local_capability(wk_cap.clone());
+    worker.enable_local_hosting().unwrap();
+
+    wait_until("gateway absorbs warming worker", || {
+        gateway.registry().contains(&worker_id) && gateway.route(28).is_ok()
+    })
+    .await;
+
+    // Phase 3 (Two worker restarts with persistent PeerId).
+    for _ in 0..2 {
+        let worker_addr = worker.local_addr().unwrap();
+        worker.shutdown().await;
+        drop(worker);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut restarted_cfg = wk_cfg.clone();
+        restarted_cfg.listen_addr = worker_addr;
+        worker = start_with(restarted_cfg).await;
+        assert_eq!(worker.local_peer_id(), &worker_id);
+        worker.registry().set_allowed_peers(Some(allowed.clone()));
+
+        let mut restarted_cap = wk_cap.clone();
+        restarted_cap.listen_addr = worker.local_addr().unwrap().to_string();
+        worker.set_local_capability(restarted_cap);
+        worker.enable_local_hosting().unwrap();
+
+        wait_until("gateway re-dials and re-registers restarted worker", || {
+            gateway.transport().is_connected(&worker_id)
+                && gateway.registry().contains(&worker_id)
+                && gateway.route(28).is_ok()
+        })
+        .await;
+    }
+
+    worker.shutdown().await;
+    gateway.shutdown().await;
+    let _ = std::fs::remove_dir_all(worker_id_dir);
+}
+
+#[tokio::test]
+async fn test_wrong_cluster_secret_registration_emits_rate_limited_warn() {
+    use super::rejection_log_tests::WarnCaptureSubscriber;
+
+    let capture = WarnCaptureSubscriber::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+
+    let mut seed_cfg = fast_cfg();
+    seed_cfg.admission = Some(AdmissionConfig::from_secret("super-secret-seed-token"));
+    let seed = start_with(seed_cfg).await;
+
+    let mut rogue_cfg = fast_cfg();
+    rogue_cfg.admission = Some(AdmissionConfig::from_secret("wrong-cluster-secret-xyz"));
+    let rogue = start_with(rogue_cfg).await;
+    let rogue_id = rogue.local_peer_id().clone();
+
+    rogue.connect_bootstrap(&seed_addr(&seed)).await.unwrap();
+    rogue.set_local_capability(capability(&rogue_id, LayerRange { start: 0, end: 16 }));
+    assert!(rogue.register_with_bootstrap().await.is_err());
+    // Reconnect and retry to confirm rate limiting suppresses the second WARN.
+    let _ = rogue.connect_bootstrap(&seed_addr(&seed)).await;
+    let _ = rogue.register_with_bootstrap().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let matching: Vec<_> = capture
+        .events()
+        .into_iter()
+        .filter(|e| {
+            e.fields.get("peer_id").map(String::as_str) == Some(rogue_id.as_str())
+                && e.fields.get("stage").map(String::as_str) == Some("rpc_admission")
+        })
+        .collect();
+    assert_eq!(
+        matching.len(),
+        1,
+        "expected 1 rate-limited rpc_admission WARN, got: {matching:?}"
+    );
+    let ev = &matching[0];
+    assert_eq!(
+        ev.fields.get("reason").map(String::as_str),
+        Some("admission_proof_invalid")
+    );
+    assert_eq!(
+        ev.fields.get("suppressed_count").map(String::as_str),
+        Some("0")
+    );
+    for val in ev.fields.values() {
+        assert!(!val.contains("super-secret-seed-token"));
+        assert!(!val.contains("wrong-cluster-secret-xyz"));
+    }
+
+    rogue.shutdown().await;
+    seed.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_revoked_peer_rpc_emits_warn_with_peer_id() {
+    use super::rejection_log_tests::WarnCaptureSubscriber;
+
+    let capture = WarnCaptureSubscriber::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+
+    let seed = start().await;
+    let worker = start().await;
+    let worker_id = worker.local_peer_id().clone();
+
+    join(&worker, &seed, LayerRange { start: 0, end: 16 }).await;
+    seed.registry().revoke_peer(&worker_id);
+
+    let err = worker
+        .claim_layers(seed.local_peer_id(), 1024, 0, ExecutionMode::TensorSlice)
+        .await;
+    assert!(err.is_err(), "revoked peer ClaimLayers should be rejected");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let matching: Vec<_> = capture
+        .events()
+        .into_iter()
+        .filter(|e| {
+            e.fields.get("peer_id").map(String::as_str) == Some(worker_id.as_str())
+                && e.fields.get("stage").map(String::as_str) == Some("rpc_allowlist")
+        })
+        .collect();
+    assert_eq!(
+        matching.len(),
+        1,
+        "expected 1 rpc_allowlist WARN for revoked peer, got: {matching:?}"
+    );
+    assert_eq!(
+        matching[0].fields.get("reason").map(String::as_str),
+        Some("peer_revoked")
+    );
+
+    worker.shutdown().await;
+    seed.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_disallowed_lan_beacon_emits_single_warn_not_flood() {
+    use super::lan_dns::LanBeacon;
+    use super::rejection_log_tests::WarnCaptureSubscriber;
+
+    let capture = WarnCaptureSubscriber::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+
+    let port = free_udp_port();
+    let mut cfg = fast_cfg();
+    cfg.lan_discovery = true;
+    cfg.lan_discovery_port = port;
+    cfg.lan_discovery_interval = Duration::from_secs(60);
+    cfg.allowlist = Some(AllowlistConfig {
+        peers: HashSet::new(),
+        file_path: None,
+        reload_interval: Duration::from_secs(60),
+    });
+    let seed = start_with(cfg).await;
+    seed.set_local_capability(capability(
+        seed.local_peer_id(),
+        LayerRange { start: 0, end: 16 },
+    ));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let rogue_id = "deadbeef".repeat(8);
+    let beacon = LanBeacon {
+        peer_id: rogue_id.clone(),
+        listen_port: 7777,
+        wire_version: protocol::serialization::WIRE_VERSION,
+        vocab_fingerprint: 0,
+        timestamp_ms: super::now_unix_ms(),
+        nonce: 1,
+        admission_tag_hex: None,
+    }
+    .encode();
+
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let target = SocketAddr::from(([127, 0, 0, 1], port));
+    for _ in 0..4 {
+        sock.send_to(beacon.as_bytes(), target).unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let matching: Vec<_> = capture
+        .events()
+        .into_iter()
+        .filter(|e| {
+            e.fields.get("peer_id").map(String::as_str) == Some(rogue_id.as_str())
+                && e.fields.get("stage").map(String::as_str) == Some("lan_beacon")
+        })
+        .collect();
+    assert_eq!(
+        matching.len(),
+        1,
+        "expected 4 disallowed LAN beacons to emit 1 rate-limited WARN, got: {matching:?}"
+    );
+    assert_eq!(
+        matching[0].fields.get("reason").map(String::as_str),
+        Some("peer_not_in_allowlist")
+    );
+    assert!(
+        matching[0]
+            .fields
+            .get("remote_addr")
+            .is_some_and(|a| a.starts_with("127.0.0.1:")),
+        "expected remote_addr on LAN beacon WARN, got: {:?}",
+        matching[0].fields
+    );
+
+    seed.shutdown().await;
+}

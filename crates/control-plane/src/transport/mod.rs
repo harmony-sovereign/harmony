@@ -12,6 +12,7 @@
 //! * Connections (inbound and outbound) are pooled per `PeerId`; a peer that
 //!   dialed us can be called back over the same connection.
 
+pub mod rejection;
 mod sim;
 mod socket;
 mod tls;
@@ -26,7 +27,10 @@ use protocol::serialization::{
     parse_frame_len, parse_frame_len_with_limit, HEADER_BYTES, LEN_PREFIX_BYTES, MAX_FRAME_LEN,
     MAX_UNADMITTED_FRAME_LEN, WIRE_VERSION,
 };
-use protocol::{Message, MessageType, PeerId, ProtocolError, RpcError, RpcErrorCode};
+use protocol::{
+    AswtWireSnapshot, AswtWireTelemetry, Message, MessageType, PeerId, ProtocolError, RpcError,
+    RpcErrorCode,
+};
 use sim::{FaultySocket, WanSim};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -35,12 +39,38 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use thiserror::Error;
 use tls::{build_identity, peer_id_of, SERVER_NAME};
-pub use tls::{load_or_create_identity_file, PeerTlsAcl};
+pub use tls::{load_or_create_identity_dir, load_or_create_identity_file, PeerTlsAcl};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 /// Warm bidirectional streams retained per peer connection for zero-setup RPC reuse.
 const MAX_POOLED_STREAMS_PER_PEER: usize = 16;
+
+/// Safe cross-platform DPLPMTUD upper bound (1500 Ethernet/Wi-Fi MTU minus IPv4/IPv6,
+/// UDP, and VXLAN/PPPoE overhead), preventing 5100-byte initial probes from triggering
+/// Windows Winsock 10040 (`WSAEMSGSIZE`) or blackholing on non-jumbo paths.
+pub const DEFAULT_MTU_DISCOVERY_UPPER_BOUND: u16 = 1452;
+
+/// Minimum QUIC UDP payload size mandated by RFC 9000.
+pub const MIN_QUIC_MTU_UPPER_BOUND: u16 = 1200;
+
+/// Maximum UDP payload size (`65535 - 8` IPv4 UDP header bytes).
+pub const MAX_QUIC_MTU_UPPER_BOUND: u16 = 65527;
+
+/// Validate a DPLPMTUD `mtu_discovery_upper_bound` value.
+///
+/// * `0` explicitly disables DPLPMTUD probing (pins QUIC packets to the RFC 9000 `1200`-byte minimum).
+/// * `1200..=65527` enables DPLPMTUD probing up to the specified UDP payload bound.
+/// * `1..=1199` and `65528..=u16::MAX` are rejected with an actionable error.
+pub fn validate_mtu_discovery_upper_bound(bound: u16) -> std::result::Result<u16, String> {
+    if bound == 0 || (MIN_QUIC_MTU_UPPER_BOUND..=MAX_QUIC_MTU_UPPER_BOUND).contains(&bound) {
+        Ok(bound)
+    } else {
+        Err(format!(
+            "--mtu-upper-bound must be 0 (disable DPLPMTUD) or >= {MIN_QUIC_MTU_UPPER_BOUND} (RFC 9000 QUIC minimum, max {MAX_QUIC_MTU_UPPER_BOUND}), got {bound}"
+        ))
+    }
+}
 
 /// Errors returned by QUIC endpoint binding, dialing, framing, or remote RPC replies.
 #[derive(Error, Debug)]
@@ -118,7 +148,7 @@ pub struct TransportConfig {
     pub udp_send_buffer_bytes: usize,
     /// Linux `SO_BUSY_POLL` microsecond hint (`0` = disabled, default: `50`).
     pub udp_busy_poll_us: u32,
-    /// DPLPMTUD maximum UDP payload probe bound (default: `9000` for Jumbo frames).
+    /// DPLPMTUD maximum UDP payload probe bound (`0` = disabled, default: `1452`).
     pub mtu_discovery_upper_bound: u16,
     /// Simulated WAN round-trip added to every outbound request (0 = off).
     pub simulated_rtt_ms: u64,
@@ -150,7 +180,7 @@ impl Default for TransportConfig {
             udp_recv_buffer_bytes: 16 * 1024 * 1024,
             udp_send_buffer_bytes: 16 * 1024 * 1024,
             udp_busy_poll_us: 50,
-            mtu_discovery_upper_bound: 9000,
+            mtu_discovery_upper_bound: DEFAULT_MTU_DISCOVERY_UPPER_BOUND,
             simulated_rtt_ms: 0,
             simulated_jitter_ms: 0,
             identity_dir: None,
@@ -280,9 +310,19 @@ struct Shared {
     bytes_sent: AtomicU64,
     bytes_received: AtomicU64,
     reused_streams: AtomicU64,
+    aswt_telemetry: AswtWireTelemetry,
 }
 
 impl Shared {
+    fn record_aswt_outbound(&self, msg: &Message) {
+        match msg {
+            Message::ForwardRequest(r) => self.aswt_telemetry.record_outbound(&r.activations),
+            Message::ForwardResponse(r) => self.aswt_telemetry.record_outbound(&r.activations),
+            Message::VerifyBatchRequest(r) => self.aswt_telemetry.record_outbound(&r.activations),
+            _ => {}
+        }
+    }
+
     fn register_connection(
         self: &Arc<Self>,
         peer: PeerId,
@@ -344,16 +384,33 @@ impl Shared {
         self.admission_gate.as_ref().is_none_or(|gate| gate(peer))
     }
 
-    fn close_rejected_connection(&self, peer: &str, conn: &quinn::Connection, reason: &[u8]) {
+    fn close_rejected_connection(
+        &self,
+        peer: &str,
+        conn: &quinn::Connection,
+        reason: &[u8],
+        error: Option<&TransportError>,
+    ) {
         let reason_text = String::from_utf8_lossy(reason);
-        warn!(
-            target: "harmony::security_audit",
-            event = "peer_admission_denied",
-            peer_or_ip = %short(peer),
-            local = %short(&self.local_id),
-            reason = %reason_text,
-            "closing rejected pre-admission connection"
-        );
+        match error {
+            Some(err) => warn!(
+                target: "harmony::security_audit",
+                event = "peer_admission_denied",
+                peer_or_ip = %short(peer),
+                local = %short(&self.local_id),
+                reason = %reason_text,
+                error = %err,
+                "closing rejected pre-admission connection"
+            ),
+            None => warn!(
+                target: "harmony::security_audit",
+                event = "peer_admission_denied",
+                peer_or_ip = %short(peer),
+                local = %short(&self.local_id),
+                reason = %reason_text,
+                "closing rejected pre-admission connection"
+            ),
+        }
         conn.close(1u32.into(), reason);
         let mut pool = lock(&self.pool);
         if pool
@@ -416,9 +473,17 @@ impl Shared {
                 }
                 Ok(Err(e)) => {
                     if !self.is_peer_admitted(peer) {
+                        if matches!(e, TransportError::Io(_)) && conn.close_reason().is_some() {
+                            return Err(e);
+                        }
                         let _ = recv.stop(1u32.into());
                         let _ = send.reset(1u32.into());
-                        self.close_rejected_connection(peer, conn, b"pre-admission frame rejected");
+                        self.close_rejected_connection(
+                            peer,
+                            conn,
+                            b"pre-admission frame rejected",
+                            Some(&e),
+                        );
                     }
                     return Err(e);
                 }
@@ -431,6 +496,7 @@ impl Shared {
                             peer,
                             conn,
                             b"pre-admission stream timed out",
+                            None,
                         );
                         return Err(TransportError::Timeout {
                             op: "pre-admission request",
@@ -445,12 +511,18 @@ impl Shared {
                         }
                         Err(e) => {
                             if !self.is_peer_admitted(peer) {
+                                if matches!(e, TransportError::Io(_))
+                                    && conn.close_reason().is_some()
+                                {
+                                    return Err(e);
+                                }
                                 let _ = recv.stop(1u32.into());
                                 let _ = send.reset(1u32.into());
                                 self.close_rejected_connection(
                                     peer,
                                     conn,
                                     b"pre-admission frame rejected",
+                                    Some(&e),
                                 );
                             }
                             return Err(e);
@@ -476,6 +548,7 @@ impl Shared {
             send.write_all_chunks(&mut chunks).await.map_err(io_err)?;
             self.bytes_sent
                 .fetch_add(sent_len as u64, Ordering::Relaxed);
+            self.record_aswt_outbound(&response);
         }
     }
 }
@@ -540,6 +613,8 @@ impl QuicTransport {
         admission_gate: Option<AdmissionGate>,
         acl: Option<PeerTlsAcl>,
     ) -> TransportResult<Self> {
+        validate_mtu_discovery_upper_bound(cfg.mtu_discovery_upper_bound)
+            .map_err(TransportError::Bind)?;
         let identity = build_identity(&cfg, acl)?;
         let bind_err = |e: std::io::Error| TransportError::Bind(e.to_string());
         let (udp, _sock_stats) = socket::bind_tuned_udp_socket(
@@ -581,6 +656,7 @@ impl QuicTransport {
             bytes_sent: AtomicU64::new(0),
             bytes_received: AtomicU64::new(0),
             reused_streams: AtomicU64::new(0),
+            aswt_telemetry: AswtWireTelemetry::default(),
         });
 
         let accept_endpoint = endpoint.clone();
@@ -589,10 +665,12 @@ impl QuicTransport {
             while let Some(incoming) = accept_endpoint.accept().await {
                 let shared = accept_shared.clone();
                 tokio::spawn(async move {
+                    let remote_addr = incoming.remote_address();
                     let timeout = shared.cfg.connect_timeout;
                     let conn = match tokio::time::timeout(timeout, incoming).await {
                         Ok(Ok(conn)) => conn,
                         Ok(Err(e)) => {
+                            rejection::notify_handshake_failed(Some(remote_addr), &e);
                             debug!(error = %e, "inbound handshake failed");
                             return;
                         }
@@ -659,6 +737,21 @@ impl QuicTransport {
     /// Configured simulated WAN RTT in milliseconds (`0` when disabled).
     pub fn simulated_rtt_ms(&self) -> u64 {
         self.shared.cfg.simulated_rtt_ms
+    }
+
+    /// Snapshot of outbound `ASWT` binary activation wire telemetry.
+    pub fn wire_telemetry(&self) -> AswtWireSnapshot {
+        self.shared.aswt_telemetry.snapshot()
+    }
+
+    /// True if `peer` is local or connected over a loopback socket address.
+    pub fn is_peer_loopback(&self, peer: &str) -> bool {
+        if peer == self.shared.local_id {
+            return true;
+        }
+        lock(&self.shared.pool)
+            .get(peer)
+            .is_some_and(|link| link.conn.remote_address().ip().is_loopback())
     }
 
     /// Peers with a live pooled connection.
@@ -806,6 +899,7 @@ impl QuicTransport {
         self.shared
             .bytes_sent
             .fetch_add(sent_len as u64, Ordering::Relaxed);
+        self.shared.record_aswt_outbound(msg);
         self.shared
             .bytes_received
             .fetch_add((LEN_PREFIX_BYTES + body.len()) as u64, Ordering::Relaxed);
@@ -886,6 +980,14 @@ impl QuicTransport {
         lock(&self.shared.pool)
             .get(peer)
             .is_some_and(|l| l.conn.close_reason().is_none())
+    }
+
+    /// Stable QUIC connection ID for the live pooled connection to `peer`, if any.
+    pub(crate) fn connection_stable_id(&self, peer: &str) -> Option<usize> {
+        lock(&self.shared.pool)
+            .get(peer)
+            .filter(|l| l.conn.close_reason().is_none())
+            .map(|l| l.conn.stable_id())
     }
 
     /// Drop the pooled connection to `peer`, if any.

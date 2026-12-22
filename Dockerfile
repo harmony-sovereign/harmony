@@ -16,6 +16,7 @@ COPY crates/compute-plane/Cargo.toml crates/compute-plane/Cargo.toml
 COPY crates/latency-engine/Cargo.toml crates/latency-engine/Cargo.toml
 COPY crates/node-daemon/Cargo.toml crates/node-daemon/Cargo.toml
 COPY crates/harmony-node/Cargo.toml crates/harmony-node/Cargo.toml
+COPY vendor ./vendor
 
 # Copy full source and build release binary using persistent BuildKit caches.
 COPY . .

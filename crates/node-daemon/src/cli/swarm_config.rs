@@ -361,6 +361,10 @@ pub struct SavedSwarmConfig {
     pub contribute_vram_gb: f64,
     #[serde(default)]
     pub air_gapped: bool,
+    #[serde(default)]
+    pub wire_quant: Option<protocol::WireQuantMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu_upper_bound: Option<u16>,
     pub updated_at_unix_ms: u64,
 }
 
@@ -526,6 +530,21 @@ pub fn build_runtime_config(saved: &SavedSwarmConfig, base_args: &CliArgs) -> Re
     }
     if cfg.serve_http && cfg.knowledge_dir.is_none() && !cfg.rag_private_explicit {
         cfg.rag_private = true;
+    }
+    if !cfg.wire_quant_explicit && !cfg.wire_dtype_explicit && cfg.enable_quantization {
+        if let Some(wq) = saved.wire_quant {
+            cfg.wire_quant_mode = wq;
+            cfg.wire_quant_explicit = true;
+            cfg.wire_dtype = cfg.effective_wire_dtype();
+        }
+    }
+    if base_args.mtu_upper_bound.is_none() {
+        if let Some(mtu) = saved.mtu_upper_bound {
+            if mtu != 0 && !(1200..=65527).contains(&mtu) {
+                bail!("saved config.toml mtu_upper_bound must be 0 or 1200..=65527, got {mtu}");
+            }
+            cfg.mtu_upper_bound = mtu;
+        }
     }
     Ok(cfg)
 }

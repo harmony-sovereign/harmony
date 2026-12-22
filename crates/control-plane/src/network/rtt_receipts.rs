@@ -317,17 +317,28 @@ impl ControlPlaneNetwork {
                     kv_block_tokens: register.kv_block_tokens,
                 });
                 round.spawn(async move {
+                    let bootstrap_addr = lock(&net.bootstrap_addrs).get(&peer).copied();
+                    let is_bootstrap = bootstrap_addr.is_some();
                     // With a short idle timeout a seed link can drop on a network
                     // blip and is not re-dialed on demand once gone; make it again.
                     if !net.transport.is_connected(&peer) {
-                        let addr = lock(&net.bootstrap_addrs).get(&peer).copied().or_else(|| {
+                        let addr = bootstrap_addr.or_else(|| {
                             net.registry
                                 .capability_of(&peer)
                                 .and_then(|c| super::dialable_addr(&c.listen_addr))
                         });
-                        let Some(addr) = addr else { return };
-                        // A seed that hung up on purpose has shut down for good.
-                        if net.transport.has_departed(&peer) || !net.try_claim_dial(&peer) {
+                        let Some(addr) = addr else {
+                            if !is_bootstrap {
+                                lock(&net.mesh).remove(&peer);
+                                lock(&net.mesh_conn_ids).remove(&peer);
+                            }
+                            return;
+                        };
+                        // Non-bootstrap peers that hung up on purpose have shut down for good;
+                        // persistent-identity bootstrap / DNS-seed nodes may restart on the same PeerId.
+                        if (!is_bootstrap && net.transport.has_departed(&peer))
+                            || !net.try_claim_dial(&peer)
+                        {
                             return;
                         }
                         let redial = net.cfg.transport.redial_timeout;
@@ -340,6 +351,15 @@ impl ControlPlaneNetwork {
                             return;
                         }
                         debug!(peer = %short(&peer), "re-established the seed connection");
+                        let _ = net.register_with(&peer).await;
+                        return;
+                    }
+                    let current_cid = net.transport.connection_stable_id(&peer);
+                    let registered_on_conn = current_cid.is_some()
+                        && lock(&net.mesh_conn_ids).get(&peer).copied() == current_cid;
+                    if !registered_on_conn || !net.registry.contains(&peer) {
+                        let _ = net.register_with(&peer).await;
+                        return;
                     }
                     match net.transport.request(&peer, &heartbeat).await {
                         Ok(Message::PeerDirectorySync(sync)) => net.discover(sync.peers),
@@ -350,6 +370,12 @@ impl ControlPlaneNetwork {
                             ..
                         }) => {
                             let _ = net.register_with(&peer).await;
+                        }
+                        Err(TransportError::Io(e)) => {
+                            if !net.transport.is_connected(&peer) {
+                                lock(&net.mesh_conn_ids).remove(&peer);
+                            }
+                            debug!(peer = %short(&peer), error = %e, "heartbeat failed");
                         }
                         Err(e) => debug!(peer = %short(&peer), error = %e, "heartbeat failed"),
                     }
@@ -380,6 +406,7 @@ impl ControlPlaneNetwork {
                 warn!(peer = %short(&peer), "evicted stale peer");
                 net.revoke_peer_admission(&peer);
                 lock(&net.mesh).remove(&peer);
+                lock(&net.mesh_conn_ids).remove(&peer);
                 net.transport.disconnect(&peer);
             }
         }

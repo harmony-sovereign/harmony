@@ -5,10 +5,11 @@
 //! `to_vec1::<f32>()` / `Tensor::from_vec` intermediate buffers.
 
 use crate::candle_backend::{engine_err, CResult};
+use crate::candle_bridge::{decode_tensor_with_codec, encode_tensor_with_codec};
 use bytes::Bytes;
 use candle_core::{CpuStorage, DType, Device, Storage, Tensor};
-use protocol::activation::{encode_bf16_bytes, encode_f16_bytes, encode_int8_per_token_bytes};
-use protocol::{DataType, TensorPayload, WireDType};
+use protocol::activation::encode_bf16_bytes;
+use protocol::{DataType, Fp16Codec, Int8PerTokenCodec, TensorPayload, WireDType};
 
 fn borrow_contiguous_f32<'a>(
     x: &'a Tensor,
@@ -25,51 +26,6 @@ fn borrow_contiguous_f32<'a>(
             x.device()
         ))),
     }
-}
-
-fn encode_cpu_f16(
-    x: &Tensor,
-    shape: Vec<u32>,
-    elem_count: usize,
-    seq_offset: u32,
-) -> CResult<TensorPayload> {
-    if !matches!(x.device(), Device::Cpu) {
-        let cpu_f16 = x
-            .clamp(-65504.0, 65504.0)?
-            .to_dtype(DType::F16)?
-            .to_device(&Device::Cpu)?
-            .contiguous()?;
-        let (storage, layout) = cpu_f16.storage_and_layout();
-        if let Storage::Cpu(CpuStorage::F16(vec)) = &*storage {
-            let slice = vec
-                .get(layout.start_offset()..layout.start_offset() + elem_count)
-                .ok_or_else(|| engine_err("f16 tensor slice out of bounds"))?;
-            if slice.iter().any(|v| !v.is_finite()) {
-                return Err(engine_err("activations contain NaN/Inf"));
-            }
-            #[cfg(target_endian = "little")]
-            let data = Bytes::copy_from_slice(bytemuck::cast_slice(slice));
-            #[cfg(not(target_endian = "little"))]
-            let data = {
-                let mut out = Vec::with_capacity(elem_count * 2);
-                for v in slice {
-                    out.extend_from_slice(&v.to_le_bytes());
-                }
-                Bytes::from(out)
-            };
-            return Ok(
-                TensorPayload::new(shape, DataType::Fp16, data).with_sequence_offset(seq_offset)
-            );
-        }
-    }
-    let cpu = x
-        .to_dtype(DType::F32)?
-        .to_device(&Device::Cpu)?
-        .contiguous()?;
-    let (storage, layout) = cpu.storage_and_layout();
-    let slice = borrow_contiguous_f32(&cpu, &storage, layout.start_offset(), elem_count)?;
-    let data = encode_f16_bytes(slice).map_err(|e| engine_err(e.to_string()))?;
-    Ok(TensorPayload::new(shape, DataType::Fp16, data).with_sequence_offset(seq_offset))
 }
 
 fn encode_cpu_bf16(
@@ -144,17 +100,13 @@ pub fn tensor_to_wire_payload(
             let slice = borrow_contiguous_f32(&cpu, &storage, layout.start_offset(), elem_count)?;
             Ok(TensorPayload::from_f32(shape, slice).with_sequence_offset(seq_offset))
         }
-        WireDType::F16 => encode_cpu_f16(x, shape, elem_count, seq_offset),
+        WireDType::F16 => {
+            let data = encode_tensor_with_codec(x, &Fp16Codec)?;
+            Ok(TensorPayload::new(shape, DataType::Fp16, data).with_sequence_offset(seq_offset))
+        }
         WireDType::Bf16 => encode_cpu_bf16(x, shape, elem_count, seq_offset),
         WireDType::Int8PerToken => {
-            let cpu = x
-                .to_dtype(DType::F32)?
-                .to_device(&Device::Cpu)?
-                .contiguous()?;
-            let (storage, layout) = cpu.storage_and_layout();
-            let slice = borrow_contiguous_f32(&cpu, &storage, layout.start_offset(), elem_count)?;
-            let data =
-                encode_int8_per_token_bytes(slice, t, h).map_err(|e| engine_err(e.to_string()))?;
+            let data = encode_tensor_with_codec(x, &Int8PerTokenCodec)?;
             Ok(TensorPayload::new(shape, DataType::Int8PerToken, data)
                 .with_sequence_offset(seq_offset))
         }
@@ -203,17 +155,7 @@ pub fn wire_payload_to_tensor(
             )?)
         }
         DataType::Fp16 => {
-            let expected_bytes = elem_count * 2;
-            if payload.data.len() != expected_bytes {
-                return Err(engine_err(format!(
-                    "Fp16 payload length {} != expected {expected_bytes}",
-                    payload.data.len()
-                )));
-            }
-            Ok(
-                Tensor::from_raw_buffer(&payload.data, DType::F16, &[1, t, h], device)?
-                    .to_dtype(DType::F32)?,
-            )
+            decode_tensor_with_codec(&payload.data, &[1, t, h], &Fp16Codec, DType::F32, device)
         }
         DataType::Bf16 => {
             let expected_bytes = elem_count * 2;
@@ -228,12 +170,13 @@ pub fn wire_payload_to_tensor(
                     .to_dtype(DType::F32)?,
             )
         }
-        DataType::Int8PerToken => {
-            let values = payload
-                .to_int8_per_token_as_f32()
-                .map_err(|e| engine_err(e.to_string()))?;
-            Ok(Tensor::from_vec(values, (1, t, h), device)?)
-        }
+        DataType::Int8PerToken => decode_tensor_with_codec(
+            &payload.data,
+            &[1, t, h],
+            &Int8PerTokenCodec,
+            DType::F32,
+            device,
+        ),
         ref other => Err(engine_err(format!(
             "this stage takes Fp32/Fp16/Bf16/Int8PerToken hidden states, not {other:?}"
         ))),

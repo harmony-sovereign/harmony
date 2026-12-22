@@ -692,3 +692,789 @@ async fn hf_fetch_pins_revision_verifies_x_linked_etag_and_enforces_require_chec
     server.abort();
     let _ = std::fs::remove_dir_all(cache_root);
 }
+
+async fn spawn_tls_mock_server<F>(
+    handler: F,
+) -> (
+    std::net::SocketAddr,
+    reqwest::Certificate,
+    tokio::task::JoinHandle<()>,
+)
+where
+    F: Fn(&str, &str) -> (u16, Vec<(String, String)>, Vec<u8>) + Send + Sync + 'static,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let cert = rcgen::generate_simple_self_signed(vec![
+        "huggingface.co".to_string(),
+        "us.aws.cdn.hf.co".to_string(),
+    ])
+    .unwrap();
+    let cert_der = cert.cert.der().to_vec();
+    let reqwest_cert = reqwest::Certificate::from_der(&cert_der).unwrap();
+    let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+        rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()),
+    );
+    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![rustls::pki_types::CertificateDer::from(cert_der)],
+        key_der,
+    )
+    .unwrap();
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler = Arc::new(handler);
+
+    let task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            let handler = handler.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 1024];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match tls.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                    if buf.len() > 64 * 1024 {
+                        return;
+                    }
+                }
+                let req_text = String::from_utf8_lossy(&buf);
+                let mut lines = req_text.lines();
+                let req_line = lines.next().unwrap_or("");
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                let host = lines
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.eq_ignore_ascii_case("host") {
+                            Some(v.trim().to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_default();
+
+                let (status, headers, body) = handler(&host, path);
+                let reason = match status {
+                    200 => "OK",
+                    302 => "Found",
+                    404 => "Not Found",
+                    _ => "Status",
+                };
+                let mut head = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                );
+                for (k, v) in headers {
+                    head.push_str(&format!("{k}: {v}\r\n"));
+                }
+                head.push_str("\r\n");
+                let _ = tls.write_all(head.as_bytes()).await;
+                let _ = tls.write_all(&body).await;
+                let _ = tls.shutdown().await;
+            });
+        }
+    });
+
+    (addr, reqwest_cert, task)
+}
+
+fn build_test_hf_client(addr: std::net::SocketAddr, cert: reqwest::Certificate) -> reqwest::Client {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve("huggingface.co", addr)
+        .resolve("us.aws.cdn.hf.co", addr)
+        .add_root_certificate(cert)
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn hf_xet_redirect_preserves_302_x_linked_etag_over_cdn_200_xet_etag() {
+    let shard_bytes = b"simulated-xet-shard-payload-bytes".to_vec();
+    let real_sha = compute_plane::sha256_bytes_hex(&shard_bytes);
+    let xet_cas_etag =
+        "b6cf5fd60123456789abcdef0123456789abcdef0123456789abcdef01234567".to_string();
+    assert_ne!(real_sha, xet_cas_etag);
+
+    let (addr, cert, server) = spawn_tls_mock_server({
+        let real_sha = real_sha.clone();
+        let xet_cas_etag = xet_cas_etag.clone();
+        let shard_bytes = shard_bytes.clone();
+        move |host, path| {
+            if host.starts_with("huggingface.co") && path.ends_with("/model.safetensors") {
+                (
+                    302,
+                    vec![
+                        ("x-linked-etag".into(), format!("\"{real_sha}\"")),
+                        (
+                            "location".into(),
+                            format!(
+                                "https://us.aws.cdn.hf.co:{}/xet-bridge-us/model.safetensors",
+                                host.split(':').nth(1).unwrap_or("443")
+                            ),
+                        ),
+                    ],
+                    Vec::new(),
+                )
+            } else if host.starts_with("us.aws.cdn.hf.co")
+                && path == "/xet-bridge-us/model.safetensors"
+            {
+                (
+                    200,
+                    vec![("etag".into(), format!("\"{xet_cas_etag}\""))],
+                    shard_bytes.clone(),
+                )
+            } else {
+                (404, Vec::new(), Vec::new())
+            }
+        }
+    })
+    .await;
+
+    let client = build_test_hf_client(addr, cert);
+    let cache = temp_dir("hf-xet-redirect-ok");
+    let sec = compute_plane::ModelLoadSecurity {
+        allow_symlinks: false,
+        require_checksums: true,
+        ..Default::default()
+    };
+    let ok = super::io::download_if_missing_with_options(
+        Some(&client),
+        &format!("https://huggingface.co:{}", addr.port()),
+        "Qwen/Qwen2.5-Test",
+        Some("main"),
+        "model.safetensors",
+        &cache,
+        false,
+        &sec,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(ok);
+    assert_eq!(
+        std::fs::read(cache.join("model.safetensors")).unwrap(),
+        shard_bytes
+    );
+    let lock_text = std::fs::read_to_string(cache.join(".harmony-sha256.lock")).unwrap();
+    assert!(lock_text.contains(&real_sha), "lock: {lock_text}");
+    assert!(!lock_text.contains(&xet_cas_etag), "lock: {lock_text}");
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+#[tokio::test]
+async fn hf_redirect_without_hub_digest_ignores_cdn_200_etag_and_enforces_require_checksums() {
+    let shard_bytes = b"cdn-bytes-without-hub-digest".to_vec();
+    let fake_cdn_etag =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+
+    let (addr, cert, server) = spawn_tls_mock_server({
+        let shard_bytes = shard_bytes.clone();
+        let fake_cdn_etag = fake_cdn_etag.clone();
+        move |host, path| {
+            if host.starts_with("huggingface.co") && path.ends_with("/model.safetensors") {
+                (
+                    302,
+                    vec![(
+                        "location".into(),
+                        format!(
+                            "https://us.aws.cdn.hf.co:{}/xet-bridge-us/model.safetensors",
+                            host.split(':').nth(1).unwrap_or("443")
+                        ),
+                    )],
+                    Vec::new(),
+                )
+            } else if host.starts_with("us.aws.cdn.hf.co")
+                && path == "/xet-bridge-us/model.safetensors"
+            {
+                (
+                    200,
+                    vec![("etag".into(), format!("\"{fake_cdn_etag}\""))],
+                    shard_bytes.clone(),
+                )
+            } else {
+                (404, Vec::new(), Vec::new())
+            }
+        }
+    })
+    .await;
+
+    let client = build_test_hf_client(addr, cert);
+    let cache_strict = temp_dir("hf-redir-strict");
+    let sec_strict = compute_plane::ModelLoadSecurity {
+        allow_symlinks: false,
+        require_checksums: true,
+        ..Default::default()
+    };
+    let err = super::io::download_if_missing_with_options(
+        Some(&client),
+        &format!("https://huggingface.co:{}", addr.port()),
+        "Qwen/Qwen2.5-Test",
+        Some("main"),
+        "model.safetensors",
+        &cache_strict,
+        false,
+        &sec_strict,
+        None,
+    )
+    .await
+    .expect_err("require_checksums must reject redirected download without Hub digest");
+    assert!(
+        format!("{err:#}").contains("without SHA-256 digest"),
+        "unexpected error: {err:#}"
+    );
+
+    let cache_opt = temp_dir("hf-redir-opt");
+    let sec_opt = compute_plane::ModelLoadSecurity {
+        allow_symlinks: false,
+        require_checksums: false,
+        ..Default::default()
+    };
+    let ok = super::io::download_if_missing_with_options(
+        Some(&client),
+        &format!("https://huggingface.co:{}", addr.port()),
+        "Qwen/Qwen2.5-Test",
+        Some("main"),
+        "model.safetensors",
+        &cache_opt,
+        false,
+        &sec_opt,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(ok);
+    assert!(!cache_opt.join(".harmony-sha256.lock").exists());
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(cache_strict);
+    let _ = std::fs::remove_dir_all(cache_opt);
+}
+
+#[tokio::test]
+async fn hf_direct_200_preserves_etag_verification_manifest_conflict_and_hop_cap() {
+    let direct_bytes = b"direct-200-payload".to_vec();
+    let direct_sha = compute_plane::sha256_bytes_hex(&direct_bytes);
+    let other_sha = "1111111111111111111111111111111111111111111111111111111111111111".to_string();
+
+    let (addr, cert, server) = spawn_tls_mock_server({
+        let direct_bytes = direct_bytes.clone();
+        let direct_sha = direct_sha.clone();
+        move |host, path| {
+            let port = host.split(':').nth(1).unwrap_or("443");
+            if host.starts_with("huggingface.co") && path.ends_with("/config.json") {
+                (
+                    200,
+                    vec![("etag".into(), format!("\"{direct_sha}\""))],
+                    direct_bytes.clone(),
+                )
+            } else if host.starts_with("huggingface.co") && path.ends_with("/model.safetensors") {
+                (
+                    302,
+                    vec![
+                        ("x-linked-etag".into(), format!("\"{direct_sha}\"")),
+                        (
+                            "location".into(),
+                            format!("https://us.aws.cdn.hf.co:{port}/cdn/model.safetensors"),
+                        ),
+                    ],
+                    Vec::new(),
+                )
+            } else if host.starts_with("us.aws.cdn.hf.co") && path == "/cdn/model.safetensors" {
+                (200, Vec::new(), direct_bytes.clone())
+            } else if path.ends_with("/tokenizer.json") {
+                (
+                    302,
+                    vec![(
+                        "location".into(),
+                        format!(
+                            "https://huggingface.co:{port}/Qwen/Qwen2.5-Test/resolve/main/tokenizer.json"
+                        ),
+                    )],
+                    Vec::new(),
+                )
+            } else {
+                (404, Vec::new(), Vec::new())
+            }
+        }
+    })
+    .await;
+
+    let client = build_test_hf_client(addr, cert);
+    let cache = temp_dir("hf-direct-and-caps");
+    let sec = compute_plane::ModelLoadSecurity {
+        allow_symlinks: false,
+        require_checksums: true,
+        ..Default::default()
+    };
+    let base = format!("https://huggingface.co:{}", addr.port());
+
+    let ok = super::io::download_if_missing_with_options(
+        Some(&client),
+        &base,
+        "Qwen/Qwen2.5-Test",
+        Some("main"),
+        "config.json",
+        &cache,
+        false,
+        &sec,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(ok);
+    let lock_text = std::fs::read_to_string(cache.join(".harmony-sha256.lock")).unwrap();
+    assert!(lock_text.contains(&direct_sha));
+
+    let manifest = HashMap::from([("model.safetensors".to_string(), other_sha)]);
+    let conflict_err = super::io::download_if_missing_with_options(
+        Some(&client),
+        &base,
+        "Qwen/Qwen2.5-Test",
+        Some("main"),
+        "model.safetensors",
+        &cache,
+        false,
+        &sec,
+        Some(&manifest),
+    )
+    .await
+    .expect_err("conflicting manifest vs Hub x-linked-etag must fail");
+    assert!(
+        format!("{conflict_err:#}").contains("conflicting SHA-256 digests"),
+        "unexpected conflict error: {conflict_err:#}"
+    );
+
+    let hop_err = super::io::download_if_missing_with_options(
+        Some(&client),
+        &base,
+        "Qwen/Qwen2.5-Test",
+        Some("main"),
+        "tokenizer.json",
+        &cache,
+        false,
+        &sec,
+        None,
+    )
+    .await
+    .expect_err("redirect loop > 10 hops must fail");
+    assert!(
+        format!("{hop_err:#}").contains("too many Hugging Face redirects"),
+        "unexpected hop error: {hop_err:#}"
+    );
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(data);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn has_any_part_files(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|name| name.ends_with(".part"))
+        })
+}
+
+fn minimal_qwen_config_json(num_layers: u16) -> String {
+    serde_json::json!({
+        "model_type": "qwen2",
+        "vocab_size": 32000,
+        "hidden_size": 512,
+        "intermediate_size": 1536,
+        "num_hidden_layers": num_layers,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 4,
+        "head_dim": 64,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 10000.0,
+        "max_position_embeddings": 4096,
+        "attention_bias": true
+    })
+    .to_string()
+}
+
+fn axum_ok_with_etag(body: Vec<u8>, sha256_etag: Option<&str>) -> axum::response::Response {
+    let mut builder = axum::http::Response::builder().status(StatusCode::OK);
+    if let Some(etag) = sha256_etag {
+        builder = builder.header("x-linked-etag", format!("\"{etag}\""));
+    }
+    builder.body(axum::body::Body::from(body)).unwrap()
+}
+
+#[tokio::test]
+async fn test_concurrent_tasks_sharing_cache_dir_download_shard_only_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let repo = "Qwen/Qwen2.5-LockTest";
+    let shard_bytes = b"concurrent-shard-payload-1234567890".to_vec();
+    let shard_sha = sha256_hex(&shard_bytes);
+    let shard_hits = Arc::new(AtomicUsize::new(0));
+    let config = minimal_qwen_config_json(4);
+
+    let app = {
+        let shard_hits = Arc::clone(&shard_hits);
+        let shard_bytes = shard_bytes.clone();
+        let shard_sha = shard_sha.clone();
+        let config = config.clone();
+        Router::new().route(
+            "/{*path}",
+            get(move |AxumPath(path): AxumPath<String>| {
+                let shard_hits = Arc::clone(&shard_hits);
+                let shard_bytes = shard_bytes.clone();
+                let shard_sha = shard_sha.clone();
+                let config = config.clone();
+                async move {
+                    if path.ends_with("/config.json") {
+                        axum_ok_with_etag(config.into_bytes(), None)
+                    } else if path.ends_with("/tokenizer.json") {
+                        axum_ok_with_etag(b"{\"model\":{}}".to_vec(), None)
+                    } else if path.ends_with("/model.safetensors") {
+                        shard_hits.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                        axum_ok_with_etag(shard_bytes, Some(&shard_sha))
+                    } else {
+                        axum::http::Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(axum::body::Body::empty())
+                            .unwrap()
+                    }
+                }
+            }),
+        )
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let cache = temp_dir("hf-concurrent-tasks");
+    let base = format!("http://{addr}");
+    let range = LayerRange { start: 0, end: 4 };
+
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let cache_c = cache.clone();
+        let base_c = base.clone();
+        handles.push(tokio::spawn(async move {
+            fetch_slice_artifacts_with_base(repo, Some(&cache_c), range, 4, &base_c, false).await
+        }));
+    }
+
+    let mut model_dir = None;
+    for h in handles {
+        let dir = h.await.unwrap().unwrap();
+        model_dir = Some(dir);
+    }
+    let model_dir = model_dir.unwrap();
+
+    assert_eq!(
+        shard_hits.load(Ordering::SeqCst),
+        1,
+        "4 concurrent tasks must download model.safetensors exactly once"
+    );
+    let lock_text = std::fs::read_to_string(model_dir.join(".harmony-sha256.lock")).unwrap();
+    assert!(lock_text.contains(&shard_sha));
+    assert!(!has_any_part_files(&model_dir));
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+#[tokio::test]
+async fn subprocess_concurrent_hf_fetch_worker() {
+    if std::env::var_os("HARMONY_TEST_SUBPROC_FETCH").is_none() {
+        return;
+    }
+    let base = std::env::var("HARMONY_TEST_HF_BASE").unwrap();
+    let cache = PathBuf::from(std::env::var("HARMONY_TEST_HF_CACHE").unwrap());
+    let repo = "Qwen/Qwen2.5-SubprocTest";
+    let range = LayerRange { start: 0, end: 4 };
+    fetch_slice_artifacts_with_base(repo, Some(&cache), range, 4, &base, false)
+        .await
+        .expect("subprocess hf_fetch must succeed without os error 2");
+}
+
+#[tokio::test]
+async fn test_two_subprocesses_concurrent_hf_fetch_zero_rename_collision() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let shard_bytes = b"subproc-shared-shard-payload-987654321".to_vec();
+    let shard_sha = sha256_hex(&shard_bytes);
+    let shard_hits = Arc::new(AtomicUsize::new(0));
+    let config = minimal_qwen_config_json(4);
+
+    let app = {
+        let shard_hits = Arc::clone(&shard_hits);
+        let shard_bytes = shard_bytes.clone();
+        let shard_sha = shard_sha.clone();
+        let config = config.clone();
+        Router::new().route(
+            "/{*path}",
+            get(move |AxumPath(path): AxumPath<String>| {
+                let shard_hits = Arc::clone(&shard_hits);
+                let shard_bytes = shard_bytes.clone();
+                let shard_sha = shard_sha.clone();
+                let config = config.clone();
+                async move {
+                    if path.ends_with("/config.json") {
+                        axum_ok_with_etag(config.into_bytes(), None)
+                    } else if path.ends_with("/tokenizer.json") {
+                        axum_ok_with_etag(b"{\"model\":{}}".to_vec(), None)
+                    } else if path.ends_with("/model.safetensors") {
+                        shard_hits.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        axum_ok_with_etag(shard_bytes, Some(&shard_sha))
+                    } else {
+                        axum::http::Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(axum::body::Body::empty())
+                            .unwrap()
+                    }
+                }
+            }),
+        )
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let cache = temp_dir("hf-subproc-race");
+    std::fs::create_dir_all(&cache).unwrap();
+    let base = format!("http://{addr}");
+    let exe = std::env::current_exe().unwrap();
+
+    let mut children = Vec::new();
+    for _ in 0..2 {
+        let child = tokio::process::Command::new(&exe)
+            .arg("--exact")
+            .arg("hf_fetch::tests::subprocess_concurrent_hf_fetch_worker")
+            .arg("--nocapture")
+            .env("HARMONY_TEST_SUBPROC_FETCH", "1")
+            .env("HARMONY_TEST_HF_BASE", &base)
+            .env("HARMONY_TEST_HF_CACHE", &cache)
+            .output();
+        children.push(child);
+    }
+
+    let out1 = children.remove(0).await.unwrap();
+    let out2 = children.remove(0).await.unwrap();
+    assert!(
+        out1.status.success(),
+        "child 1 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert!(
+        out2.status.success(),
+        "child 2 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    assert_eq!(
+        shard_hits.load(Ordering::SeqCst),
+        1,
+        "2 concurrent subprocesses must download model.safetensors only once"
+    );
+    let model_dir = cache.join("Qwen-Qwen2.5-SubprocTest");
+    assert!(!has_any_part_files(&model_dir));
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+#[tokio::test]
+async fn test_aborted_download_cleans_up_scoped_part_file() {
+    let repo = "Qwen/Qwen2.5-Abort";
+    let config = minimal_qwen_config_json(4);
+    let wrong_sha = "f".repeat(64);
+
+    let app = {
+        let config = config.clone();
+        let wrong_sha = wrong_sha.clone();
+        Router::new().route(
+            "/{*path}",
+            get(move |AxumPath(path): AxumPath<String>| {
+                let config = config.clone();
+                let wrong_sha = wrong_sha.clone();
+                async move {
+                    if path.ends_with("/config.json") {
+                        axum_ok_with_etag(config.into_bytes(), None)
+                    } else if path.ends_with("/tokenizer.json") {
+                        axum_ok_with_etag(b"{\"model\":{}}".to_vec(), None)
+                    } else if path.ends_with("/model.safetensors") {
+                        axum_ok_with_etag(b"corrupted-payload".to_vec(), Some(&wrong_sha))
+                    } else {
+                        axum::http::Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(axum::body::Body::empty())
+                            .unwrap()
+                    }
+                }
+            }),
+        )
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let cache = temp_dir("hf-abort-part");
+    let base = format!("http://{addr}");
+    let err = fetch_slice_artifacts_with_base(
+        repo,
+        Some(&cache),
+        LayerRange { start: 0, end: 4 },
+        4,
+        &base,
+        false,
+    )
+    .await
+    .expect_err("SHA-256 mismatch must fail");
+    assert!(
+        format!("{err:#}").contains("SHA-256 mismatch"),
+        "unexpected error: {err:#}"
+    );
+    let model_dir = cache.join("Qwen-Qwen2.5-Abort");
+    assert!(!model_dir.join("model.safetensors").exists());
+    assert!(!has_any_part_files(&model_dir));
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+#[tokio::test]
+async fn test_concurrent_distinct_shards_preserve_all_verified_lock_entries() {
+    let repo = "Qwen/Qwen2.5-MultiShard";
+    let shard1_bytes = b"shard-one-bytes".to_vec();
+    let shard2_bytes = b"shard-two-bytes".to_vec();
+    let sha1 = sha256_hex(&shard1_bytes);
+    let sha2 = sha256_hex(&shard2_bytes);
+    let config = minimal_qwen_config_json(4);
+    let index = serde_json::json!({
+        "weight_map": {
+            "model.embed_tokens.weight": "model-00001-of-00002.safetensors",
+            "model.layers.0.self_attn.q_proj.weight": "model-00001-of-00002.safetensors",
+            "model.layers.1.self_attn.q_proj.weight": "model-00001-of-00002.safetensors",
+            "model.layers.2.self_attn.q_proj.weight": "model-00002-of-00002.safetensors",
+            "model.layers.3.self_attn.q_proj.weight": "model-00002-of-00002.safetensors",
+            "model.norm.weight": "model-00002-of-00002.safetensors",
+            "lm_head.weight": "model-00002-of-00002.safetensors"
+        }
+    })
+    .to_string();
+
+    let app = {
+        let s1 = shard1_bytes.clone();
+        let s2 = shard2_bytes.clone();
+        let h1 = sha1.clone();
+        let h2 = sha2.clone();
+        Router::new().route(
+            "/{*path}",
+            get(move |AxumPath(path): AxumPath<String>| {
+                let s1 = s1.clone();
+                let s2 = s2.clone();
+                let h1 = h1.clone();
+                let h2 = h2.clone();
+                let config = config.clone();
+                let index = index.clone();
+                async move {
+                    if path.ends_with("/config.json") {
+                        axum_ok_with_etag(config.into_bytes(), None)
+                    } else if path.ends_with("/tokenizer.json") {
+                        axum_ok_with_etag(b"{\"model\":{}}".to_vec(), None)
+                    } else if path.ends_with("/model.safetensors.index.json") {
+                        axum_ok_with_etag(index.into_bytes(), None)
+                    } else if path.ends_with("/model-00001-of-00002.safetensors") {
+                        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                        axum_ok_with_etag(s1, Some(&h1))
+                    } else if path.ends_with("/model-00002-of-00002.safetensors") {
+                        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                        axum_ok_with_etag(s2, Some(&h2))
+                    } else {
+                        axum::http::Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(axum::body::Body::empty())
+                            .unwrap()
+                    }
+                }
+            }),
+        )
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let cache = temp_dir("hf-distinct-shards");
+    let base = format!("http://{addr}");
+    let t1 = fetch_slice_artifacts_with_base(
+        repo,
+        Some(&cache),
+        LayerRange { start: 0, end: 2 },
+        4,
+        &base,
+        false,
+    );
+    let t2 = fetch_slice_artifacts_with_base(
+        repo,
+        Some(&cache),
+        LayerRange { start: 2, end: 4 },
+        4,
+        &base,
+        false,
+    );
+    let (r1, r2) = tokio::join!(t1, t2);
+    let dir1 = r1.unwrap();
+    r2.unwrap();
+
+    let lock_text = std::fs::read_to_string(dir1.join(".harmony-sha256.lock")).unwrap();
+    assert!(
+        lock_text.contains(&sha1) && lock_text.contains(&sha2),
+        "both shard digests must be preserved in .harmony-sha256.lock: {lock_text}"
+    );
+    assert!(!has_any_part_files(&dir1));
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(cache);
+}

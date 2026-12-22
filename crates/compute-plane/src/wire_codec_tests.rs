@@ -54,6 +54,16 @@ fn wire_codec_round_trips_all_four_wire_dtypes_and_rejects_non_finite() {
             WireDType::Int8PerToken => rows * (4 + hidden),
         };
         assert_eq!(payload.data.len(), expected_bytes);
+        if wire_dtype == WireDType::Int8PerToken {
+            // Verify interleaved [f32 scale LE][i8; hidden] layout: row 1 is all-zero -> scale=1.0
+            let row1_offset = 4 + hidden;
+            let row1_scale = f32::from_le_bytes(
+                payload.data[row1_offset..row1_offset + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            assert_eq!(row1_scale, 1.0);
+        }
 
         let decoded = wire_payload_to_tensor(&payload, &dev, hidden).unwrap();
         assert_eq!(decoded.dims3().unwrap(), (1, rows, hidden));

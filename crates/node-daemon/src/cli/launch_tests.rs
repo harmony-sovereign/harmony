@@ -231,6 +231,8 @@ fn active_local_swarm_detection_identifies_occupied_port_and_isolates_data_dir()
         contribute_ram_gb: 8.0,
         contribute_vram_gb: 0.0,
         air_gapped: false,
+        wire_quant: None,
+        mtu_upper_bound: None,
         updated_at_unix_ms: 1_700_000_000_000,
     };
 

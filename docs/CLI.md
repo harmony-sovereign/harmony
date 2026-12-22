@@ -22,10 +22,10 @@ harmony --hf-model Qwen/Qwen2.5-7B-Instruct --listen-addr 0.0.0.0:7777 --layers 
 
 ### Configuration Precedence
 
-1. **Explicit CLI flags** (`--api-key-file`, `--layers`, `--wire-dtype`, ...)
+1. **Explicit CLI flags** (`--api-key-file`, `--layers`, `--wire-quant`, `--wire-dtype`, ...)
 2. **Environment variables & `.env`** (`HARMONY_*`, `RAYON_NUM_THREADS`, `RUST_LOG` — `.env` in CWD is auto-loaded via `dotenvy`)
-3. **Persisted Wizard & Advisor state** (`~/.harmony/config.toml` and `~/.harmony/node-profile.json` — inherited when CLI flags are omitted)
-4. **Built-in safe defaults** (`127.0.0.1:8787` HTTP, `0.0.0.0:7777` QUIC, `f16` wire, `auto` TurboQuant KV, `huggingface` provider)
+3. **Persisted Wizard & Advisor state** (`~/.harmony/config.toml` including optional `wire_quant` and `~/.harmony/node-profile.json` — inherited when CLI flags are omitted)
+4. **Built-in safe defaults** (`127.0.0.1:8787` HTTP, `0.0.0.0:7777` QUIC, `fp16` wire via `DEFAULT_WIRE_QUANT`, `auto` TurboQuant KV, `huggingface` provider)
 
 ### Persistent State Layout (`--data-dir` / `HARMONY_DATA_DIR`, default `~/.harmony`)
 
@@ -143,7 +143,8 @@ harmony --hf-model Qwen/Qwen2.5-7B-Instruct --listen-addr 0.0.0.0:7777 --layers 
 | `--bootstrap-peers <[PEER_ID@]HOST:PORT,...>` | — | Empty | Comma-separated seed peers (pin identity with `PEER_ID@HOST:PORT`). |
 | `--dns-seed <HOST[:PORT]>` | `HARMONY_DNS_SEEDS` | Empty | Repeatable A/AAAA or `_quic._udp` SRV DNS discovery seeds polled every 5s. |
 | `--lan-discovery` / `--no-lan-discovery` | — | Auto on private/loopback `--listen-addr`; off on public or `--air-gapped` | Controls UDP `:7778` signed LAN discovery beacons. |
-| `--wire-dtype <DTYPE>` | `HARMONY_WIRE_DTYPE` | `f16` | `f16`, `bf16`, `int8`, or `f32` activation dtype between pipeline hops. |
+| `--wire-dtype <DTYPE>` | `HARMONY_WIRE_DTYPE` | `f16` | Explicit low-level activation dtype override (`f16`, `bf16`, `int8`, or `f32`; takes precedence over `--wire-quant`). |
+| `--wire-quant <MODE>` | `HARMONY_WIRE_QUANT` | `fp16` | Activation wire quantization policy (`fp16`, `int8`, or `auto`: keeps sub-1ms loopback in `fp16` and promotes `>= 1 ms` or non-loopback hops to per-token symmetric `int8`). Also persisted via `wire_quant` in `~/.harmony/config.toml`. |
 | `--kv-quant <MODE>` | — | `auto` | `auto` (~5× TurboQuant on CPU, FP16 on GPU), `turboquant`, or `fp16`. |
 | `--enable-quantization <BOOL>` | — | `true` | Legacy toggle (`false` selects `f32` when `--wire-dtype` is omitted). |
 | `--udp-busy-poll-us <US>` | `HARMONY_UDP_BUSY_POLL_US` | `50` | Linux `SO_BUSY_POLL` microseconds (`0` disables). |

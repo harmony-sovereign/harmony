@@ -1,6 +1,7 @@
 //! Control-plane RPC dispatcher handling registration, heartbeats, pings,
 //! layer claims, and knowledge adverts while delegating compute/RAG RPCs.
 
+use super::rejection_log::{RejectionReason, RejectionStage};
 use super::{normalize_listen_addr, ControlPlaneNetwork, MAX_BUCKET_KEYS, MAX_RECORDS_PER_REPLY};
 use crate::registry::PeerRegistry;
 use crate::transport::RequestHandler;
@@ -61,12 +62,11 @@ impl ControlHandler {
             return None;
         };
         if (self.admission_required || net.has_admission_control()) && !net.is_peer_admitted(from) {
-            tracing::warn!(
-                target: "harmony::security_audit",
-                event = "peer_admission_denied",
-                peer_or_ip = %super::short(from),
-                reason = "unadmitted_peer",
-                "rejected peer join — invalid or missing cluster key"
+            net.rejection_limiter.emit_rejection_warn(
+                Some(from),
+                net.transport.remote_addr(from),
+                RejectionStage::RpcAdmission,
+                RejectionReason::AdmissionProofInvalid,
             );
             Self::disconnect_soon(&net, from);
             return Some(Message::error(
@@ -92,6 +92,27 @@ impl RequestHandler for ControlHandler {
                 execution_mode,
                 allow_rebalance_split,
             }) => {
+                if let Some(net) = self.network() {
+                    if !net.registry.is_allowed_peer(from) {
+                        let reason = if net.is_peer_revoked(from) {
+                            RejectionReason::PeerRevoked
+                        } else {
+                            RejectionReason::PeerNotInAllowlist
+                        };
+                        net.revoke_peer_admission(from);
+                        Self::disconnect_soon(&net, from);
+                        net.rejection_limiter.emit_rejection_warn(
+                            Some(from),
+                            net.transport.remote_addr(from),
+                            RejectionStage::RpcAllowlist,
+                            reason,
+                        );
+                        return Message::error(
+                            RpcErrorCode::Rejected,
+                            "peer is not in the allowlist",
+                        );
+                    }
+                }
                 if let Some(err) = self.reject_if_unadmitted(from) {
                     return err;
                 }
@@ -114,14 +135,18 @@ impl RequestHandler for ControlHandler {
                 let mut invite_exp_sec = None;
                 if let Some(net) = net.as_ref() {
                     if !net.registry.is_allowed_peer(from) {
+                        let reason = if net.is_peer_revoked(from) {
+                            RejectionReason::PeerRevoked
+                        } else {
+                            RejectionReason::PeerNotInAllowlist
+                        };
                         net.revoke_peer_admission(from);
                         Self::disconnect_soon(net, from);
-                        tracing::warn!(
-                            target: "harmony::security_audit",
-                            event = "peer_admission_denied",
-                            peer_or_ip = %super::short(from),
-                            reason = "not_in_allowlist",
-                            "rejected peer join — peer is not in allowlist"
+                        net.rejection_limiter.emit_rejection_warn(
+                            Some(from),
+                            net.transport.remote_addr(from),
+                            RejectionStage::RpcAllowlist,
+                            reason,
                         );
                         return Message::error(
                             RpcErrorCode::Rejected,
@@ -133,12 +158,11 @@ impl RequestHandler for ControlHandler {
                         Err(reason) => {
                             net.revoke_peer_admission(from);
                             Self::disconnect_soon(net, from);
-                            tracing::warn!(
-                                target: "harmony::security_audit",
-                                event = "peer_admission_denied",
-                                peer_or_ip = %super::short(from),
-                                reason = %reason,
-                                "rejected peer join — invalid or missing cluster key"
+                            net.rejection_limiter.emit_rejection_warn(
+                                Some(from),
+                                net.transport.remote_addr(from),
+                                RejectionStage::RpcAdmission,
+                                RejectionReason::AdmissionProofInvalid,
                             );
                             return Message::error(RpcErrorCode::Rejected, reason);
                         }

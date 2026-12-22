@@ -35,7 +35,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 rcgen = "0.13"
 sha2 = "0.10"
 sysinfo = { version = "0.33", default-features = false, features = ["system", "disk"] }
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 # axum: lightweight HTTP API server for the OpenAI-compatible /v1 endpoints and SSE streaming.
 axum = { version = "0.8", default-features = false, features = ["json", "http1", "tokio"] }
 # tokio-stream: async stream adapters used to emit SSE chunks.
@@ -61,6 +61,8 @@ half = { version = "2.7", default-features = false, features = ["std", "bytemuck
 bytemuck = "1.25"
 # libc: Linux-only SO_BUSY_POLL UDP socket tuning in control-plane.
 libc = "0.2"
+# windows-sys: Windows LockFileEx OS file locking in node-daemon.
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO"] }
 # rayon: data-parallel worker pool for CPU-bound TurboQuant batch quantization and dot-product kernels.
 rayon = "1.12"
 # tantivy: pure-Rust MIT embedded full-text BM25 lexical search engine for hybrid federated RAG.
@@ -89,3 +91,6 @@ opt-level = 1
 # kernels (candle, gemm) are otherwise 10-50x too slow for the debug-profile tests.
 [profile.dev.package."*"]
 opt-level = 3
+
+[patch.crates-io]
+candle-kernels = { path = "vendor/candle-kernels" }

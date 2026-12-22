@@ -14,6 +14,8 @@
 pub mod bridge_backend;
 pub mod cache;
 pub mod candle_backend;
+pub mod candle_bridge;
+pub mod cuda_arch;
 pub mod early_exit;
 pub mod engine;
 pub mod grammar;
@@ -35,6 +37,10 @@ pub use cache::{KvCacheManager, PrefixCacheMatch, PrefixKvCache};
 pub use candle_backend::{
     apply_repetition_penalty, CandleConfig, CandleDevicePreference, CandleDrafter, CandleError,
     CandleSliceBackend, GgufWeights, Layout, SafetensorsWeights, WeightSource, MAX_LOGIT_ROWS,
+};
+pub use cuda_arch::{
+    gencode_args_for_archs, is_gpu_cc_supported, parse_cuda_arch_list, DEFAULT_CUDA_ARCHS,
+    HARMONY_CUDA_MIN_CC, MIN_SUPPORTED_CUDA_CC,
 };
 pub use early_exit::{EarlyExitGate, SoftmaxMarginEarlyExitGate};
 pub use engine::{reference_token, MockBackend};

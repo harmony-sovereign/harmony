@@ -510,6 +510,7 @@ pub(super) async fn status(
         "gateway_url": build_http_base_url_with_tls(&state.http_listen_addr, state.http_tls_enabled),
     });
 
+    let wire_snap = state.net.transport().wire_telemetry();
     Json(json!({
         "peer_id": state.local_peer_id,
         "known_peers": known_peers,
@@ -525,6 +526,13 @@ pub(super) async fn status(
         "kv_quant_mode": kv_quant_mode,
         "kv_compression_ratio": kv_compression_ratio,
         "kv_saved_bytes": kv_saved_bytes,
+        "activation_wire": {
+            "bytes_sent_raw": wire_snap.bytes_sent_raw,
+            "bytes_sent_wire": wire_snap.bytes_sent_wire,
+            "frames_int8": wire_snap.frames_int8,
+            "frames_fp16": wire_snap.frames_fp16,
+            "wire_quant_mode": state.client_cfg.wire_quant_mode.as_str(),
+        },
         "cache_hit": cache_hit,
         "cache_hits_total": cache_hits_total,
         "early_exit_layer": early_exit_layer,
@@ -834,6 +842,40 @@ pub(super) async fn metrics(
     );
     out.push_str("# TYPE harmony_rag_indexed_chunks gauge\n");
     out.push_str(&format!("harmony_rag_indexed_chunks {indexed_chunks}\n"));
+
+    let wire_snap = state.net.transport().wire_telemetry();
+    out.push_str(
+        "# HELP harmony_aswt_bytes_sent_raw_total FP16-equivalent baseline bytes of outbound ASWT activation payloads.\n",
+    );
+    out.push_str("# TYPE harmony_aswt_bytes_sent_raw_total counter\n");
+    out.push_str(&format!(
+        "harmony_aswt_bytes_sent_raw_total {}\n",
+        wire_snap.bytes_sent_raw
+    ));
+    out.push_str(
+        "# HELP harmony_aswt_bytes_sent_wire_total Actual wire bytes sent in outbound ASWT activation payloads.\n",
+    );
+    out.push_str("# TYPE harmony_aswt_bytes_sent_wire_total counter\n");
+    out.push_str(&format!(
+        "harmony_aswt_bytes_sent_wire_total {}\n",
+        wire_snap.bytes_sent_wire
+    ));
+    out.push_str(
+        "# HELP harmony_aswt_frames_int8_total Outbound ASWT activation frames encoded with Int8PerToken.\n",
+    );
+    out.push_str("# TYPE harmony_aswt_frames_int8_total counter\n");
+    out.push_str(&format!(
+        "harmony_aswt_frames_int8_total {}\n",
+        wire_snap.frames_int8
+    ));
+    out.push_str(
+        "# HELP harmony_aswt_frames_fp16_total Outbound ASWT activation frames encoded with Fp16.\n",
+    );
+    out.push_str("# TYPE harmony_aswt_frames_fp16_total counter\n");
+    out.push_str(&format!(
+        "harmony_aswt_frames_fp16_total {}\n",
+        wire_snap.frames_fp16
+    ));
 
     (
         [(

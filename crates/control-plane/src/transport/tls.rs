@@ -50,6 +50,10 @@ impl PeerCertVerifier {
         match self.acl.revoked_peers.read() {
             Ok(revoked) => {
                 if revoked.contains(&peer_id) {
+                    super::rejection::record_tls_rejection(
+                        &peer_id,
+                        super::rejection::TlsRejectionReason::PeerRevoked,
+                    );
                     return Err(rustls::Error::InvalidCertificate(
                         rustls::CertificateError::Revoked,
                     ));
@@ -63,6 +67,10 @@ impl PeerCertVerifier {
             Ok(allowed) => {
                 if let Some(set) = allowed.as_ref() {
                     if !set.contains(&peer_id) {
+                        super::rejection::record_tls_rejection(
+                            &peer_id,
+                            super::rejection::TlsRejectionReason::PeerNotInAllowlist,
+                        );
                         return Err(rustls::Error::InvalidCertificate(
                             rustls::CertificateError::ApplicationVerificationFailure,
                         ));
@@ -250,6 +258,17 @@ pub fn load_or_create_identity_file(path: &std::path::Path) -> TransportResult<P
     Ok(peer_id_from_cert(&cert))
 }
 
+/// Load a persistent directory-based TLS identity (`node-identity.{cert,key}.der`) or create it,
+/// returning the exact [`PeerId`] used by [`QuicTransport`](super::QuicTransport).
+pub fn load_or_create_identity_dir(dir: &std::path::Path) -> TransportResult<PeerId> {
+    let cfg = TransportConfig {
+        identity_dir: Some(dir.to_path_buf()),
+        ..TransportConfig::default()
+    };
+    let (cert, _key) = load_or_create_identity_material(&cfg)?;
+    Ok(peer_id_from_cert(&cert))
+}
+
 fn load_or_create_identity_material(
     cfg: &TransportConfig,
 ) -> TransportResult<(CertificateDer<'static>, PrivateKeyDer<'static>)> {
@@ -341,7 +360,9 @@ pub(super) fn build_identity(
         cfg.initial_rtt
     };
     transport.initial_rtt(init_rtt.max(Duration::from_millis(1)));
-    if cfg.mtu_discovery_upper_bound >= 1200 {
+    if cfg.mtu_discovery_upper_bound == 0 {
+        transport.mtu_discovery_config(None);
+    } else if cfg.mtu_discovery_upper_bound >= super::MIN_QUIC_MTU_UPPER_BOUND {
         let mut mtu = quinn::MtuDiscoveryConfig::default();
         mtu.upper_bound(cfg.mtu_discovery_upper_bound);
         transport.mtu_discovery_config(Some(mtu));

@@ -4,7 +4,7 @@ use super::{
     listen_addr_is_local_or_private, CliArgs, CliCommand, LayerSpec, NodeMode, NodeRoleArg,
 };
 use crate::orchestrator::scanner::sanitize_secret_option;
-use protocol::{KvQuantMode, WireDType};
+use protocol::{KvQuantMode, WireDType, WireQuantMode, DEFAULT_WIRE_QUANT};
 use std::path::PathBuf;
 use tracing::warn;
 
@@ -19,7 +19,10 @@ pub struct Config {
     pub enable_quantization: bool,
     pub wire_dtype: WireDType,
     pub wire_dtype_explicit: bool,
+    pub wire_quant_mode: WireQuantMode,
+    pub wire_quant_explicit: bool,
     pub udp_busy_poll_us: u32,
+    pub mtu_upper_bound: u16,
     pub quic_timeout_ms: u32,
     pub stage_timeout_secs: Option<u64>,
     pub quic_idle_timeout_ms: u32,
@@ -159,6 +162,14 @@ pub struct Config {
     /// Probe GPUs and localhost runtimes at startup. Always true from the
     /// CLI; tests switch it off to stay hermetic.
     pub probe_environment: bool,
+    /// Explicit PCI-ordered CUDA GPU indices (`--gpu-index`).
+    pub gpu_index: Option<Vec<usize>>,
+    /// Disable automatic multi-GPU supervisor fan-out (`--no-multi-gpu`).
+    pub no_multi_gpu: bool,
+    /// Per-GPU WDDM/OS VRAM headroom in MB (`--vram-headroom-mb`).
+    pub vram_headroom_mb: Option<u32>,
+    /// Internal flag preventing recursive supervision in child worker processes (`--supervisor-child`).
+    pub supervisor_child: bool,
 }
 
 pub(crate) fn env_optional_bool(name: &str) -> Option<bool> {
@@ -224,12 +235,17 @@ impl Config {
             && self.total_layers.is_none()
     }
 
-    /// Resolved wire dtype honoring `--wire-dtype`, `HARMONY_WIRE_DTYPE`, and legacy `--enable-quantization=false`.
+    /// Resolved wire dtype honoring `--wire-dtype`, `--wire-quant`, env vars, and legacy `--enable-quantization=false`.
     pub fn effective_wire_dtype(&self) -> WireDType {
-        if !self.enable_quantization && !self.wire_dtype_explicit {
+        if !self.enable_quantization && !self.wire_dtype_explicit && !self.wire_quant_explicit {
             WireDType::F32
-        } else {
+        } else if self.wire_dtype_explicit {
             self.wire_dtype
+        } else {
+            match self.wire_quant_mode {
+                WireQuantMode::Fp16 | WireQuantMode::Auto => WireDType::F16,
+                WireQuantMode::Int8 => WireDType::Int8PerToken,
+            }
         }
     }
 }
@@ -243,9 +259,12 @@ impl Default for Config {
             bootstrap_peers: Vec::new(),
             kv_quant: KvQuantMode::Auto,
             enable_quantization: true,
-            wire_dtype: WireDType::F16,
+            wire_dtype: DEFAULT_WIRE_QUANT.resolve(None, true).to_wire_dtype(),
             wire_dtype_explicit: false,
+            wire_quant_mode: DEFAULT_WIRE_QUANT,
+            wire_quant_explicit: false,
             udp_busy_poll_us: 50,
+            mtu_upper_bound: 1452,
             quic_timeout_ms: 5000,
             stage_timeout_secs: None,
             quic_idle_timeout_ms: 1200,
@@ -350,6 +369,10 @@ impl Default for Config {
             require_auth_agent_card: false,
             open_dashboard: false,
             probe_environment: true,
+            gpu_index: None,
+            no_multi_gpu: false,
+            vram_headroom_mb: None,
+            supervisor_child: false,
         }
     }
 }
@@ -452,6 +475,23 @@ impl From<CliArgs> for Config {
                 })
                 .unwrap_or_default()
         };
+        let (wire_quant_mode, wire_quant_explicit) = if let Some(mode) = a.wire_quant {
+            (mode, true)
+        } else if let Some(raw_wq) = std::env::var("HARMONY_WIRE_QUANT")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            match raw_wq.parse::<WireQuantMode>() {
+                Ok(mode) => (mode, true),
+                Err(err) => {
+                    warn!(error = %err, "ignoring invalid HARMONY_WIRE_QUANT env value; falling back to default");
+                    (DEFAULT_WIRE_QUANT, false)
+                }
+            }
+        } else {
+            (DEFAULT_WIRE_QUANT, false)
+        };
         let (wire_dtype, wire_dtype_explicit) = if let Some(arg) = a.wire_dtype {
             (WireDType::from(arg), true)
         } else if let Some(env_wd) = std::env::var("HARMONY_WIRE_DTYPE")
@@ -461,10 +501,19 @@ impl From<CliArgs> for Config {
             .and_then(|v| v.parse::<WireDType>().ok())
         {
             (env_wd, true)
-        } else if !a.enable_quantization {
+        } else if !a.enable_quantization && !wire_quant_explicit {
             (WireDType::F32, false)
+        } else if wire_quant_explicit {
+            let wd = match wire_quant_mode {
+                WireQuantMode::Fp16 | WireQuantMode::Auto => WireDType::F16,
+                WireQuantMode::Int8 => WireDType::Int8PerToken,
+            };
+            (wd, false)
         } else {
-            (WireDType::F16, false)
+            (
+                DEFAULT_WIRE_QUANT.resolve(None, true).to_wire_dtype(),
+                false,
+            )
         };
         let udp_busy_poll_us = a
             .udp_busy_poll_us
@@ -474,6 +523,36 @@ impl From<CliArgs> for Config {
                     .and_then(|v| v.trim().parse::<u32>().ok())
             })
             .unwrap_or(50);
+        let mtu_upper_bound = a
+            .mtu_upper_bound
+            .or_else(|| {
+                std::env::var("HARMONY_MTU_UPPER_BOUND")
+                    .ok()
+                    .and_then(|v| {
+                        let trimmed = v.trim();
+                        if trimmed.is_empty() {
+                            return None;
+                        }
+                        match trimmed.parse::<u16>() {
+                            Ok(b) if b == 0 || (1200..=65527).contains(&b) => Some(b),
+                            Ok(b) => {
+                                warn!(
+                                    bound = b,
+                                    "ignoring invalid HARMONY_MTU_UPPER_BOUND (must be 0 or 1200..=65527); using default 1452"
+                                );
+                                None
+                            }
+                            Err(err) => {
+                                warn!(
+                                    error = %err,
+                                    "ignoring unparseable HARMONY_MTU_UPPER_BOUND; using default 1452"
+                                );
+                                None
+                            }
+                        }
+                    })
+            })
+            .unwrap_or(1452);
         let (api_key, api_key_was_placeholder) =
             sanitize_secret_option(a.api_key.or_else(|| std::env::var("HARMONY_API_KEY").ok()));
         if api_key_was_placeholder {
@@ -525,7 +604,10 @@ impl From<CliArgs> for Config {
             enable_quantization: a.enable_quantization,
             wire_dtype,
             wire_dtype_explicit,
+            wire_quant_mode,
+            wire_quant_explicit,
             udp_busy_poll_us,
+            mtu_upper_bound,
             quic_timeout_ms: a.quic_timeout_ms,
             stage_timeout_secs: a.stage_timeout_secs.or_else(|| {
                 std::env::var("HARMONY_STAGE_TIMEOUT_SECS")
@@ -712,6 +794,25 @@ impl From<CliArgs> for Config {
                 || env_flag_is_true("HARMONY_REQUIRE_AUTH_AGENT_CARD"),
             open_dashboard: a.open,
             probe_environment: true,
+            gpu_index: if !a.gpu_index.is_empty() {
+                Some(a.gpu_index)
+            } else {
+                std::env::var("HARMONY_GPU_INDEX")
+                    .ok()
+                    .map(|raw| {
+                        raw.split(',')
+                            .filter_map(|s| s.trim().parse::<usize>().ok())
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|v| !v.is_empty())
+            },
+            no_multi_gpu: a.no_multi_gpu || env_flag_is_true("HARMONY_NO_MULTI_GPU"),
+            vram_headroom_mb: a.vram_headroom_mb.or_else(|| {
+                std::env::var("HARMONY_VRAM_HEADROOM_MB")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+            }),
+            supervisor_child: a.supervisor_child,
         }
     }
 }

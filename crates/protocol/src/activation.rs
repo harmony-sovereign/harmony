@@ -1,9 +1,13 @@
 //! Fixed-size 40-byte little-endian binary activation framing and pure-byte
 //! tensor wire codecs (`F32`, `F16`, `Bf16`, `Int8PerToken`).
 
+use crate::codec::{ActivationCodec, Fp16Codec, Int8PerTokenCodec};
 use crate::serialization::MAX_FRAME_LEN;
+use crate::wire_quant::ResolvedWirePrecision;
 use crate::{DataType, ProtocolError, Result, SessionId, TensorPayload};
 use bytes::{BufMut, Bytes, BytesMut};
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Four-byte magic prefix identifying raw binary activation headers (`ASWT`).
 pub const ACTIVATION_MAGIC: [u8; 4] = *b"ASWT";
@@ -15,6 +19,11 @@ pub const ACTIVATION_HEADER_BYTES: usize = 40;
 pub const MAX_ACTIVATION_RANK: usize = 4;
 /// Default hard cap on sequence positions (`sequence_offset + seq_len`) accepted over the wire.
 pub const MAX_WIRE_SEQ_LEN: u32 = 32_768;
+/// Header flag bit (byte offset `7`) indicating interleaved per-token symmetric INT8 rows
+/// (`[f32 scale LE][i8; hidden_dim]`).
+pub const FLAG_QUANT_INT8: u8 = 0x02;
+/// Bitmask of all recognized [`ActivationHeader::flags`] bits in `ASWT` v1.
+pub const VALID_ACTIVATION_FLAGS: u8 = FLAG_QUANT_INT8;
 
 /// Compute checked element count for a tensor `shape` with rank `<= MAX_ACTIVATION_RANK`.
 pub fn checked_tensor_elements(shape: &[u32]) -> Result<usize> {
@@ -183,7 +192,7 @@ pub struct ActivationHeader {
 }
 
 impl ActivationHeader {
-    /// Construct and validate an [`ActivationHeader`].
+    /// Construct and validate an [`ActivationHeader`] with default (`0`) flags.
     pub fn new(
         dtype: WireTensorDType,
         session_id: SessionId,
@@ -191,6 +200,28 @@ impl ActivationHeader {
         shape_dims: &[u32],
         payload_len: usize,
     ) -> Result<Self> {
+        Self::with_flags(dtype, 0, session_id, seq_pos, shape_dims, payload_len)
+    }
+
+    /// Construct and validate an [`ActivationHeader`] with explicit `flags`.
+    pub fn with_flags(
+        dtype: WireTensorDType,
+        flags: u8,
+        session_id: SessionId,
+        seq_pos: u32,
+        shape_dims: &[u32],
+        payload_len: usize,
+    ) -> Result<Self> {
+        if flags & !VALID_ACTIVATION_FLAGS != 0 {
+            return Err(ProtocolError::Frame(format!(
+                "unsupported activation header flags {flags:#x}"
+            )));
+        }
+        if (flags & FLAG_QUANT_INT8) != 0 && dtype != WireTensorDType::Int8PerToken {
+            return Err(ProtocolError::Frame(format!(
+                "FLAG_QUANT_INT8 is only valid for Int8PerToken dtype, got {dtype:?}"
+            )));
+        }
         if shape_dims.len() > 4 {
             return Err(ProtocolError::Frame(format!(
                 "activation rank {} exceeds max 4",
@@ -216,7 +247,7 @@ impl ActivationHeader {
             version: ACTIVATION_WIRE_VERSION,
             dtype,
             ndim: shape_dims.len() as u8,
-            flags: 0,
+            flags,
             session_id,
             seq_pos,
             shape,
@@ -227,8 +258,14 @@ impl ActivationHeader {
     /// Build an [`ActivationHeader`] from a [`TensorPayload`] and [`SessionId`].
     pub fn from_payload(session_id: SessionId, payload: &TensorPayload) -> Result<Self> {
         let (wire_dtype, _) = WireTensorDType::from_data_type(&payload.dtype);
-        Self::new(
+        let flags = if wire_dtype == WireTensorDType::Int8PerToken {
+            FLAG_QUANT_INT8
+        } else {
+            0
+        };
+        Self::with_flags(
             wire_dtype,
+            flags,
             session_id,
             payload.sequence_offset,
             &payload.shape,
@@ -287,9 +324,14 @@ impl ActivationHeader {
             )));
         }
         let flags = bytes[7];
-        if flags != 0 {
+        if flags & !VALID_ACTIVATION_FLAGS != 0 {
             return Err(ProtocolError::Frame(format!(
                 "unsupported activation header flags {flags:#x}"
+            )));
+        }
+        if (flags & FLAG_QUANT_INT8) != 0 && dtype != WireTensorDType::Int8PerToken {
+            return Err(ProtocolError::Frame(format!(
+                "FLAG_QUANT_INT8 is invalid for activation dtype {dtype:?}"
             )));
         }
         let session_id = SessionId(u64::from_le_bytes([
@@ -454,8 +496,58 @@ pub fn decode_bf16_bytes(data: &[u8], expected_elems: usize) -> Result<Vec<f32>>
         .collect())
 }
 
-/// Encode `[rows, hidden_dim]` finite floats into `[scales: rows x f32 LE][quants: (rows*hidden_dim) x i8]`.
+/// Encode `[rows, hidden_dim]` finite floats into interleaved per-token INT8 rows:
+/// `[f32 scale LE (4 bytes)][i8; hidden_dim]` per row.
 pub fn encode_int8_per_token_bytes(
+    values: &[f32],
+    rows: usize,
+    hidden_dim: usize,
+) -> Result<Bytes> {
+    let total = rows
+        .checked_mul(hidden_dim)
+        .ok_or_else(|| ProtocolError::TensorParse("Int8PerToken element overflow".into()))?;
+    if values.len() != total {
+        return Err(ProtocolError::TensorParse(format!(
+            "Int8PerToken value count {} != expected {total} ({rows}x{hidden_dim})",
+            values.len()
+        )));
+    }
+    if rows == 0 || hidden_dim == 0 {
+        return Ok(Bytes::new());
+    }
+    let mut buf = Vec::new();
+    Int8PerTokenCodec
+        .encode(values, &[rows, hidden_dim], &mut buf)
+        .map_err(|e| ProtocolError::TensorParse(e.to_string()))?;
+    Ok(Bytes::from(buf))
+}
+
+/// Decode interleaved per-token INT8 rows (`[f32 scale LE (4 bytes)][i8; hidden_dim]` per row)
+/// back into `Vec<f32>`.
+pub fn decode_int8_per_token_bytes(
+    data: &[u8],
+    rows: usize,
+    hidden_dim: usize,
+) -> Result<Vec<f32>> {
+    if rows == 0 || hidden_dim == 0 {
+        if !data.is_empty() {
+            return Err(ProtocolError::TensorParse(format!(
+                "Int8PerToken payload length {} does not match expected 0",
+                data.len()
+            )));
+        }
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    Int8PerTokenCodec
+        .decode(data, &[rows, hidden_dim], &mut out)
+        .map_err(|e| ProtocolError::TensorParse(e.to_string()))?;
+    Ok(out)
+}
+
+/// Encode `[rows, hidden_dim]` finite floats in legacy v1 planar layout
+/// (`[scales: rows x f32 LE][quants: (rows*hidden_dim) x i8]`, `flags == 0x00`).
+pub fn encode_legacy_planar_int8_bytes(
     values: &[f32],
     rows: usize,
     hidden_dim: usize,
@@ -501,8 +593,8 @@ pub fn encode_int8_per_token_bytes(
     Ok(Bytes::from(buf))
 }
 
-/// Decode `[scales: rows x f32 LE][quants: (rows*hidden_dim) x i8]` back into `Vec<f32>`.
-pub fn decode_int8_per_token_bytes(
+/// Decode legacy v1 planar `[scales: rows x f32 LE][quants: (rows*hidden_dim) x i8]` back into `Vec<f32>`.
+pub fn decode_legacy_planar_int8_bytes(
     data: &[u8],
     rows: usize,
     hidden_dim: usize,
@@ -544,6 +636,203 @@ pub fn decode_int8_per_token_bytes(
         }
     }
     Ok(out)
+}
+/// Convert legacy v1 planar `[scales: rows x f32 LE][quants: (rows*hidden_dim) x i8]`
+/// bytes into canonical interleaved `[f32 scale LE][i8; hidden_dim]` rows.
+pub fn reinterleave_legacy_planar_int8(
+    data: &[u8],
+    rows: usize,
+    hidden_dim: usize,
+) -> Result<Bytes> {
+    let total = rows
+        .checked_mul(hidden_dim)
+        .ok_or_else(|| ProtocolError::TensorParse("Int8PerToken element overflow".into()))?;
+    let expected_bytes = rows
+        .checked_mul(4)
+        .and_then(|s| s.checked_add(total))
+        .ok_or_else(|| ProtocolError::TensorParse("Int8PerToken byte overflow".into()))?;
+    if data.len() != expected_bytes {
+        return Err(ProtocolError::TensorParse(format!(
+            "Int8PerToken payload length {} does not match expected {expected_bytes}",
+            data.len()
+        )));
+    }
+    if rows == 0 || hidden_dim == 0 {
+        return Ok(Bytes::new());
+    }
+    let scale_bytes = rows * 4;
+    let mut out = BytesMut::with_capacity(expected_bytes);
+    for r in 0..rows {
+        let s_off = r * 4;
+        let scale = f32::from_le_bytes([
+            data[s_off],
+            data[s_off + 1],
+            data[s_off + 2],
+            data[s_off + 3],
+        ]);
+        if !scale.is_finite() {
+            return Err(ProtocolError::TensorParse(
+                "Int8PerToken row scale is NaN/Inf".into(),
+            ));
+        }
+        out.extend_from_slice(&data[s_off..s_off + 4]);
+        let q_off = scale_bytes + r * hidden_dim;
+        out.extend_from_slice(&data[q_off..q_off + hidden_dim]);
+    }
+    Ok(out.freeze())
+}
+
+/// Encode `data` (`shape`) using `codec` into a complete `[40B ActivationHeader][payload]` frame.
+pub fn encode_aswt_frame(
+    session_id: SessionId,
+    seq_pos: u32,
+    data: &[f32],
+    shape: &[usize],
+    codec: &dyn ActivationCodec,
+) -> Result<Vec<u8>> {
+    if shape.len() > MAX_ACTIVATION_RANK {
+        return Err(ProtocolError::Frame(format!(
+            "activation rank {} exceeds max {MAX_ACTIVATION_RANK}",
+            shape.len()
+        )));
+    }
+    let mut shape_u32 = Vec::with_capacity(shape.len());
+    for &dim in shape {
+        let d = u32::try_from(dim)
+            .map_err(|_| ProtocolError::Frame(format!("dimension {dim} exceeds u32")))?;
+        shape_u32.push(d);
+    }
+    let mut payload = Vec::new();
+    codec
+        .encode(data, shape, &mut payload)
+        .map_err(|e| ProtocolError::TensorParse(e.to_string()))?;
+    let (dtype, flags) = match codec.precision() {
+        ResolvedWirePrecision::Fp16 => (WireTensorDType::F16, 0u8),
+        ResolvedWirePrecision::Int8 => (WireTensorDType::Int8PerToken, FLAG_QUANT_INT8),
+    };
+    let hdr =
+        ActivationHeader::with_flags(dtype, flags, session_id, seq_pos, &shape_u32, payload.len())?;
+    let mut out = Vec::with_capacity(ACTIVATION_HEADER_BYTES + payload.len());
+    out.extend_from_slice(&hdr.encode_to_bytes());
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+/// Decode a complete `[40B ActivationHeader][payload]` frame into `(ActivationHeader, Vec<f32>)`,
+/// dispatching on [`FLAG_QUANT_INT8`] and supporting legacy v1 `flags == 0x00` frames.
+pub fn decode_aswt_frame(frame: &[u8]) -> Result<(ActivationHeader, Vec<f32>)> {
+    let hdr = ActivationHeader::decode(frame)?;
+    let payload_end = ACTIVATION_HEADER_BYTES
+        .checked_add(hdr.payload_len as usize)
+        .ok_or_else(|| ProtocolError::Frame("activation frame length overflow".into()))?;
+    if frame.len() < payload_end {
+        return Err(ProtocolError::Frame(format!(
+            "truncated ASWT frame: {} bytes (expected {payload_end})",
+            frame.len()
+        )));
+    }
+    let payload = &frame[ACTIVATION_HEADER_BYTES..payload_end];
+    let shape_u32 = hdr.shape_vec();
+    let shape_usize: Vec<usize> = shape_u32.iter().map(|&d| d as usize).collect();
+    let total = checked_tensor_elements(&shape_u32)?;
+    let values = match hdr.dtype {
+        WireTensorDType::F16 => {
+            let mut out = Vec::new();
+            Fp16Codec
+                .decode(payload, &shape_usize, &mut out)
+                .map_err(|e| ProtocolError::TensorParse(e.to_string()))?;
+            out
+        }
+        WireTensorDType::Int8PerToken => {
+            if (hdr.flags & FLAG_QUANT_INT8) != 0 {
+                let mut out = Vec::new();
+                Int8PerTokenCodec
+                    .decode(payload, &shape_usize, &mut out)
+                    .map_err(|e| ProtocolError::TensorParse(e.to_string()))?;
+                out
+            } else {
+                let hidden_dim = shape_usize.last().copied().unwrap_or(0);
+                let rows = if shape_usize.len() >= 2 && hidden_dim > 0 {
+                    total / hidden_dim
+                } else if hidden_dim > 0 {
+                    1
+                } else {
+                    0
+                };
+                decode_legacy_planar_int8_bytes(payload, rows, hidden_dim)?
+            }
+        }
+        WireTensorDType::F32 => decode_f32_bytes(payload, total)?,
+        WireTensorDType::Bf16 => decode_bf16_bytes(payload, total)?,
+        other => {
+            return Err(ProtocolError::UnsupportedDtype(format!(
+                "decode_aswt_frame does not support {other:?}"
+            )));
+        }
+    };
+    Ok((hdr, values))
+}
+
+/// Snapshot of lock-free outbound `ASWT` wire compression telemetry counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AswtWireSnapshot {
+    /// FP16-equivalent uncompressed activation payload bytes (`num_elements * 2`).
+    pub bytes_sent_raw: u64,
+    /// Actual wire activation payload bytes sent after codec selection.
+    pub bytes_sent_wire: u64,
+    /// Outbound binary activation frames encoded with `Int8PerToken`.
+    pub frames_int8: u64,
+    /// Outbound binary activation frames encoded with `Fp16`.
+    pub frames_fp16: u64,
+}
+
+/// Lock-free atomic telemetry counters for outbound `ASWT` binary activation frames.
+#[derive(Debug, Default)]
+pub struct AswtWireTelemetry {
+    bytes_sent_raw: AtomicU64,
+    bytes_sent_wire: AtomicU64,
+    frames_int8: AtomicU64,
+    frames_fp16: AtomicU64,
+}
+
+impl AswtWireTelemetry {
+    /// Record an outbound activation tensor payload (`Fp16` or `Int8PerToken`).
+    pub fn record_outbound(&self, payload: &TensorPayload) {
+        if payload.data.is_empty() {
+            return;
+        }
+        let Ok(elems) = checked_tensor_elements(&payload.shape) else {
+            return;
+        };
+        let raw_fp16_bytes = (elems as u64).saturating_mul(2);
+        let wire_bytes = payload.data.len() as u64;
+        match payload.dtype {
+            DataType::Fp16 => {
+                self.frames_fp16.fetch_add(1, Ordering::Relaxed);
+                self.bytes_sent_raw
+                    .fetch_add(raw_fp16_bytes, Ordering::Relaxed);
+                self.bytes_sent_wire
+                    .fetch_add(wire_bytes, Ordering::Relaxed);
+            }
+            DataType::Int8PerToken => {
+                self.frames_int8.fetch_add(1, Ordering::Relaxed);
+                self.bytes_sent_raw
+                    .fetch_add(raw_fp16_bytes, Ordering::Relaxed);
+                self.bytes_sent_wire
+                    .fetch_add(wire_bytes, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+
+    /// Capture a consistent point-in-time snapshot of the telemetry counters.
+    pub fn snapshot(&self) -> AswtWireSnapshot {
+        AswtWireSnapshot {
+            bytes_sent_raw: self.bytes_sent_raw.load(Ordering::Relaxed),
+            bytes_sent_wire: self.bytes_sent_wire.load(Ordering::Relaxed),
+            frames_int8: self.frames_int8.load(Ordering::Relaxed),
+            frames_fp16: self.frames_fp16.load(Ordering::Relaxed),
+        }
+    }
 }
 
 #[cfg(test)]

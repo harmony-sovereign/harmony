@@ -421,7 +421,24 @@ fn decode_binary_activation_parts(body: &Bytes) -> Result<(usize, ActivationHead
         )));
     }
     // O(1) zero-copy view into the received Bytes frame.
-    let data = body.slice(payload_start..expected_end);
+    let raw_data = body.slice(payload_start..expected_end);
+    let data = if hdr.dtype == crate::activation::WireTensorDType::Int8PerToken
+        && (hdr.flags & crate::activation::FLAG_QUANT_INT8) == 0
+    {
+        let shape = hdr.shape_vec();
+        let total = crate::activation::checked_tensor_elements(&shape)?;
+        let hidden_dim = shape.last().copied().unwrap_or(0) as usize;
+        let rows = if shape.len() >= 2 && hidden_dim > 0 {
+            total / hidden_dim
+        } else if hidden_dim > 0 {
+            1
+        } else {
+            0
+        };
+        crate::activation::reinterleave_legacy_planar_int8(&raw_data, rows, hidden_dim)?
+    } else {
+        raw_data
+    };
     Ok((HEADER_BYTES + 4 + ctrl_len, hdr, data))
 }
 

@@ -885,3 +885,56 @@ fn parse_frame_len_with_limit_enforces_unadmitted_cap() {
         Err(ProtocolError::Frame(_))
     ));
 }
+
+#[test]
+fn binary_activation_int8_sets_flag_quant_int8_and_decodes_legacy_planar() {
+    let values = vec![1.0_f32, -2.0, 3.0, -4.0, 0.5, -0.5, 2.0, -1.0];
+    let int8_payload = TensorPayload::from_int8_per_token(vec![1, 2, 4], &values).unwrap();
+    let req = Message::ForwardRequest(ForwardRequest {
+        session_id: SessionId(55),
+        sequence_offset: SequenceOffset(3),
+        layer_range: LayerRange { start: 0, end: 8 },
+        activations: int8_payload.clone(),
+        remaining_hops: Vec::new(),
+        verify_draft_tokens: None,
+        discard_output: false,
+        repetition_penalty: 1.0,
+        penalty_tokens: Vec::new(),
+        draft_id: None,
+        draft_probs: Vec::new(),
+        adapter_id: None,
+        early_exit_threshold: 1.0,
+        grammar: None,
+        prompt_token_len: 0,
+        wire_dtype: Some(crate::WireDType::Int8PerToken),
+    });
+
+    let chunks = encode_frame_chunks(&req).expect("encode ForwardRequestBin Int8");
+    assert_eq!(chunks.len(), 2);
+    // Last byte-offset 7 of the 40B ActivationHeader at the end of chunks[0] is flags.
+    let hdr_start = chunks[0].len() - crate::ACTIVATION_HEADER_BYTES;
+    assert_eq!(chunks[0][hdr_start + 7], crate::activation::FLAG_QUANT_INT8);
+
+    let mut body_mut = bytes::BytesMut::from(&chunks[0][LEN_PREFIX_BYTES..]);
+    body_mut.extend_from_slice(&chunks[1]);
+    let decoded = decode_frame_body_bytes(body_mut.freeze()).unwrap();
+    assert_eq!(decoded, req);
+
+    // Simulate a legacy v1 peer sending unflagged (flags=0x00) planar Int8PerToken bytes
+    let legacy_planar = crate::activation::encode_legacy_planar_int8_bytes(&values, 2, 4).unwrap();
+    let mut legacy_body = bytes::BytesMut::from(&chunks[0][LEN_PREFIX_BYTES..hdr_start]);
+    let mut legacy_hdr = chunks[0][hdr_start..].to_vec();
+    legacy_hdr[7] = 0x00;
+    legacy_body.extend_from_slice(&legacy_hdr);
+    legacy_body.extend_from_slice(&legacy_planar);
+
+    let legacy_decoded = decode_frame_body_bytes(legacy_body.freeze()).unwrap();
+    if let Message::ForwardRequest(r) = legacy_decoded {
+        let dec_vals = r.activations.to_int8_per_token_as_f32().unwrap();
+        for (&o, &d) in values.iter().zip(dec_vals.iter()) {
+            assert!((o - d).abs() < 0.05);
+        }
+    } else {
+        panic!("expected ForwardRequest");
+    }
+}

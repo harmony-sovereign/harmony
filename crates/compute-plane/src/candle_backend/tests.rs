@@ -1104,3 +1104,22 @@ async fn context_window_overflow_returns_invalid_activation_and_lru_byte_budget_
     assert_eq!(bounded.cached_tokens(SessionId(11)), 4);
     assert_eq!(bounded.cached_tokens(SessionId(12)), 4);
 }
+
+#[test]
+fn cuda_ordinal_device_preference_respects_vram_budget() {
+    let pref = CandleDevicePreference::CudaOrdinal {
+        ordinal: 1,
+        max_vram_mb: 16,
+    };
+    let device = select_device(pref, 64);
+    assert!(
+        matches!(device, Device::Cpu),
+        "slice exceeding pledged VRAM must fall back to CPU"
+    );
+
+    let ok_pref = CandleDevicePreference::CudaOrdinal {
+        ordinal: 1,
+        max_vram_mb: 4096,
+    };
+    let _ = select_device(ok_pref, 64);
+}

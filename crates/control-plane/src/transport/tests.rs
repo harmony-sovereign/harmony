@@ -387,7 +387,11 @@ async fn test_wan_bbr_flow_windows_and_persistent_bidi_stream_pooling() {
     assert_eq!(cfg.connection_receive_window_bytes, 32 * 1024 * 1024);
     assert_eq!(cfg.send_window_bytes, 32 * 1024 * 1024);
     assert_eq!(cfg.initial_rtt, Duration::from_millis(10));
-    assert_eq!(cfg.mtu_discovery_upper_bound, 9000);
+    assert_eq!(
+        cfg.mtu_discovery_upper_bound,
+        DEFAULT_MTU_DISCOVERY_UPPER_BOUND
+    );
+    assert_eq!(cfg.mtu_discovery_upper_bound, 1452);
     assert_eq!(cfg.udp_recv_buffer_bytes, 16 * 1024 * 1024);
     assert_eq!(cfg.udp_send_buffer_bytes, 16 * 1024 * 1024);
     assert_eq!(cfg.udp_busy_poll_us, 50);
@@ -772,4 +776,389 @@ async fn identity_file_and_identity_dir_create_restricted_secret_files() {
 
     transport.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_aswt_wire_telemetry_counters() {
+    use protocol::{
+        ForwardRequest, ForwardResponse, LayerRange, SequenceOffset, SessionId, TensorPayload,
+    };
+
+    struct ForwardEcho;
+
+    #[async_trait]
+    impl RequestHandler for ForwardEcho {
+        async fn handle(&self, _from: &PeerId, request: Message) -> Message {
+            match request {
+                Message::ForwardRequest(r) => Message::ForwardResponse(ForwardResponse {
+                    session_id: r.session_id,
+                    sequence_offset: r.sequence_offset,
+                    layer_range: r.layer_range,
+                    activations: r.activations,
+                    compute_micros: 1,
+                    verification: None,
+                    early_exit: None,
+                    stage_kv_stored_bytes: 0,
+                    stage_kv_fp16_bytes: 0,
+                }),
+                _ => Message::Ack(Ack),
+            }
+        }
+    }
+
+    let server = QuicTransport::bind(
+        loopback(),
+        TransportConfig::default(),
+        Arc::new(ForwardEcho),
+    )
+    .unwrap();
+    let client = QuicTransport::bind(
+        loopback(),
+        TransportConfig::default(),
+        Arc::new(ForwardEcho),
+    )
+    .unwrap();
+    let peer = client
+        .connect(server.local_addr().unwrap(), None)
+        .await
+        .unwrap();
+
+    let values: Vec<f32> = (0..512).map(|i| (i as f32 - 256.0) * 0.01).collect();
+    let fp16_payload = TensorPayload::from_f16(vec![1, 2, 256], &values);
+    let int8_payload = TensorPayload::from_int8_per_token(vec![1, 2, 256], &values).unwrap();
+
+    let mk_req = |activations, wire_dtype| {
+        Message::ForwardRequest(ForwardRequest {
+            session_id: SessionId(7),
+            sequence_offset: SequenceOffset(0),
+            layer_range: LayerRange { start: 0, end: 4 },
+            activations,
+            remaining_hops: Vec::new(),
+            verify_draft_tokens: None,
+            discard_output: false,
+            repetition_penalty: 1.0,
+            penalty_tokens: Vec::new(),
+            draft_id: None,
+            draft_probs: Vec::new(),
+            adapter_id: None,
+            early_exit_threshold: 1.0,
+            grammar: None,
+            prompt_token_len: 0,
+            wire_dtype: Some(wire_dtype),
+        })
+    };
+
+    let _ = client
+        .request(
+            &peer,
+            &mk_req(fp16_payload.clone(), protocol::WireDType::F16),
+        )
+        .await
+        .unwrap();
+    let _ = client
+        .request(
+            &peer,
+            &mk_req(int8_payload.clone(), protocol::WireDType::Int8PerToken),
+        )
+        .await
+        .unwrap();
+
+    let snap = client.wire_telemetry();
+    assert_eq!(snap.frames_fp16, 1);
+    assert_eq!(snap.frames_int8, 1);
+    let expected_raw = (512 * 2) * 2; // 2 frames, 512 elements each, FP16 baseline (2 bytes/elem)
+    assert_eq!(snap.bytes_sent_raw, expected_raw as u64);
+    assert_eq!(
+        snap.bytes_sent_wire,
+        (fp16_payload.data.len() + int8_payload.data.len()) as u64
+    );
+
+    let server_snap = server.wire_telemetry();
+    assert_eq!(server_snap.frames_fp16, 1);
+    assert_eq!(server_snap.frames_int8, 1);
+
+    client.shutdown().await;
+    server.shutdown().await;
+}
+
+#[derive(Default)]
+struct TransportAuditVisitor {
+    event: Option<String>,
+    reason: Option<String>,
+    error: Option<String>,
+}
+
+impl tracing::field::Visit for TransportAuditVisitor {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        match field.name() {
+            "event" => self.event = Some(value.to_string()),
+            "reason" => self.reason = Some(value.to_string()),
+            "error" => self.error = Some(value.to_string()),
+            _ => {}
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let rendered = format!("{value:?}").trim_matches('"').to_string();
+        match field.name() {
+            "event" => self.event = Some(rendered),
+            "reason" => self.reason = Some(rendered),
+            "error" => self.error = Some(rendered),
+            _ => {}
+        }
+    }
+}
+
+type TransportAuditEvents = Arc<Mutex<Vec<(String, Option<String>, Option<String>)>>>;
+
+#[derive(Clone, Default)]
+struct TransportAuditCapture {
+    events: TransportAuditEvents,
+}
+
+impl tracing::Subscriber for TransportAuditCapture {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "harmony::security_audit"
+    }
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if event.metadata().target() != "harmony::security_audit" {
+            return;
+        }
+        let mut visitor = TransportAuditVisitor::default();
+        event.record(&mut visitor);
+        if let Some(ev) = visitor.event {
+            lock(&self.events).push((ev, visitor.reason, visitor.error));
+        }
+    }
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn pre_admission_rejected_frame_logs_underlying_transport_error() {
+    let capture = TransportAuditCapture::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+
+    let gate: AdmissionGate = Arc::new(|_| false);
+    let server = QuicTransport::bind_with_admission_and_acl(
+        loopback(),
+        TransportConfig::default(),
+        Arc::new(Echo),
+        Some(gate),
+        None,
+    )
+    .unwrap();
+    let client = node(TransportConfig::default());
+    let peer = client
+        .connect(server.local_addr().unwrap(), None)
+        .await
+        .unwrap();
+
+    let err = client
+        .request(&peer, &Message::Ack(Ack))
+        .await
+        .expect_err("disallowed pre-admission frame must be rejected");
+    assert!(
+        matches!(err, TransportError::Io(_)),
+        "unexpected err: {err}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let recorded = lock(&capture.events).clone();
+    assert!(
+        recorded.iter().any(|(ev, reason, err)| {
+            ev == "peer_admission_denied"
+                && reason.as_deref() == Some("pre-admission frame rejected")
+                && err.as_deref().is_some_and(|e| {
+                    e.contains("message type tag 21 rejected before cluster admission")
+                })
+        }),
+        "expected peer_admission_denied with underlying transport error, got: {recorded:?}"
+    );
+
+    client.shutdown().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn superseded_unadmitted_connection_with_idle_ping_stream_does_not_emit_admission_denied() {
+    let capture = TransportAuditCapture::default();
+    let _guard = tracing::subscriber::set_default(capture.clone());
+
+    let gate: AdmissionGate = Arc::new(|_| false);
+    let server = QuicTransport::bind_with_admission_and_acl(
+        loopback(),
+        TransportConfig::default(),
+        Arc::new(Echo),
+        Some(gate),
+        None,
+    )
+    .unwrap();
+    let server_addr = server.local_addr().unwrap();
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let id_dir = std::env::temp_dir().join(format!(
+        "harmony-transport-superseded-{}-{stamp}",
+        std::process::id()
+    ));
+    let client_cfg = TransportConfig {
+        identity_dir: Some(id_dir.clone()),
+        ..TransportConfig::default()
+    };
+
+    let client1 = node(client_cfg.clone());
+    let peer1 = client1.connect(server_addr, None).await.unwrap();
+    let pong = client1
+        .request(&peer1, &Message::Ping(Ping { nonce: 1 }))
+        .await
+        .unwrap();
+    assert_eq!(pong, Message::Pong(Pong { nonce: 1 }));
+
+    let client2 = node(client_cfg);
+    let peer2 = client2.connect(server_addr, None).await.unwrap();
+    let pong2 = client2
+        .request(&peer2, &Message::Ping(Ping { nonce: 2 }))
+        .await
+        .unwrap();
+    assert_eq!(pong2, Message::Pong(Pong { nonce: 2 }));
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let denied: Vec<_> = lock(&capture.events)
+        .iter()
+        .filter(|(ev, _, _)| ev == "peer_admission_denied")
+        .cloned()
+        .collect();
+    assert!(
+        denied.is_empty(),
+        "superseding an unadmitted connection with an idle ping stream must not emit peer_admission_denied: {denied:?}"
+    );
+
+    client1.shutdown().await;
+    client2.shutdown().await;
+    server.shutdown().await;
+    let _ = std::fs::remove_dir_all(id_dir);
+}
+
+#[tokio::test]
+async fn test_validate_mtu_upper_bound_zero_disables() {
+    assert_eq!(validate_mtu_discovery_upper_bound(0), Ok(0));
+
+    let cfg = TransportConfig {
+        mtu_discovery_upper_bound: 0,
+        ..TransportConfig::default()
+    };
+    let server = node(cfg.clone());
+    let client = node(cfg);
+    let peer = client
+        .connect(server.local_addr().unwrap(), None)
+        .await
+        .unwrap();
+    let reply = client
+        .request(&peer, &Message::Ping(Ping { nonce: 42 }))
+        .await
+        .unwrap();
+    assert_eq!(reply, Message::Pong(Pong { nonce: 42 }));
+
+    client.shutdown().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_validate_mtu_upper_bound_rejects_below_1200() {
+    for invalid in [1u16, 576, 1199] {
+        let err = validate_mtu_discovery_upper_bound(invalid)
+            .expect_err("sub-1200 non-zero MTU upper bound must be rejected");
+        assert!(
+            err.contains("1200") && err.contains("0"),
+            "error should mention 0 and 1200: {err}"
+        );
+    }
+
+    let err = QuicTransport::bind(
+        loopback(),
+        TransportConfig {
+            mtu_discovery_upper_bound: 1199,
+            ..TransportConfig::default()
+        },
+        Arc::new(Echo),
+    )
+    .err()
+    .expect("QuicTransport::bind must reject mtu_discovery_upper_bound < 1200");
+    assert!(
+        matches!(err, TransportError::Bind(_)),
+        "expected TransportError::Bind, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_validate_mtu_upper_bound_accepts_1452_and_9000() {
+    assert_eq!(MIN_QUIC_MTU_UPPER_BOUND, 1200);
+    assert_eq!(DEFAULT_MTU_DISCOVERY_UPPER_BOUND, 1452);
+
+    for valid in [1200u16, 1452, 9000, 65527] {
+        assert_eq!(validate_mtu_discovery_upper_bound(valid), Ok(valid));
+    }
+
+    for bound in [1452u16, 9000] {
+        let cfg = TransportConfig {
+            mtu_discovery_upper_bound: bound,
+            ..TransportConfig::default()
+        };
+        let server = node(cfg.clone());
+        let client = node(cfg);
+        let peer = client
+            .connect(server.local_addr().unwrap(), None)
+            .await
+            .unwrap();
+        let reply = client
+            .request(
+                &peer,
+                &Message::Ping(Ping {
+                    nonce: u64::from(bound),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            reply,
+            Message::Pong(Pong {
+                nonce: u64::from(bound)
+            })
+        );
+
+        client.shutdown().await;
+        server.shutdown().await;
+    }
+}
+
+#[test]
+fn test_validate_mtu_upper_bound_rejects_above_max_udp_payload() {
+    for invalid in [65528u16, u16::MAX] {
+        let err = validate_mtu_discovery_upper_bound(invalid)
+            .expect_err("MTU upper bound > 65527 must be rejected");
+        assert!(err.contains("65527"), "unexpected error: {err}");
+    }
+
+    let err = QuicTransport::bind(
+        loopback(),
+        TransportConfig {
+            mtu_discovery_upper_bound: 65528,
+            ..TransportConfig::default()
+        },
+        Arc::new(Echo),
+    )
+    .err()
+    .expect("QuicTransport::bind must reject mtu_discovery_upper_bound > 65527");
+    assert!(
+        matches!(err, TransportError::Bind(_)),
+        "expected TransportError::Bind, got {err:?}"
+    );
 }
