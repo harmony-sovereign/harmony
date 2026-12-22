@@ -162,6 +162,14 @@ pub struct Config {
     /// Probe GPUs and localhost runtimes at startup. Always true from the
     /// CLI; tests switch it off to stay hermetic.
     pub probe_environment: bool,
+    /// Explicit PCI-ordered CUDA GPU indices (`--gpu-index`).
+    pub gpu_index: Option<Vec<usize>>,
+    /// Disable automatic multi-GPU supervisor fan-out (`--no-multi-gpu`).
+    pub no_multi_gpu: bool,
+    /// Per-GPU WDDM/OS VRAM headroom in MB (`--vram-headroom-mb`).
+    pub vram_headroom_mb: Option<u32>,
+    /// Internal flag preventing recursive supervision in child worker processes (`--supervisor-child`).
+    pub supervisor_child: bool,
 }
 
 pub(crate) fn env_optional_bool(name: &str) -> Option<bool> {
@@ -361,6 +369,10 @@ impl Default for Config {
             require_auth_agent_card: false,
             open_dashboard: false,
             probe_environment: true,
+            gpu_index: None,
+            no_multi_gpu: false,
+            vram_headroom_mb: None,
+            supervisor_child: false,
         }
     }
 }
@@ -782,6 +794,25 @@ impl From<CliArgs> for Config {
                 || env_flag_is_true("HARMONY_REQUIRE_AUTH_AGENT_CARD"),
             open_dashboard: a.open,
             probe_environment: true,
+            gpu_index: if !a.gpu_index.is_empty() {
+                Some(a.gpu_index)
+            } else {
+                std::env::var("HARMONY_GPU_INDEX")
+                    .ok()
+                    .map(|raw| {
+                        raw.split(',')
+                            .filter_map(|s| s.trim().parse::<usize>().ok())
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|v| !v.is_empty())
+            },
+            no_multi_gpu: a.no_multi_gpu || env_flag_is_true("HARMONY_NO_MULTI_GPU"),
+            vram_headroom_mb: a.vram_headroom_mb.or_else(|| {
+                std::env::var("HARMONY_VRAM_HEADROOM_MB")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+            }),
+            supervisor_child: a.supervisor_child,
         }
     }
 }

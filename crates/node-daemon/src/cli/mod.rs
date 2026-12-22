@@ -801,6 +801,22 @@ pub struct CliArgs {
     /// Disable the animated CLI startup display and render a single static frame.
     #[arg(long, action = ArgAction::SetTrue, global = true)]
     pub no_anim: bool,
+
+    /// Comma-separated PCI-ordered CUDA GPU indices to use (e.g. `1` or `0,1`; also `HARMONY_GPU_INDEX`).
+    #[arg(long, value_delimiter = ',', value_name = "INDICES", global = true)]
+    pub gpu_index: Vec<usize>,
+
+    /// Disable automatic multi-GPU supervisor fan-out when >= 2 GPUs are detected (also `HARMONY_NO_MULTI_GPU=1`).
+    #[arg(long, action = ArgAction::SetTrue, global = true)]
+    pub no_multi_gpu: bool,
+
+    /// VRAM headroom in MB reserved per GPU for WDDM/OS/CUDA context before layer partitioning (also `HARMONY_VRAM_HEADROOM_MB`).
+    #[arg(long, value_name = "MB", global = true)]
+    pub vram_headroom_mb: Option<u32>,
+
+    /// Internal guard flag set by the multi-GPU supervisor when spawning per-GPU child workers.
+    #[arg(long, hide = true, action = ArgAction::SetTrue, global = true)]
+    pub supervisor_child: bool,
 }
 
 impl CliArgs {

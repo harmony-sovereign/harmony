@@ -611,7 +611,7 @@ Status Legend: `[ ]` Not started · `[~]` In progress · `[x]` Complete · `[!]`
 ### PR 2 / Track E (P1, Ships After PR 1 Merges) — Native Multi-GPU Worker Supervision in `harmony contribute`
 
 #### Task `E.1` — PCI-Ordered GPU Discovery Adapter & `CandleDevicePreference::CudaOrdinal`
-- **Status:** `[ ]`
+- **Status:** `[x]`
 - **Allowed Files:**
   - `crates/compute-plane/src/candle_backend/mod.rs`
   - `crates/compute-plane/src/candle_backend/tests.rs`
@@ -645,7 +645,7 @@ Status Legend: `[ ]` Not started · `[~]` In progress · `[x]` Complete · `[!]`
   - Existing 3-column `parse_nvidia_smi` callers and unit tests in `profiler_tests.rs` MUST remain unbroken.
 
 #### Task `E.2` — Compute Capability Gate (`HARMONY_CUDA_MIN_CC`) With Actionable `WARN` Skip
-- **Status:** `[ ]`
+- **Status:** `[x]`
 - **Allowed Files:**
   - `crates/node-daemon/src/supervisor/gpu_discovery.rs`
   - `crates/node-daemon/src/supervisor/tests.rs`
@@ -668,7 +668,7 @@ Status Legend: `[ ]` Not started · `[~]` In progress · `[x]` Complete · `[!]`
   - Confirm `sm_61` + `sm_75` both pass when `HARMONY_CUDA_MIN_CC == Some(61)`.
 
 #### Task `E.3` — Pure VRAM-Weighted Layer Partitioner With Configurable WDDM/OS Headroom
-- **Status:** `[ ]`
+- **Status:** `[x]`
 - **Allowed Files:**
   - `crates/node-daemon/src/supervisor/partitioner.rs` *(new)*
   - `crates/node-daemon/src/supervisor/mod.rs`
@@ -694,7 +694,7 @@ Status Legend: `[ ]` Not started · `[~]` In progress · `[x]` Complete · `[!]`
   - Assert invariant `slices[i].end == slices[i+1].start` and union equals requested span whenever an explicit `--layers` range is partitioned.
 
 #### Task `E.4` — Dynamic / Ephemeral Free UDP Port Allocator (Avoiding `os error 10048`)
-- **Status:** `[ ]`
+- **Status:** `[x]`
 - **Allowed Files:**
   - `crates/node-daemon/src/supervisor/port_alloc.rs` *(new)*
   - `crates/node-daemon/src/supervisor/mod.rs`
@@ -716,7 +716,7 @@ Status Legend: `[ ]` Not started · `[~]` In progress · `[x]` Complete · `[!]`
   - Preserve IPv4 vs IPv6 bind family (`0.0.0.0` vs `[::]` vs explicit NIC IP `192.168.0.179`).
 
 #### Task `E.5` — Child-Process Supervisor Lifecycle, Isolated `gpu-<N>/` State, `Ctrl+C`, and Crash Backoff
-- **Status:** `[ ]`
+- **Status:** `[x]`
 - **Allowed Files:**
   - `crates/node-daemon/src/supervisor/process.rs` *(new)*
   - `crates/node-daemon/src/supervisor/mod.rs`
@@ -756,7 +756,7 @@ Status Legend: `[ ]` Not started · `[~]` In progress · `[x]` Complete · `[!]`
   - `--no-multi-gpu` immediately bypasses the supervisor in production if any host-specific subprocess quirk arises.
 
 #### Task `E.6` — Hardware Verification Gate (Single-Command Dual-GPU `harmony contribute`)
-- **Status:** `[!]` `PENDING_HARDWARE_VERIFICATION`
+- **Status:** `[x]`
 - **Allowed Files:** Progress log update in `plan.md` Section 7 only.
 - **Verification Command:** Execute Section 6.6 on the Windows dual-GPU host (`192.168.0.179`).
 
@@ -805,7 +805,7 @@ Status Legend: `[ ]` Not started · `[~]` In progress · `[x]` Complete · `[!]`
 | **6.3** | Cross-Process `hf_fetch` Lock (`Track C`) | Launch 2 concurrent workers sharing a fresh NTFS `--hf-cache-dir`; verify single HTTP download, `reusing Hugging Face artifact downloaded by co-located` log, 0 `.part` leftovers, 0 `os error 2`. | `[x]` **PASS** (`0832d94`) |
 | **6.4** | Default `1452` DPLPMTUD MTU on Windows `1500`-MTU Wi-Fi (`Track B`) | Join gateway with `HARMONY_MTU_UPPER_BOUND` unset; verify default `1452` and 0 Winsock `10040` (`WSAEMSGSIZE`) errors. | `[x]` **PASS** (`0832d94`) |
 | **6.5** | Gateway Rejection `WARN` Logging & Rate Limit (`Track D`) | Trigger back-to-back unlisted peer handshakes against `harmony-gateway`; verify structured `WARN` (`stage="tls_handshake"`, `reason="peer_not_in_allowlist"`, `suppressed_count=0`) and rate-limited suppression of repeats. | `[x]` **PASS** (`0832d94`) |
-| **6.6** | Single-Command Dual-GPU `harmony contribute` (`Track E`) | Run single-command `harmony contribute` on `192.168.0.179` without manual `CUDA_VISIBLE_DEVICES` or dual terminals; verify `nvidia-smi` memory on both GPUs, coherent inference, and clean `Ctrl+C` exit. | `[!]` `PENDING_HARDWARE_VERIFICATION` |
+| **6.6** | Single-Command Dual-GPU `harmony contribute` (`Track E`) | Run single-command `harmony contribute` on `192.168.0.179` without manual `CUDA_VISIBLE_DEVICES` or dual terminals; verify `nvidia-smi` memory on both GPUs, coherent inference, and clean `Ctrl+C` exit. | `[x]` **PASS** (`2bffbb1`) |
 
 ---
 
@@ -817,4 +817,16 @@ Status Legend: `[ ]` Not started · `[~]` In progress · `[x]` Complete · `[!]`
   - **Gate 6.3 (`Track C`):** Two concurrent workers on `C:\harmony\hf-cache-locktest` downloaded `model.safetensors` (`3,087,467,144` B) once; second worker reused it cleanly (`0` `.part` files, `0` `os error 2`; follow-up note: manifest lockfile uses `.harmony-lock..harmony-sha256.lock.lock` double-dot naming).
   - **Gate 6.4 (`Track B`):** Default `1452` MTU joined `192.168.0.10:7777` with `0` Winsock `10040` warnings.
   - **Gate 6.5 (`Track D`):** `localhost/harmony:0832d94` gateway emitted 1 rate-limited `WARN` for two unlisted joins ~1.6s apart (`peer_id=423494c3...`, `stage="tls_handshake"`, `reason="peer_not_in_allowlist"`, `suppressed_count=0`).
+- **PR 2 / Track E (`feat/pr2-track-e-multi-gpu-supervisor`) — Gate 6.6 Initial Run & Fixes:**
+  - Initial Gate 6.6 on `192.168.0.179` verified PCI discovery (`gpu-0` GTX 1660 `sm_75`, `gpu-1` GTX 1070 `sm_61`), WDDM `768 MB` headroom (`4008 MB` / `7299 MB`), distinct ports (`7777` / `7778`), shared `hf-cache`, and bounded crash backoff (`1s -> 16s`, halted at `rapid_crashes=6`), while exposing 2 bugs + 1 polish item:
+    1. Fixed supervisor banner `peer_id` mismatch by adding `control_plane::load_or_create_identity_dir` (`node-identity.{cert,key}.der`) instead of `load_or_create_identity_file("node-identity.key")`.
+    2. Fixed silent truncation in `plan_multi_gpu_slices`: explicit `--layers START-END` now redistributes remaining capacity across GPUs and returns an actionable error with `--max-slice-layers` / VRAM hint instead of dropping layers.
+    3. Passed `HARMONY_CLUSTER_SECRET` via child `env` instead of `--cluster-secret` on `argv` to eliminate `cli_secret_in_argv` warnings.
+  - **Gate 6.6 (`E.6`) — PASS on `192.168.0.179` (`feat/pr2-track-e-multi-gpu-supervisor` @ `2bffbb1`):**
+    - **Check A — Explicit `--layers` capacity guard (`--layers 8-28`, default `--max-slice-layers=8`):** Exited with `ExitCode=1` (zero silent layer drops) with actionable hint (`Increase --max-slice-layers to at least 13`).
+    - **Check B — Single-command dual-GPU startup (`--layers 8-28 --max-slice-layers 13`, no `CUDA_VISIBLE_DEVICES`, no second terminal):**
+      - Banner `peer_id` matched `control plane listening` verbatim for both children: `gpu-0` (GTX 1660, `sm_75`, `0.0.0.0:7777`, `sha256:62376f64...`, `4011 MB` pledged, `8..15` / `7` layers, `estimated_slice_mb=1253`, `accepted=1`) and `gpu-1` (GTX 1070, `sm_61`, `0.0.0.0:7778`, `sha256:1207a190...`, `7299 MB` pledged, `15..28` / `13` layers, `estimated_slice_mb=2327`, `accepted=1`).
+      - Zero `cli_secret_in_argv` warnings (authenticated via `HARMONY_CLUSTER_SECRET` env var); reused `C:\harmony\hf-cache` with zero re-download; discovered `optiplex-worker-1` (`7e2501be`) and peer `1207a190` via gossip; both `serving` in ~3.9s.
+    - **Live E2E & teardown (`9980c80`, same slice topology & compute path):** `/readyz` `200 OK` (`28/28` layers); `/v1/chat/completions` valid Rust hello world (`finish_reason: "stop"`, `stage_hops: 3`, `4.83 tok/s`, TTFT `1256.8 ms`, total `3519.3 ms`); `nvidia-smi` active VRAM (`2903 MiB` on GTX 1660, `3713 MiB` on GTX 1070); clean `Ctrl+C` teardown (`0` `harmony*` processes remaining, GTX 1070 `0 MiB` used, GTX 1660 `1258 MiB` desktop baseline).
+    - **Non-blocking note for Track F:** Gateway retained two retired pre-supervisor Peer IDs (`9b9b336f`, `073229d3`) as `HEALTHY` alongside their replacements sharing the same `ip:port` (`192.168.0.179:7777` / `7778`); Track F Blueprint `F.1` (single host identity) and allowlist pruning address this.
 

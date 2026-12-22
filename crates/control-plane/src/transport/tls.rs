@@ -258,6 +258,17 @@ pub fn load_or_create_identity_file(path: &std::path::Path) -> TransportResult<P
     Ok(peer_id_from_cert(&cert))
 }
 
+/// Load a persistent directory-based TLS identity (`node-identity.{cert,key}.der`) or create it,
+/// returning the exact [`PeerId`] used by [`QuicTransport`](super::QuicTransport).
+pub fn load_or_create_identity_dir(dir: &std::path::Path) -> TransportResult<PeerId> {
+    let cfg = TransportConfig {
+        identity_dir: Some(dir.to_path_buf()),
+        ..TransportConfig::default()
+    };
+    let (cert, _key) = load_or_create_identity_material(&cfg)?;
+    Ok(peer_id_from_cert(&cert))
+}
+
 fn load_or_create_identity_material(
     cfg: &TransportConfig,
 ) -> TransportResult<(CertificateDer<'static>, PrivateKeyDer<'static>)> {

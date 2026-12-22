@@ -117,6 +117,7 @@ pub(super) fn invalid_activation(msg: impl Into<String>) -> CandleError {
 pub enum CandleDevicePreference {
     Cpu,
     Auto { max_vram_mb: u32 },
+    CudaOrdinal { ordinal: usize, max_vram_mb: u32 },
 }
 
 impl Default for CandleDevicePreference {
@@ -131,33 +132,51 @@ pub(super) fn select_device(preference: CandleDevicePreference, estimated_slice_
     match preference {
         CandleDevicePreference::Cpu => Device::Cpu,
         CandleDevicePreference::Auto { max_vram_mb } => {
-            if max_vram_mb < estimated_slice_mb {
-                warn!(
-                    max_vram_mb,
-                    estimated_slice_mb, "slice exceeds pledged VRAM; falling back to CPU"
-                );
-                return Device::Cpu;
-            }
+            select_cuda_or_metal(0, max_vram_mb, estimated_slice_mb, true)
+        }
+        CandleDevicePreference::CudaOrdinal {
+            ordinal,
+            max_vram_mb,
+        } => select_cuda_or_metal(ordinal, max_vram_mb, estimated_slice_mb, false),
+    }
+}
 
-            #[cfg(feature = "cuda")]
-            if let Ok(device) = Device::new_cuda(0) {
-                info!(estimated_slice_mb, "using CUDA device for candle slice");
-                return device;
-            }
+fn select_cuda_or_metal(
+    #[allow(unused_variables)] cuda_ordinal: usize,
+    max_vram_mb: u32,
+    estimated_slice_mb: u32,
+    #[allow(unused_variables)] allow_metal: bool,
+) -> Device {
+    if max_vram_mb < estimated_slice_mb {
+        warn!(
+            max_vram_mb,
+            estimated_slice_mb, "slice exceeds pledged VRAM; falling back to CPU"
+        );
+        return Device::Cpu;
+    }
 
-            #[cfg(feature = "metal")]
-            if let Ok(device) = Device::new_metal(0) {
-                info!(estimated_slice_mb, "using Metal device for candle slice");
-                return device;
-            }
+    #[cfg(feature = "cuda")]
+    if let Ok(device) = Device::new_cuda(cuda_ordinal) {
+        info!(
+            cuda_ordinal,
+            estimated_slice_mb, "using CUDA device for candle slice"
+        );
+        return device;
+    }
 
-            warn!(
-                estimated_slice_mb,
-                "GPU backend unavailable at runtime; falling back to CPU"
-            );
-            Device::Cpu
+    #[cfg(feature = "metal")]
+    if allow_metal {
+        if let Ok(device) = Device::new_metal(0) {
+            info!(estimated_slice_mb, "using Metal device for candle slice");
+            return device;
         }
     }
+
+    warn!(
+        estimated_slice_mb,
+        "GPU backend unavailable at runtime; falling back to CPU"
+    );
+    Device::Cpu
 }
 /// A layer-sliced transformer. See the module docs.
 pub struct CandleSliceBackend {

@@ -203,7 +203,7 @@ impl Orchestrator {
                     )
                 })?;
                 let path = cache_dir.clone();
-                let preference = candle_device_preference(&self.pledge);
+                let preference = candle_device_preference(&self.pledge, &self.config);
                 let has_sha256sums = compute_plane::SHA256SUMS_FILENAMES
                     .iter()
                     .any(|name| path.join(name).is_file());
@@ -264,7 +264,7 @@ impl Orchestrator {
                         )
                         .await?;
                         let path = model_path.clone();
-                        let preference = candle_device_preference(&self.pledge);
+                        let preference = candle_device_preference(&self.pledge, &self.config);
                         let security = super::builders::model_load_security(&self.config);
                         let kv_quant = self.config.kv_quant;
                         let lora_cache_mb = self.config.lora_cache_mb;

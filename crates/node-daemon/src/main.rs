@@ -336,6 +336,9 @@ async fn main() -> Result<()> {
         config.cluster_secret_file = Some(resolved_data_dir.join(CLUSTER_SECRET_FILENAME));
         config.cluster_secret_auto_generated = true;
     }
+    if node_daemon::supervisor::maybe_run_multi_gpu_supervisor(&config).await? {
+        return Ok(());
+    }
     let node = Orchestrator::start(config).await?;
     if let Some(export_path) = export_credentials_path.as_deref() {
         if let Some(api_key) = node.api_key() {
