@@ -4,9 +4,6 @@ on:
   push:
     tags:
       - "v*"
-    # TEMPORARY dry-run trigger; remove before merging
-    branches:
-      - "feat/pr3-f2-cuda-release-packaging"
   workflow_dispatch:
     inputs:
       dry_run:
