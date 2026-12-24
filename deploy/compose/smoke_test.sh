@@ -3,7 +3,7 @@
 # Validates /healthz, /v1/swarm/status, full total_layers coverage, /metrics, and work_receipts.jsonl.
 # Current CLI syntax reminder:
 #   worker:  harmony --listen-addr 0.0.0.0:7777 --candle-model /models --tokenizer-path /models/tokenizer.json --layers auto --data-dir /var/lib/harmony contribute
-#   gateway: harmony --listen-addr 0.0.0.0:7779 --hf-model Qwen/Qwen2.5-Coder-1.5B-Instruct --data-dir /var/lib/harmony serve --http-listen-addr 0.0.0.0:8000
+#   gateway: harmony --listen-addr 0.0.0.0:7779 --hf-model Qwen/Qwen2.5-Coder-1.5B-Instruct --hf-revision 2e1fd397ee46e1388853d2af2c993145b0f1098a --data-dir /var/lib/harmony serve --http-listen-addr 0.0.0.0:8000
 
 set -euo pipefail
 

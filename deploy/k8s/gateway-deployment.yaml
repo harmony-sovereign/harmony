@@ -45,6 +45,8 @@ spec:
             - 0.0.0.0:7777
             - --hf-model
             - Qwen/Qwen2.5-Coder-1.5B-Instruct
+            - --hf-revision
+            - 2e1fd397ee46e1388853d2af2c993145b0f1098a
             - --hf-cache-dir
             - /data/hf-cache
             - --data-dir
@@ -59,6 +61,10 @@ spec:
             - serve
             - --http-listen-addr
             - 0.0.0.0:8787
+            - --http-tls-cert
+            - /var/run/secrets/harmony-tls/tls.crt
+            - --http-tls-key
+            - /var/run/secrets/harmony-tls/tls.key
           env:
             - name: RUST_LOG
               value: info
@@ -67,7 +73,8 @@ spec:
                 secretKeyRef:
                   name: harmony-cluster
                   key: api-key
-                  optional: true
+                  # Required so the gateway keeps a persistent Bearer token across restarts.
+                  optional: false
           ports:
             - name: http
               containerPort: 8787
@@ -79,12 +86,14 @@ spec:
             httpGet:
               path: /readyz
               port: http
+              scheme: HTTPS
             initialDelaySeconds: 5
             periodSeconds: 5
           livenessProbe:
             httpGet:
               path: /healthz
               port: http
+              scheme: HTTPS
             initialDelaySeconds: 10
             periodSeconds: 10
           resources:
@@ -99,6 +108,9 @@ spec:
               mountPath: /data
             - name: cluster-secret
               mountPath: /var/run/secrets/harmony
+              readOnly: true
+            - name: gateway-tls
+              mountPath: /var/run/secrets/harmony-tls
               readOnly: true
             - name: allowed-peers
               mountPath: /etc/harmony
@@ -115,6 +127,15 @@ spec:
             items:
               - key: cluster-secret
                 path: cluster-secret
+        - name: gateway-tls
+          secret:
+            secretName: harmony-gateway-tls
+            optional: false
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
         - name: allowed-peers
           configMap:
             name: harmony-allowed-peers

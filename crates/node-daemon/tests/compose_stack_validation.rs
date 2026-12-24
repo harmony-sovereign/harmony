@@ -166,10 +166,29 @@ fn test_dockerfile_ci_and_k8s_readiness_manifests() {
         "gateway-deployment.yaml livenessProbe must target /healthz"
     );
     assert!(
+        gw.contains("scheme: HTTPS")
+            && gw.contains("--http-tls-cert")
+            && gw.contains("--http-tls-key")
+            && gw.contains("harmony-gateway-tls"),
+        "gateway-deployment.yaml must enable HTTPS TLS and configure HTTPS probes"
+    );
+    assert!(
         gw.contains("HARMONY_API_KEY")
             && gw.contains("name: harmony-cluster")
-            && gw.contains("key: api-key"),
-        "gateway-deployment.yaml must mount HARMONY_API_KEY from harmony-cluster secret"
+            && gw.contains("key: api-key")
+            && gw.contains("optional: false"),
+        "gateway-deployment.yaml must mount required HARMONY_API_KEY from harmony-cluster secret"
+    );
+    assert!(
+        gw.contains("--hf-revision") && gw.contains("2e1fd397ee46e1388853d2af2c993145b0f1098a"),
+        "gateway-deployment.yaml must pin --hf-revision to an immutable 40-char commit SHA"
+    );
+
+    let worker = must_read(&root.join("deploy/k8s/worker-statefulset.yaml"));
+    assert!(
+        worker.contains("--hf-revision")
+            && worker.contains("2e1fd397ee46e1388853d2af2c993145b0f1098a"),
+        "worker-statefulset.yaml must pin --hf-revision to an immutable 40-char commit SHA"
     );
 
     let secret = must_read(&root.join("deploy/k8s/secret.example.yaml"));
