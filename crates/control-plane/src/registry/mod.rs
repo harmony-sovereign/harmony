@@ -12,18 +12,27 @@ pub mod rebalance;
 pub mod reputation;
 
 #[cfg(test)]
+mod planner_tests;
+#[cfg(test)]
 mod tests;
 
-pub use rebalance::{plan_overload_slice_split, PlannedSliceSplit};
+pub use planner::{
+    HardwareAwarePlanner, LayerPlacementPlanner, PlacementDecision, PlacementRequest,
+};
+pub use rebalance::{
+    plan_overload_slice_split, plan_overload_slice_split_with_policy, PlannedSliceSplit,
+};
 pub use reputation::PeerReputation;
 
 use crate::router::PipelineRouter;
 use planner::recommend_from_capabilities;
 use protocol::{
     ClaimLayersResponse, ExecutionMode, LayerRange, LoadMetrics, NodeRole, PeerCapability,
-    PeerHeartbeat, PeerId, PeerRecord, PeerRegister, PublishCentroids, KV_COMPASS_BLOOM_WORDS,
+    PeerHeartbeat, PeerId, PeerRecord, PeerRegister, PublishCentroids, SpilloverPolicy,
+    KV_COMPASS_BLOOM_WORDS,
 };
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -47,6 +56,28 @@ impl Default for LayerPlan {
             layer_mem_mb: 512,
             max_slice_layers: 8,
             vocab_fingerprint: 0,
+        }
+    }
+}
+
+/// Hardware-aware placement policy for [`PeerRegistry`] layer claiming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HardwarePlanPolicy {
+    /// Whether `max_slice_layers` was explicitly configured by the operator.
+    /// When `false`, GPU claimants may expand past the default `8`-layer cap.
+    pub max_slice_explicit: bool,
+    /// Policy governing whether CPU-only workers may participate in the active hot path.
+    pub spillover_policy: SpilloverPolicy,
+    /// Optional explicit pipeline stage count override for testing or forced splits.
+    pub force_stages: Option<u16>,
+}
+
+impl Default for HardwarePlanPolicy {
+    fn default() -> Self {
+        Self {
+            max_slice_explicit: false,
+            spillover_policy: SpilloverPolicy::GpuPreferred,
+            force_stages: None,
         }
     }
 }
@@ -133,6 +164,7 @@ pub struct PeerInfo {
 /// Thread-safe peer capability, layer-slice, health, and knowledge registry.
 pub struct PeerRegistry {
     plan: RwLock<LayerPlan>,
+    hardware_policy: RwLock<HardwarePlanPolicy>,
     peers: Mutex<HashMap<PeerId, Entry>>,
     /// Local gateway in-flight request count per peer, bridging the heartbeat interval.
     gateway_inflight: Mutex<HashMap<PeerId, u32>>,
@@ -158,6 +190,7 @@ impl PeerRegistry {
     pub fn new(plan: LayerPlan) -> Self {
         Self {
             plan: RwLock::new(plan),
+            hardware_policy: RwLock::new(HardwarePlanPolicy::default()),
             peers: Mutex::new(HashMap::new()),
             gateway_inflight: Mutex::new(HashMap::new()),
             gateway_kv_snapshot: Mutex::new(None),
@@ -385,6 +418,22 @@ impl PeerRegistry {
         *self.plan.read().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Current hardware-aware layer placement policy.
+    pub fn hardware_policy(&self) -> HardwarePlanPolicy {
+        *self
+            .hardware_policy
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Update the hardware-aware layer placement policy.
+    pub fn set_hardware_policy(&self, policy: HardwarePlanPolicy) {
+        *self
+            .hardware_policy
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = policy;
+    }
+
     /// Adopt `peer_total` when `plan.total_layers == 0`; return `Err` if a positive
     /// `plan.total_layers` is already locked and conflicts with `peer_total`.
     pub fn adopt_or_verify_total_layers(&self, peer_total: u16) -> Result<u16, String> {
@@ -496,6 +545,27 @@ impl PeerRegistry {
         mode: ExecutionMode,
         allow_rebalance_split: bool,
     ) -> ClaimLayersResponse {
+        self.claim_layers_with_hardware_policy(
+            peer_id,
+            pledged_mb,
+            0,
+            mode,
+            allow_rebalance_split,
+            None,
+        )
+    }
+
+    /// Reserve the highest-priority contiguous slice for `peer_id` using separate
+    /// RAM/VRAM budgets, host-IP affinity, and [`SpilloverPolicy`] tiering.
+    pub fn claim_layers_with_hardware_policy(
+        &self,
+        peer_id: &str,
+        pledged_ram_mb: u32,
+        pledged_vram_mb: u32,
+        mode: ExecutionMode,
+        allow_rebalance_split: bool,
+        claimant_host_ip: Option<IpAddr>,
+    ) -> ClaimLayersResponse {
         let plan = self.plan();
         if !self.is_allowed_peer(peer_id) {
             return ClaimLayersResponse {
@@ -574,20 +644,23 @@ impl PeerRegistry {
         }
 
         let insert_provisional = |peers: &mut HashMap<PeerId, Entry>, range: LayerRange| {
+            let listen_addr = claimant_host_ip
+                .map(|ip| format!("{ip}:0"))
+                .unwrap_or_default();
             peers.insert(
                 peer_id.to_string(),
                 Entry {
                     capability: PeerCapability {
                         peer_id: peer_id.to_string(),
-                        available_ram_mb: pledged_mb,
-                        available_vram_mb: 0,
+                        available_ram_mb: pledged_ram_mb,
+                        available_vram_mb: pledged_vram_mb,
                         compute_score: 0.0,
                         rtt_bucket_ms: 0,
                         layer_range: range,
                         quantization_capable: true,
                         uptime_pct: 100.0,
                         execution_mode: ExecutionMode::TensorSlice,
-                        listen_addr: String::new(),
+                        listen_addr,
                         vocab_fingerprint: plan.vocab_fingerprint,
                         answers_subqueries: false,
                         token_input: false,
@@ -612,6 +685,7 @@ impl PeerRegistry {
             );
         };
 
+        let hw_policy = self.hardware_policy();
         let uncovered_now = Self::uncovered_layer_ranges_from(total_layers, peers.values());
         if allow_rebalance_split && total_layers > 0 && uncovered_now.is_empty() {
             let inflight = lock(&self.gateway_inflight);
@@ -635,10 +709,12 @@ impl PeerRegistry {
                 })
                 .collect();
             drop(inflight);
-            if let Some(split) = plan_overload_slice_split(
+            if let Some(split) = plan_overload_slice_split_with_policy(
                 total_layers,
                 plan.layer_mem_mb,
-                pledged_mb,
+                pledged_ram_mb,
+                pledged_vram_mb,
+                hw_policy.spillover_policy,
                 &healthy_infos,
             ) {
                 insert_provisional(&mut peers, split.delegated_range);
@@ -654,15 +730,23 @@ impl PeerRegistry {
             }
         }
 
-        let range = recommend_from_capabilities(
+        let existing_peers: Vec<PeerCapability> =
+            peers.values().map(|e| e.capability.clone()).collect();
+        let decision = HardwareAwarePlanner.plan_slice(&PlacementRequest {
             total_layers,
-            plan.layer_mem_mb,
-            plan.max_slice_layers,
-            pledged_mb,
-            peers.values().map(|e| &e.capability),
-        );
+            layer_mem_mb: plan.layer_mem_mb,
+            max_slice_layers: plan.max_slice_layers,
+            max_slice_explicit: hw_policy.max_slice_explicit,
+            pledged_ram_mb,
+            pledged_vram_mb,
+            kv_headroom_mb: 0,
+            claimant_host_ip,
+            spillover_policy: hw_policy.spillover_policy,
+            force_stages: hw_policy.force_stages,
+            existing_peers: &existing_peers,
+        });
 
-        match range {
+        match decision.range {
             Some(range) => {
                 insert_provisional(&mut peers, range);
                 let remaining_uncovered =
@@ -670,7 +754,7 @@ impl PeerRegistry {
                 ClaimLayersResponse {
                     range: Some(range),
                     total_layers,
-                    reason: String::new(),
+                    reason: decision.reason,
                     remaining_uncovered,
                     layer_mem_mb: plan.layer_mem_mb,
                     split_donor_peer: None,
@@ -683,10 +767,7 @@ impl PeerRegistry {
                 ClaimLayersResponse {
                     range: None,
                     total_layers,
-                    reason: format!(
-                        "no uncovered slice fits {} MB ({} MB per layer) or the model is fully covered",
-                        pledged_mb, plan.layer_mem_mb
-                    ),
+                    reason: decision.reason,
                     remaining_uncovered,
                     layer_mem_mb: plan.layer_mem_mb,
                     split_donor_peer: None,

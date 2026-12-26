@@ -37,7 +37,7 @@ Every Hydrogen agent executing against this `PLAN.md` **MUST** obey this protoco
 | Task ID | Title | Primary Subsystem / Crates | Depends On | Target Coverage | Status | Assigned / Completed By |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `T-01` | Coverage Harness & Protocol Capability / WireQuant Primitives (`ComputeClass`, `SpilloverPolicy`, `aswt-int8` slug, `negotiate_hop_wire_dtype`) | `crates/protocol` | None | `>= 95%` lines & regions | `Complete` | Hydrogen-1 |
-| `T-02` | Hardware-Aware Layer Planner, Dynamic Slice Cap & Host-Adjacent Contiguous Allocation | `crates/control-plane` (`registry/planner.rs`, `registry/rebalance.rs`, `registry/mod.rs`, `network/handler.rs`) | `T-01` | `>= 95%` lines & regions | `In Progress` | Hydrogen-2 |
+| `T-02` | Hardware-Aware Layer Planner, Dynamic Slice Cap & Host-Adjacent Contiguous Allocation | `crates/control-plane` (`registry/planner.rs`, `registry/rebalance.rs`, `registry/mod.rs`, `network/handler.rs`) | `T-01` | `>= 95%` lines & regions | `Complete` | Hydrogen-2 |
 | `T-03` | Multi-GPU Supervisor Model-Aware Auto-Partitioning (`Qwen2.5-Coder-1.5B` 2-GPU `[0,12)`/`[12,28)` Split & `--wire-quant` Child Forwarding) | `crates/node-daemon` (`supervisor/*`, `orchestrator/builders.rs`) | `T-01`, `T-02` | `>= 95%` lines & regions | `Pending` | — |
 | `T-04` | Two-Tier GPU-Preferred Path Solver, Co-Location Hop Weighting & CPU Spillover Policy | `crates/latency-engine` (`path_solver.rs`), `crates/control-plane` (`router.rs`) | `T-01`, `T-02` | `>= 95%` lines & regions | `Pending` | — |
 | `T-05` | Gossip-Churn Hysteresis (`PinnedRouteCache`) & Route-Pinned Multi-Turn `PrefixSessionCache` | `crates/node-daemon` (`client/mod.rs`, `client/route_pin.rs`, `http_api/mod.rs`, `http_api/chat.rs`) | `T-04` | `>= 95%` lines & regions | `Pending` | — |
@@ -200,7 +200,7 @@ pnpm --dir crates/node-daemon/web run typecheck && pnpm --dir crates/node-daemon
 
 ---
 
-### `[ ]` Task `T-02` — Hardware-Aware Layer Planner, Dynamic Slice Cap & Host-Adjacent Contiguous Allocation
+### `[x]` Task `T-02` — Hardware-Aware Layer Planner, Dynamic Slice Cap & Host-Adjacent Contiguous Allocation
 
 - **Goal:** Upgrade `control-plane` layer claiming and live slice splitting so:
   1. Separate `(pledged_ram_mb, pledged_vram_mb)` and model footprint + KV headroom drive contiguous `[start, end)` placement.
@@ -652,3 +652,33 @@ Hydrogen agents **MUST NOT** run destructive git resets (`git reset --hard` or `
   - `ComputeClass`, `SpilloverPolicy`, `NegotiatedHopWire`, and `negotiate_hop_wire_dtype` are re-exported at `protocol::*` crate root.
   - **Exact Next Task ID:** `T-02`
 ```
+
+#### [2026-12-26 12:35 UTC] Task `T-02` — Hardware-Aware Layer Planner, Dynamic Slice Cap & Host-Adjacent Contiguous Allocation
+- **Agent:** Hydrogen-2
+- **Status:** `Complete`
+- **Files Created / Modified:**
+  - `/home/karlito/development/harmony/harmony/crates/control-plane/src/registry/planner.rs`
+  - `/home/karlito/development/harmony/harmony/crates/control-plane/src/registry/planner_tests.rs`
+  - `/home/karlito/development/harmony/harmony/crates/control-plane/src/registry/rebalance.rs`
+  - `/home/karlito/development/harmony/harmony/crates/control-plane/src/registry/mod.rs`
+  - `/home/karlito/development/harmony/harmony/crates/control-plane/src/registry/tests.rs`
+  - `/home/karlito/development/harmony/harmony/crates/control-plane/src/network/handler.rs`
+  - `/home/karlito/development/harmony/harmony/crates/control-plane/src/network/tests.rs`
+- **TDD Evidence (Red -> Green -> Refactor):**
+  - Failing tests written first: `gpu_claimants_supersede_cpu_optiplex_worker_to_cover_all_28_qwen_layers`, `cpu_worker_joining_fully_gpu_covered_28_layer_model_becomes_standby_without_splitting_gpu_donor`, `three_low_memory_laptops_split_28_layers_contiguously_across_all_three_nodes`, `model_exceeding_gpu_vram_spills_remaining_tail_layers_onto_cpu_worker`, `same_host_second_gpu_claims_contiguous_adjacent_slice_avoiding_cross_host_alternation`, `force_stages_and_allow_cpu_overrides_honor_explicit_test_flags` (confirmed `E0432` compilation failure before implementation).
+  - Additional coverage & QUIC tests added: `planner_handles_invalid_inputs_gpu_only_gpu_redundancy_and_bare_ip`, `hardware_policy_and_rebalance_enforce_gpu_preferred_and_standby_rules`, `quic_claim_layers_separates_vram_and_cpu_workers`.
+  - Passing test command & counts: `cargo test -p control-plane` -> `143 passed, 0 failed` (lib) + `3 passed, 0 failed` (integration); `cargo test -p node-daemon --lib orchestrator` -> `42 passed, 0 failed`; `cargo test -p node-daemon --test governance_licensing` -> `3 passed, 0 failed`.
+- **Coverage Measurement (`>= 95%` Gate):**
+  - Command: `cargo llvm-cov --package control-plane --lib --ignore-filename-regex '(_tests\.rs|/tests\.rs|/tests/|vendor/|discovery\.rs|discovery/|network/(mod|admission|lan_dns|p2p_weights|receipt_key|rejection_log|rtt_receipts|shard_catalog)\.rs|router|secret_fs|transport/|reputation\.rs)' --show-missing-lines`
+  - Result:
+    - `registry/planner.rs`: `Lines: 98.95% (189/191) | Regions: 97.28% (179/184)` (only lines `165-166` bare-IP fallback after `SocketAddr` parse uncovered).
+    - `registry/rebalance.rs`: `Lines: 99.04% (103/104) | Regions: 95.88% (93/97)`.
+    - `registry/mod.rs`: `100.00%` of all added/modified lines (`19-22, 64-85, 167, 193, 421-435, 516-536, 688-745`) covered; whole-file `88.12%` lines / `87.61%` regions due to pre-existing untouched methods.
+    - `network/handler.rs`: `100.00%` of all added/modified lines (`119-129`) covered; whole-file `79.41%` lines / `78.95%` regions due to pre-existing untouched branches (`65-75, 284, 316, 320`).
+- **Lint & Regression Checks:**
+  - `cargo fmt --all -- --check`: PASS
+  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS
+- **Notes & Caveats for Next Hydrogen Agent (`T-03`):**
+  - `LayerPlan` retains its 4-field layout (`total_layers`, `layer_mem_mb`, `max_slice_layers`, `vocab_fingerprint`) so external `LayerPlan { ... }` literals in `harmony-node` and `node-daemon` remain unbroken; hardware placement policy (`max_slice_explicit`, `spillover_policy`, `force_stages`) lives in `HardwarePlanPolicy` on `PeerRegistry::{hardware_policy, set_hardware_policy}`.
+  - `PeerRegistry::claim_layers_with_hardware_policy` is now called by `ControlHandler::handle` with separate `pledged_ram_mb`, `pledged_vram_mb`, and `observed_ip`.
+  - **Exact Next Task ID:** `T-03`

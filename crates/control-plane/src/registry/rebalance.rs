@@ -6,7 +6,7 @@
 //! its upper half `[mid..end)` for delegation.
 
 use super::PeerInfo;
-use protocol::{ExecutionMode, LayerRange, PeerId};
+use protocol::{ComputeClass, ExecutionMode, LayerRange, PeerId, SpilloverPolicy};
 
 /// Result of planning an overload-driven live slice split on an active donor worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,15 +28,52 @@ pub fn plan_overload_slice_split(
     pledged_mb: u32,
     entries: &[PeerInfo],
 ) -> Option<PlannedSliceSplit> {
+    plan_overload_slice_split_with_policy(
+        total_layers,
+        layer_mem_mb,
+        pledged_mb,
+        0,
+        SpilloverPolicy::AllowCpuHotPath,
+        entries,
+    )
+}
+
+/// Hardware-aware overload slice split respecting [`SpilloverPolicy`].
+///
+/// Under [`SpilloverPolicy::GpuPreferred`], a joining CPU-only worker never splits
+/// active GPU donors once GPUs already cover `0..total_layers`, and a joining GPU
+/// worker skips overload splitting while GPU-uncovered layers still exist.
+pub fn plan_overload_slice_split_with_policy(
+    total_layers: u16,
+    layer_mem_mb: u32,
+    pledged_ram_mb: u32,
+    pledged_vram_mb: u32,
+    spillover_policy: SpilloverPolicy,
+    entries: &[PeerInfo],
+) -> Option<PlannedSliceSplit> {
     if total_layers == 0 || layer_mem_mb == 0 {
         return None;
     }
+    let claimant_class = if pledged_vram_mb > 0 {
+        ComputeClass::Gpu
+    } else {
+        ComputeClass::Cpu
+    };
+    if claimant_class == ComputeClass::Cpu && spillover_policy == SpilloverPolicy::GpuOnly {
+        return None;
+    }
+    let pledged_mb = if claimant_class == ComputeClass::Gpu {
+        pledged_vram_mb
+    } else {
+        pledged_ram_mb
+    };
     let affordable_layers = u16::try_from(pledged_mb / layer_mem_mb).unwrap_or(u16::MAX);
     if affordable_layers == 0 {
         return None;
     }
 
     let mut covered = vec![false; total_layers as usize];
+    let mut gpu_covered = vec![false; total_layers as usize];
     for info in entries {
         if info.provisional || info.capability.execution_mode != ExecutionMode::TensorSlice {
             continue;
@@ -48,6 +85,20 @@ pub fn plan_overload_slice_split(
         let end = range.end.min(total_layers) as usize;
         for slot in covered.iter_mut().take(end).skip(range.start as usize) {
             *slot = true;
+        }
+        if info.capability.compute_class() == ComputeClass::Gpu {
+            for slot in gpu_covered.iter_mut().take(end).skip(range.start as usize) {
+                *slot = true;
+            }
+        }
+    }
+    let gpu_covers_all = gpu_covered.into_iter().all(|c| c);
+    if spillover_policy == SpilloverPolicy::GpuPreferred {
+        if claimant_class == ComputeClass::Cpu && gpu_covers_all {
+            return None;
+        }
+        if claimant_class == ComputeClass::Gpu && !gpu_covers_all {
+            return None;
         }
     }
     if !covered.into_iter().all(|c| c) {

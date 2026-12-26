@@ -116,11 +116,17 @@ impl RequestHandler for ControlHandler {
                 if let Some(err) = self.reject_if_unadmitted(from) {
                     return err;
                 }
-                Message::ClaimLayersResponse(self.registry.claim_layers_with_rebalance(
+                let observed_ip = self
+                    .network()
+                    .and_then(|n| n.transport.remote_addr(from))
+                    .map(|addr| addr.ip());
+                Message::ClaimLayersResponse(self.registry.claim_layers_with_hardware_policy(
                     from,
-                    pledged_ram_mb.saturating_add(pledged_vram_mb),
+                    pledged_ram_mb,
+                    pledged_vram_mb,
                     execution_mode,
                     allow_rebalance_split,
+                    observed_ip,
                 ))
             }
             Message::PeerRegister(mut reg) => {

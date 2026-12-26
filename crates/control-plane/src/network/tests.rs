@@ -2040,3 +2040,49 @@ async fn test_disallowed_lan_beacon_emits_single_warn_not_flood() {
 
     seed.shutdown().await;
 }
+
+#[tokio::test]
+async fn quic_claim_layers_separates_vram_and_cpu_workers() {
+    let mut seed_cfg = fast_cfg();
+    seed_cfg.plan = LayerPlan {
+        total_layers: 28,
+        layer_mem_mb: 512,
+        max_slice_layers: 8,
+        ..LayerPlan::default()
+    };
+    let seed = start_with(seed_cfg).await;
+    let seed_id = seed.local_peer_id().clone();
+
+    let cpu_worker = start().await;
+    cpu_worker
+        .connect_bootstrap(&seed_addr(&seed))
+        .await
+        .unwrap();
+    let cpu_claim = cpu_worker
+        .claim_layers(&seed_id, 7168, 0, ExecutionMode::TensorSlice)
+        .await
+        .unwrap();
+    assert_eq!(cpu_claim.range, Some(LayerRange { start: 0, end: 8 }));
+
+    // GPU worker supersedes CPU-only [0, 8) and expands past default max_slice_layers=8.
+    let gpu0 = start().await;
+    gpu0.connect_bootstrap(&seed_addr(&seed)).await.unwrap();
+    let gpu0_claim = gpu0
+        .claim_layers(&seed_id, 16384, 12 * 512, ExecutionMode::TensorSlice)
+        .await
+        .unwrap();
+    assert_eq!(gpu0_claim.range, Some(LayerRange { start: 0, end: 12 }));
+
+    let gpu1 = start().await;
+    gpu1.connect_bootstrap(&seed_addr(&seed)).await.unwrap();
+    let gpu1_claim = gpu1
+        .claim_layers(&seed_id, 16384, 16 * 512, ExecutionMode::TensorSlice)
+        .await
+        .unwrap();
+    assert_eq!(gpu1_claim.range, Some(LayerRange { start: 12, end: 28 }));
+
+    gpu1.shutdown().await;
+    gpu0.shutdown().await;
+    cpu_worker.shutdown().await;
+    seed.shutdown().await;
+}

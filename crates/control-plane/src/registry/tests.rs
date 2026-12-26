@@ -651,3 +651,143 @@ fn recommend_layer_slice_absorbs_small_tail_only_within_memory_budget() {
     let capped = reg.recommend_layer_slice(28, 512, 8 * 512).unwrap();
     assert_eq!((capped.start, capped.end), (18, 26));
 }
+
+#[test]
+fn hardware_policy_and_rebalance_enforce_gpu_preferred_and_standby_rules() {
+    let reg = PeerRegistry::new(LayerPlan {
+        total_layers: 28,
+        layer_mem_mb: 512,
+        max_slice_layers: 8,
+        ..LayerPlan::default()
+    });
+
+    // CPU-only worker claims [0, 8) first.
+    let cpu0 = reg.claim_layers_with_hardware_policy(
+        "optiplex-cpu",
+        7168,
+        0,
+        TENSOR,
+        false,
+        Some("192.168.0.50".parse().unwrap()),
+    );
+    assert_eq!(cpu0.range, Some(LayerRange { start: 0, end: 8 }));
+
+    // GPU 0 supersedes CPU [0, 8) and lifts default 8-layer cap to claim [0, 12).
+    let gpu0 = reg.claim_layers_with_hardware_policy(
+        "gpu-0",
+        16384,
+        12 * 512,
+        TENSOR,
+        true,
+        Some("192.168.0.179".parse().unwrap()),
+    );
+    assert_eq!(gpu0.range, Some(LayerRange { start: 0, end: 12 }));
+    assert_eq!(gpu0.split_donor_peer, None);
+
+    // Register GPU 0 & GPU 1 covering [0, 28).
+    let mut g0_reg = register_msg_total("gpu-0", 0, 12, 28);
+    g0_reg.capability.available_vram_mb = 6144;
+    g0_reg.capability.listen_addr = "192.168.0.179:7778".into();
+    reg.register("gpu-0", g0_reg).unwrap();
+
+    let gpu1 = reg.claim_layers_with_hardware_policy(
+        "gpu-1",
+        16384,
+        16 * 512,
+        TENSOR,
+        true,
+        Some("192.168.0.179".parse().unwrap()),
+    );
+    assert_eq!(gpu1.range, Some(LayerRange { start: 12, end: 28 }));
+    let mut g1_reg = register_msg_total("gpu-1", 12, 28, 28);
+    g1_reg.capability.available_vram_mb = 8192;
+    g1_reg.capability.listen_addr = "192.168.0.179:7779".into();
+    g1_reg.load.queue_depth = 5;
+    reg.register("gpu-1", g1_reg).unwrap();
+
+    // Late CPU worker with allow_rebalance_split=true MUST NOT split GPU donor; gets standby shadow.
+    let cpu_late = reg.claim_layers_with_hardware_policy(
+        "cpu-late",
+        7168,
+        0,
+        TENSOR,
+        true,
+        Some("192.168.0.51".parse().unwrap()),
+    );
+    assert_eq!(cpu_late.split_donor_peer, None);
+    assert!(cpu_late.reason.contains("standby fallback"));
+
+    // Direct rebalance helper coverage for edge cases & GPU donor splitting by another GPU.
+    let infos = reg.infos();
+    assert!(plan_overload_slice_split(0, 512, 4096, &infos).is_none());
+    assert!(plan_overload_slice_split(28, 512, 100, &infos).is_none());
+    assert!(plan_overload_slice_split_with_policy(
+        28,
+        512,
+        4096,
+        0,
+        protocol::SpilloverPolicy::GpuOnly,
+        &infos
+    )
+    .is_none());
+    let gpu_split = plan_overload_slice_split_with_policy(
+        28,
+        512,
+        16384,
+        8192,
+        protocol::SpilloverPolicy::GpuPreferred,
+        &infos,
+    )
+    .unwrap();
+    assert_eq!(gpu_split.donor_peer_id, "gpu-1");
+    assert_eq!(gpu_split.delegated_range, LayerRange { start: 20, end: 28 });
+
+    // Uncovered cluster returns None from overload split.
+    let partial = vec![infos[0].clone()];
+    assert!(plan_overload_slice_split(28, 512, 4096, &partial).is_none());
+
+    // GpuPreferred + GPU claimant skips overload split when GPUs do not cover 0..total_layers.
+    let mut cpu_tail = register_msg_total("cpu-tail", 12, 28, 28);
+    cpu_tail.capability.available_vram_mb = 0;
+    let mut cpu_tail_info = infos[1].clone();
+    cpu_tail_info.capability = cpu_tail.capability;
+    let mut invalid_info = infos[0].clone();
+    invalid_info.provisional = false;
+    invalid_info.capability.execution_mode = ExecutionMode::TensorSlice;
+    invalid_info.capability.layer_range = LayerRange { start: 30, end: 32 };
+    let mixed = vec![infos[0].clone(), cpu_tail_info, invalid_info];
+    assert!(plan_overload_slice_split_with_policy(
+        28,
+        512,
+        16384,
+        4096,
+        protocol::SpilloverPolicy::GpuPreferred,
+        &mixed,
+    )
+    .is_none());
+
+    // Equal-load donors break ties deterministically by peer_id.
+    let mut donor_a = infos[0].clone();
+    donor_a.provisional = false;
+    donor_a.capability.peer_id = "donor-a".into();
+    donor_a.capability.layer_range = LayerRange { start: 0, end: 14 };
+    donor_a.load.queue_depth = 1;
+    donor_a.load.active_sessions = 0;
+    let mut donor_b = infos[0].clone();
+    donor_b.provisional = false;
+    donor_b.capability.peer_id = "donor-b".into();
+    donor_b.capability.layer_range = LayerRange { start: 14, end: 28 };
+    donor_b.load.queue_depth = 1;
+    donor_b.load.active_sessions = 0;
+    let tied = plan_overload_slice_split(28, 512, 8192, &[donor_b, donor_a]).unwrap();
+    assert_eq!(tied.donor_peer_id, "donor-a");
+
+    // HardwarePlanPolicy getter/setter round-trips cleanly.
+    let custom_policy = HardwarePlanPolicy {
+        max_slice_explicit: true,
+        spillover_policy: protocol::SpilloverPolicy::AllowCpuHotPath,
+        force_stages: Some(2),
+    };
+    reg.set_hardware_policy(custom_policy);
+    assert_eq!(reg.hardware_policy(), custom_policy);
+}
