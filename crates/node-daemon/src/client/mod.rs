@@ -40,8 +40,11 @@
 pub mod early_exit_sync;
 mod pd_disagg;
 mod pipeline;
+pub mod route_pin;
 mod whole_model;
 
+#[cfg(test)]
+mod route_pin_tests;
 #[cfg(test)]
 mod tests;
 
@@ -401,6 +404,8 @@ pub struct SwarmClient {
     local: Option<Arc<NodeHandler>>,
     /// Monotonic draft identifier counter shared across multi-turn requests on this client.
     next_draft_id: Arc<AtomicU64>,
+    /// Hysteresis-guarded pinned route cache shared across requests on this client.
+    pinned_route: Arc<std::sync::Mutex<route_pin::PinnedRouteCache>>,
 }
 
 pub(super) type CommitHook<'a> = Option<&'a mut (dyn FnMut(&[u32]) + Send)>;
@@ -519,6 +524,7 @@ impl SwarmClient {
             cfg,
             local,
             next_draft_id: Arc::new(AtomicU64::new(1)),
+            pinned_route: Arc::new(std::sync::Mutex::new(route_pin::PinnedRouteCache::default())),
         }
     }
 
@@ -526,6 +532,16 @@ impl SwarmClient {
     /// (e.g. multi-turn HTTP gateway requests reusing cached KV sessions).
     pub(crate) fn with_shared_draft_counter(mut self, counter: Arc<AtomicU64>) -> Self {
         self.next_draft_id = counter;
+        self
+    }
+
+    /// Share an external [`route_pin::PinnedRouteCache`] across multiple `SwarmClient`
+    /// instances so gossip-churn hysteresis persists across gateway requests.
+    pub(crate) fn with_shared_pinned_route(
+        mut self,
+        pinned_route: Arc<std::sync::Mutex<route_pin::PinnedRouteCache>>,
+    ) -> Self {
+        self.pinned_route = pinned_route;
         self
     }
 
@@ -792,6 +808,13 @@ impl SwarmClient {
             .collect();
 
         if let Ok(solved) = latency_engine::solve_min_latency_pipeline(&candidates, total_layers) {
+            if let Ok(mut pin_cache) = self.pinned_route.lock() {
+                let pinned_or_solved =
+                    pin_cache.select_or_keep(&solved, &infos, &candidates, total_layers);
+                if !pinned_or_solved.is_empty() {
+                    return Ok(pinned_or_solved);
+                }
+            }
             let route: Vec<PeerCapability> = solved
                 .peer_ids
                 .iter()

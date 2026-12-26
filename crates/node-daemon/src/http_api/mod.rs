@@ -80,6 +80,7 @@ pub struct HttpApiState {
     pub(super) trusted_proxies: Vec<IpCidr>,
     pub(super) cors_allow_origins: Vec<ParsedOrigin>,
     prefix_sessions: Arc<Mutex<PrefixSessionCache>>,
+    pinned_route: Arc<std::sync::Mutex<crate::client::route_pin::PinnedRouteCache>>,
     throughput: Arc<Mutex<ThroughputWindow>>,
     requests_total: Arc<AtomicU64>,
     failovers_total: Arc<AtomicU64>,
@@ -140,6 +141,7 @@ struct PrefixSessionEntry {
     adapter_id: Option<String>,
     cached_prefix_tokens: Vec<u32>,
     session_id: SessionId,
+    pinned_route: Vec<protocol::PeerId>,
 }
 
 #[derive(Debug, Clone)]
@@ -161,7 +163,7 @@ impl PrefixSessionCache {
         vocab_fingerprint: u64,
         adapter_id: Option<&str>,
         prompt_tokens: &[u32],
-    ) -> Option<(SessionId, usize)> {
+    ) -> Option<(SessionId, usize, Vec<protocol::PeerId>)> {
         let mut best: Option<(usize, SessionId, usize)> = None;
         for (idx, entry) in self.entries.iter().enumerate() {
             if entry.vocab_fingerprint != vocab_fingerprint
@@ -178,10 +180,12 @@ impl PrefixSessionCache {
             }
         }
         let (prefix_len, session_id, idx) = best?;
-        if let Some(entry) = self.entries.remove(idx) {
+        let pinned_route = self.entries.remove(idx).map(|entry| {
+            let route = entry.pinned_route.clone();
             self.entries.push_back(entry);
-        }
-        Some((session_id, prefix_len))
+            route
+        })?;
+        Some((session_id, prefix_len, pinned_route))
     }
 
     fn remember(
@@ -190,6 +194,7 @@ impl PrefixSessionCache {
         adapter_id: Option<String>,
         cached_prefix_tokens: Vec<u32>,
         session_id: SessionId,
+        pinned_route: Vec<protocol::PeerId>,
     ) {
         if cached_prefix_tokens.is_empty() {
             return;
@@ -205,6 +210,7 @@ impl PrefixSessionCache {
             adapter_id,
             cached_prefix_tokens,
             session_id,
+            pinned_route,
         });
         while self.entries.len() > self.cap {
             let _ = self.entries.pop_front();
@@ -259,6 +265,9 @@ impl HttpApiState {
             trusted_proxies: Vec::new(),
             cors_allow_origins: Vec::new(),
             prefix_sessions: Arc::new(Mutex::new(PrefixSessionCache::new(128))),
+            pinned_route: Arc::new(std::sync::Mutex::new(
+                crate::client::route_pin::PinnedRouteCache::default(),
+            )),
             throughput: Arc::new(Mutex::new(ThroughputWindow::default())),
             requests_total: Arc::new(AtomicU64::new(0)),
             failovers_total: Arc::new(AtomicU64::new(0)),
@@ -588,6 +597,7 @@ impl HttpApiState {
             self.local_handler.clone(),
         )
         .with_shared_draft_counter(self.next_draft_id.clone())
+        .with_shared_pinned_route(self.pinned_route.clone())
     }
 
     pub(super) fn client_for_generation_with_options(
@@ -606,6 +616,7 @@ impl HttpApiState {
         cfg.prompt_token_len = prompt_token_len;
         SwarmClient::new(self.net.clone(), cfg, self.local_handler.clone())
             .with_shared_draft_counter(self.next_draft_id.clone())
+            .with_shared_pinned_route(self.pinned_route.clone())
     }
 
     pub(super) async fn update_tokens_per_second(&self, verified_tokens_total: u64) -> f64 {

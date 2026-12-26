@@ -718,13 +718,35 @@ async fn execute_swarm_generation(
         resolution.grammar.clone(),
         prompt_tokens.len() as u32,
     );
-    let (target, _inflight_guard) = client
-        .wait_for_target_for_prompt_guarded(state.swarm_wait, vocab_fingerprint, prompt_tokens)
-        .await
-        .map_err(|e| SingleflightError {
-            unavailable: true,
-            message: format!("{e:#}"),
-        })?;
+    let pinned_target = {
+        let pinned_route = {
+            let mut cache = state.prefix_sessions.lock().await;
+            cache
+                .best_match(vocab_fingerprint, adapter_id, prompt_tokens)
+                .map(|(_, _, route)| route)
+        };
+        match (pinned_route, client.total_layers()) {
+            (Some(route), Ok(total_layers)) => resolve_pinned_pipeline_target(
+                state,
+                &route,
+                total_layers,
+                protocol::SpilloverPolicy::GpuPreferred,
+            ),
+            _ => None,
+        }
+    };
+    let (target, _inflight_guard) = if let Some(target) = pinned_target {
+        let guard = client.acquire_inflight_guard(&target);
+        (target, guard)
+    } else {
+        client
+            .wait_for_target_for_prompt_guarded(state.swarm_wait, vocab_fingerprint, prompt_tokens)
+            .await
+            .map_err(|e| SingleflightError {
+                unavailable: true,
+                message: format!("{e:#}"),
+            })?
+    };
     execute_swarm_generation_on_target(
         state,
         &target,
@@ -739,6 +761,93 @@ async fn execute_swarm_generation(
         resolution,
     )
     .await
+}
+
+/// Resolve a pinned `PrefixSessionCache` route into a [`GenerationTarget::Pipeline`]
+/// if every peer in `pinned_route` is still healthy, covers `[0, total_layers)`
+/// contiguously, and satisfies `spillover`.
+pub(super) fn resolve_pinned_pipeline_target(
+    state: &HttpApiState,
+    pinned_route: &[protocol::PeerId],
+    total_layers: u16,
+    spillover: protocol::SpilloverPolicy,
+) -> Option<GenerationTarget> {
+    if pinned_route.is_empty() || total_layers == 0 {
+        return None;
+    }
+    let healthy_infos = state.net.registry().healthy_infos();
+    let mut caps = Vec::with_capacity(pinned_route.len());
+    for peer_id in pinned_route {
+        let info = healthy_infos
+            .iter()
+            .find(|info| &info.capability.peer_id == peer_id)?;
+        if info.capability.execution_mode != protocol::ExecutionMode::TensorSlice
+            || !info.capability.layer_range.is_valid()
+        {
+            return None;
+        }
+        caps.push(info.capability.clone());
+    }
+
+    let mut cursor = 0u16;
+    for cap in &caps {
+        if cap.layer_range.start != cursor {
+            return None;
+        }
+        cursor = cap.layer_range.end;
+    }
+    if cursor != total_layers {
+        return None;
+    }
+
+    let uses_cpu = caps
+        .iter()
+        .any(|c| c.compute_class() == protocol::ComputeClass::Cpu);
+    if uses_cpu {
+        match spillover {
+            protocol::SpilloverPolicy::GpuOnly => return None,
+            protocol::SpilloverPolicy::GpuPreferred => {
+                let gpu_caps: Vec<protocol::PeerCapability> = healthy_infos
+                    .iter()
+                    .filter(|info| {
+                        info.capability.execution_mode == protocol::ExecutionMode::TensorSlice
+                            && info.capability.layer_range.is_valid()
+                            && info.capability.compute_class() == protocol::ComputeClass::Gpu
+                    })
+                    .map(|info| info.capability.clone())
+                    .collect();
+                if can_cover_layers(&gpu_caps, total_layers) {
+                    return None;
+                }
+            }
+            protocol::SpilloverPolicy::AllowCpuHotPath => {}
+        }
+    }
+
+    Some(GenerationTarget::Pipeline(caps))
+}
+
+fn can_cover_layers(caps: &[protocol::PeerCapability], total_layers: u16) -> bool {
+    let mut cursor = 0u16;
+    while cursor < total_layers {
+        let next_end = caps
+            .iter()
+            .filter(|c| c.layer_range.start <= cursor && c.layer_range.end > cursor)
+            .map(|c| c.layer_range.end)
+            .max();
+        match next_end {
+            Some(end) if end > cursor => cursor = end,
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn target_peer_ids(target: &GenerationTarget) -> Vec<protocol::PeerId> {
+    match target {
+        GenerationTarget::Pipeline(route) => route.iter().map(|p| p.peer_id.clone()).collect(),
+        GenerationTarget::WholeModel(peer) => vec![peer.peer_id.clone()],
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -789,7 +898,9 @@ async fn execute_swarm_generation_on_target(
         let mut cache = state.prefix_sessions.lock().await;
         cache.best_match(vocab_fingerprint, adapter_id, prompt_tokens)
     };
-    let mut used_session = reused.map_or_else(|| SessionId(session_seed()), |(sid, _)| sid);
+    let mut used_session = reused
+        .as_ref()
+        .map_or_else(|| SessionId(session_seed()), |(sid, _, _)| *sid);
     if let Ok(mut guard) = cancel_target.lock() {
         *guard = Some((target.clone(), used_session));
     }
@@ -804,7 +915,7 @@ async fn execute_swarm_generation_on_target(
     };
 
     let emit_content_deltas = call.is_some() && !resolution.suppress_content_deltas;
-    let report = if let Some((session_id, cached_prefix_tokens)) = reused {
+    let report = if let Some((session_id, cached_prefix_tokens, _pinned_route)) = reused {
         let mut emit_reused = |committed: &[u32]| emitter.push(committed);
         match client
             .generate_with_commit_hook_and_cached_prefix(
@@ -878,12 +989,14 @@ async fn execute_swarm_generation_on_target(
     cached_prefix.extend(report.tokens.iter().copied());
     if !cached_prefix.is_empty() {
         cached_prefix.pop();
+        let route_peer_ids = target_peer_ids(target);
         let mut cache = state.prefix_sessions.lock().await;
         cache.remember(
             vocab_fingerprint,
             adapter_id.map(str::to_string),
             cached_prefix,
             used_session,
+            route_peer_ids,
         );
     }
 

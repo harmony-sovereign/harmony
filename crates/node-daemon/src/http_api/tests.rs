@@ -432,17 +432,104 @@ async fn chat_completion_increments_request_and_verified_token_counters() {
 fn prefix_cache_evicts_older_entries_for_same_session_id() {
     let mut cache = PrefixSessionCache::new(8);
     let sid = SessionId(7);
-    cache.remember(1, None, vec![10, 11, 12], sid);
-    cache.remember(1, None, vec![10, 11, 12, 13, 14], sid);
+    let route = vec![
+        protocol::PeerId::from("gpu-0"),
+        protocol::PeerId::from("gpu-1"),
+    ];
+    cache.remember(1, None, vec![10, 11, 12], sid, route.clone());
+    cache.remember(1, None, vec![10, 11, 12, 13, 14], sid, route.clone());
     assert_eq!(cache.entries.len(), 1);
     assert_eq!(
         cache.best_match(1, None, &[10, 11, 12, 13, 14, 15]),
-        Some((sid, 5))
+        Some((sid, 5, route))
     );
     assert_eq!(
         cache.best_match(1, Some("sql-lora"), &[10, 11, 12, 13, 14, 15]),
         None
     );
+}
+
+#[tokio::test]
+async fn prefix_session_cache_reuses_exact_pinned_route_preventing_offset_mismatch() {
+    let state = test_state(None).await;
+    // Register two Stage-0 replicas ([0, 4)) and one Stage-1 ([4, 8)) matching test_state's 8 layers.
+    let mut s0_a = peer("stage0-a", Some(8));
+    s0_a.layer_range = LayerRange { start: 0, end: 4 };
+    s0_a.available_vram_mb = 6144;
+    s0_a.rtt_bucket_ms = 5;
+    s0_a.vocab_fingerprint = 1;
+    let mut s0_b = peer("stage0-b", Some(8));
+    s0_b.layer_range = LayerRange { start: 0, end: 4 };
+    s0_b.available_vram_mb = 6144;
+    s0_b.rtt_bucket_ms = 1;
+    s0_b.vocab_fingerprint = 1;
+    let mut s1 = peer("stage1", Some(8));
+    s1.layer_range = LayerRange { start: 4, end: 8 };
+    s1.available_vram_mb = 8192;
+    s1.rtt_bucket_ms = 1;
+    s1.vocab_fingerprint = 1;
+
+    for cap in [s0_a, s0_b, s1] {
+        let peer_id = cap.peer_id.clone();
+        state
+            .net
+            .registry()
+            .register(
+                &peer_id,
+                protocol::PeerRegister {
+                    capability: cap,
+                    role: protocol::NodeRole::ComputeWorker,
+                    load: protocol::LoadMetrics::default(),
+                    knowledge: None,
+                    admission: None,
+                    kv_prefix_bloom: Vec::new(),
+                    kv_block_tokens: 0,
+                },
+            )
+            .unwrap();
+    }
+
+    let sid = SessionId(42);
+    {
+        let mut cache = state.prefix_sessions.lock().await;
+        cache.remember(
+            1,
+            None,
+            vec![10, 20, 30],
+            sid,
+            vec![
+                protocol::PeerId::from("stage0-a"),
+                protocol::PeerId::from("stage1"),
+            ],
+        );
+    }
+
+    let matched = {
+        let mut cache = state.prefix_sessions.lock().await;
+        cache.best_match(1, None, &[10, 20, 30, 40])
+    };
+    let (matched_sid, prefix_len, pinned_route) = matched.expect("prefix match");
+    assert_eq!(matched_sid, sid);
+    assert_eq!(prefix_len, 3);
+
+    // Even though stage0-b has lower RTT (1ms vs 5ms), resolve_pinned_pipeline_target
+    // must reuse the exact pinned route [stage0-a, stage1] so KV state matches!
+    let target = super::chat::resolve_pinned_pipeline_target(
+        &state,
+        &pinned_route,
+        8,
+        protocol::SpilloverPolicy::GpuPreferred,
+    )
+    .expect("pinned pipeline target");
+    match target {
+        crate::client::GenerationTarget::Pipeline(caps) => {
+            assert_eq!(caps[0].peer_id.as_str(), "stage0-a");
+            assert_eq!(caps[1].peer_id.as_str(), "stage1");
+        }
+        crate::client::GenerationTarget::WholeModel(_) => panic!("expected Pipeline target"),
+    }
+
+    state.net.shutdown().await;
 }
 
 #[tokio::test]
