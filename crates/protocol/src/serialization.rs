@@ -138,6 +138,36 @@ struct ForwardResponseControlOwned {
 }
 
 #[derive(Serialize)]
+struct ForwardResponseControlV5Ext<'a> {
+    session_id: SessionId,
+    sequence_offset: SequenceOffset,
+    layer_range: LayerRange,
+    compute_micros: u64,
+    verification: &'a Option<VerificationResult>,
+    early_exit: Option<EarlyExitDecision>,
+    stage_kv_stored_bytes: u64,
+    stage_kv_fp16_bytes: u64,
+    scale_factors: &'a Option<Vec<f32>>,
+    block_size: Option<u16>,
+    stage_telemetry: &'a [StageHopTelemetry],
+}
+
+#[derive(Deserialize)]
+struct ForwardResponseControlV5ExtOwned {
+    session_id: SessionId,
+    sequence_offset: SequenceOffset,
+    layer_range: LayerRange,
+    compute_micros: u64,
+    verification: Option<VerificationResult>,
+    early_exit: Option<EarlyExitDecision>,
+    stage_kv_stored_bytes: u64,
+    stage_kv_fp16_bytes: u64,
+    scale_factors: Option<Vec<f32>>,
+    block_size: Option<u16>,
+    stage_telemetry: Vec<StageHopTelemetry>,
+}
+
+#[derive(Serialize)]
 struct VerifyBatchRequestControl<'a> {
     batch: &'a SpeculativeBatch,
     repetition_penalty: f32,
@@ -243,24 +273,47 @@ pub fn encode_frame_chunks(msg: &Message) -> Result<Vec<Bytes>> {
         Message::ForwardResponse(resp) => {
             let (_, block_size) =
                 crate::activation::WireTensorDType::from_data_type(&resp.activations.dtype);
-            let ctrl = ForwardResponseControl {
-                session_id: resp.session_id,
-                sequence_offset: resp.sequence_offset,
-                layer_range: resp.layer_range,
-                compute_micros: resp.compute_micros,
-                verification: &resp.verification,
-                early_exit: resp.early_exit,
-                stage_kv_stored_bytes: resp.stage_kv_stored_bytes,
-                stage_kv_fp16_bytes: resp.stage_kv_fp16_bytes,
-                scale_factors: &resp.activations.scale_factors,
-                block_size,
+            let chunks = if resp.stage_telemetry.is_empty() {
+                let ctrl = ForwardResponseControl {
+                    session_id: resp.session_id,
+                    sequence_offset: resp.sequence_offset,
+                    layer_range: resp.layer_range,
+                    compute_micros: resp.compute_micros,
+                    verification: &resp.verification,
+                    early_exit: resp.early_exit,
+                    stage_kv_stored_bytes: resp.stage_kv_stored_bytes,
+                    stage_kv_fp16_bytes: resp.stage_kv_fp16_bytes,
+                    scale_factors: &resp.activations.scale_factors,
+                    block_size,
+                };
+                encode_binary_activation_chunks(
+                    MessageType::ForwardResponseBin,
+                    &ctrl,
+                    resp.session_id,
+                    &resp.activations,
+                )?
+            } else {
+                let ctrl = ForwardResponseControlV5Ext {
+                    session_id: resp.session_id,
+                    sequence_offset: resp.sequence_offset,
+                    layer_range: resp.layer_range,
+                    compute_micros: resp.compute_micros,
+                    verification: &resp.verification,
+                    early_exit: resp.early_exit,
+                    stage_kv_stored_bytes: resp.stage_kv_stored_bytes,
+                    stage_kv_fp16_bytes: resp.stage_kv_fp16_bytes,
+                    scale_factors: &resp.activations.scale_factors,
+                    block_size,
+                    stage_telemetry: &resp.stage_telemetry,
+                };
+                encode_binary_activation_chunks(
+                    MessageType::ForwardResponseBin,
+                    &ctrl,
+                    resp.session_id,
+                    &resp.activations,
+                )?
             };
-            if let Some(chunks) = encode_binary_activation_chunks(
-                MessageType::ForwardResponseBin,
-                &ctrl,
-                resp.session_id,
-                &resp.activations,
-            )? {
+            if let Some(chunks) = chunks {
                 return Ok(chunks);
             }
         }
@@ -498,26 +551,70 @@ pub fn decode_frame_body_bytes_with_limit(body: Bytes, max_len: usize) -> Result
         }
         MessageType::ForwardResponseBin => {
             let (ctrl_end, hdr, data) = decode_binary_activation_parts(&body)?;
-            let ctrl: ForwardResponseControlOwned =
-                de_with_limit(&body[HEADER_BYTES + 4..ctrl_end], effective_max)?;
-            let dtype = hdr.dtype.to_data_type(ctrl.block_size)?;
+            let ctrl_slice = &body[HEADER_BYTES + 4..ctrl_end];
+            let (
+                session_id,
+                sequence_offset,
+                layer_range,
+                compute_micros,
+                verification,
+                early_exit,
+                stage_kv_stored_bytes,
+                stage_kv_fp16_bytes,
+                scale_factors,
+                block_size,
+                stage_telemetry,
+            ) = if let Ok(ext) =
+                de_with_limit::<ForwardResponseControlV5ExtOwned>(ctrl_slice, effective_max)
+            {
+                (
+                    ext.session_id,
+                    ext.sequence_offset,
+                    ext.layer_range,
+                    ext.compute_micros,
+                    ext.verification,
+                    ext.early_exit,
+                    ext.stage_kv_stored_bytes,
+                    ext.stage_kv_fp16_bytes,
+                    ext.scale_factors,
+                    ext.block_size,
+                    ext.stage_telemetry,
+                )
+            } else {
+                let legacy: ForwardResponseControlOwned = de_with_limit(ctrl_slice, effective_max)?;
+                (
+                    legacy.session_id,
+                    legacy.sequence_offset,
+                    legacy.layer_range,
+                    legacy.compute_micros,
+                    legacy.verification,
+                    legacy.early_exit,
+                    legacy.stage_kv_stored_bytes,
+                    legacy.stage_kv_fp16_bytes,
+                    legacy.scale_factors,
+                    legacy.block_size,
+                    Vec::new(),
+                )
+            };
+            let dtype = hdr.dtype.to_data_type(block_size)?;
             let activations = TensorPayload {
                 shape: hdr.shape_vec(),
                 dtype,
                 data,
-                scale_factors: ctrl.scale_factors,
+                scale_factors,
                 sequence_offset: hdr.seq_pos,
             };
             Ok(Message::ForwardResponse(ForwardResponse {
-                session_id: ctrl.session_id,
-                sequence_offset: ctrl.sequence_offset,
-                layer_range: ctrl.layer_range,
+                session_id,
+                sequence_offset,
+                layer_range,
                 activations,
-                compute_micros: ctrl.compute_micros,
-                verification: ctrl.verification,
-                early_exit: ctrl.early_exit,
-                stage_kv_stored_bytes: ctrl.stage_kv_stored_bytes,
-                stage_kv_fp16_bytes: ctrl.stage_kv_fp16_bytes,
+                compute_micros,
+                verification,
+                early_exit,
+                stage_kv_stored_bytes,
+                stage_kv_fp16_bytes,
+                stage_telemetry,
             }))
         }
         MessageType::VerifyBatchRequestBin => {

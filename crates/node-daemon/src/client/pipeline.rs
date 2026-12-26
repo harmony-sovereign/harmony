@@ -89,6 +89,10 @@ pub(super) struct PipelineOut {
     pub(super) early_exit: Option<EarlyExitDecision>,
     /// Index of the stage in `route` that exited early.
     pub(super) exited_stage: Option<usize>,
+    /// Per-stage compute, network transit, and wire quantization telemetry for this call.
+    pub(super) stage_telemetry: Vec<protocol::StageHopTelemetry>,
+    /// Client-to-stage-0 (or sum of client-to-stage) network transit microseconds.
+    pub(super) client_net_micros: u64,
 }
 
 /// A failure being recovered from; completed once the new route is primed.
@@ -225,6 +229,8 @@ impl SwarmClient {
         }
         let mut activations = activations;
         let mut verification = None;
+        let mut collected_telemetry = Vec::with_capacity(route.len());
+        let mut total_client_net_micros = 0u64;
         for (i, stage) in route.iter().enumerate() {
             let (stage_offset, stage_input) = if let Some(sync) = early_exit_sync {
                 let (off, prepared) = sync.prepare_stage_input(i, activations)?;
@@ -292,6 +298,7 @@ impl SwarmClient {
             });
             let stage_timeout =
                 resolve_single_stage_timeout(&self.cfg, self.net.transport().request_timeout());
+            let call_started = Instant::now();
             let reply = call_stage_within(
                 &self.net,
                 self.local.as_ref(),
@@ -307,6 +314,7 @@ impl SwarmClient {
                     short(&stage.peer_id)
                 )
             })?;
+            let call_elapsed_micros = call_started.elapsed().as_micros() as u64;
             let Message::ForwardResponse(resp) = reply else {
                 bail!(
                     "stage {} answered a forward with {:?}",
@@ -324,12 +332,42 @@ impl SwarmClient {
             if remote {
                 tally.add(&resp.activations);
             }
+            let stage_compute_micros = resp
+                .stage_telemetry
+                .first()
+                .map_or(resp.compute_micros, |s| s.compute_micros);
+            let hop_net_micros = call_elapsed_micros.saturating_sub(stage_compute_micros);
+            if i == 0 {
+                total_client_net_micros = hop_net_micros;
+            }
+            if let Some(mut hop) = resp.stage_telemetry.into_iter().next() {
+                if i > 0 {
+                    hop.downstream_network_micros =
+                        hop.downstream_network_micros.saturating_add(hop_net_micros);
+                }
+                collected_telemetry.push(hop);
+            } else {
+                collected_telemetry.push(protocol::StageHopTelemetry {
+                    peer_id: stage.peer_id.clone(),
+                    layer_range: stage.layer_range,
+                    compute_micros: resp.compute_micros,
+                    downstream_network_micros: if i > 0 { hop_net_micros } else { 0 },
+                    outbound_wire_dtype: None,
+                    outbound_wire_bytes: if is_last {
+                        0
+                    } else {
+                        resp.activations.wire_bytes() as u64
+                    },
+                });
+            }
             if let Some(decision) = resp.early_exit {
                 return Ok(PipelineOut {
                     activations: resp.activations,
                     verification: None,
                     early_exit: Some(decision),
                     exited_stage: Some(i),
+                    stage_telemetry: collected_telemetry,
+                    client_net_micros: total_client_net_micros,
                 });
             }
             if verify_here.is_some() && resp.verification.is_none() {
@@ -358,6 +396,8 @@ impl SwarmClient {
             verification,
             early_exit: None,
             exited_stage: None,
+            stage_telemetry: collected_telemetry,
+            client_net_micros: total_client_net_micros,
         })
     }
 
@@ -436,6 +476,7 @@ impl SwarmClient {
             self.net.transport().request_timeout(),
             route.len(),
         );
+        let call_started = Instant::now();
         let reply = call_stage_within(
             &self.net,
             self.local.as_ref(),
@@ -445,6 +486,7 @@ impl SwarmClient {
         )
         .await
         .with_context(|| format!("chained forward starting at {}", short(&first.peer_id)))?;
+        let call_elapsed_micros = call_started.elapsed().as_micros() as u64;
         let Message::ForwardResponse(resp) = reply else {
             bail!("chained forward answered with {:?}", reply.message_type());
         };
@@ -459,6 +501,19 @@ impl SwarmClient {
         if remote {
             tally.add(&resp.activations);
         }
+        for hop in resp
+            .stage_telemetry
+            .iter()
+            .take(resp.stage_telemetry.len().saturating_sub(1))
+        {
+            tally.add_wire_hop(hop.outbound_wire_dtype, hop.outbound_wire_bytes);
+        }
+        let reported_total_micros: u64 = resp
+            .stage_telemetry
+            .iter()
+            .map(|s| s.compute_micros.saturating_add(s.downstream_network_micros))
+            .sum();
+        let client_net_micros = call_elapsed_micros.saturating_sub(reported_total_micros);
         if let Some(decision) = resp.early_exit {
             let exited_stage = route.iter().position(|s| s.layer_range == resp.layer_range);
             return Ok(PipelineOut {
@@ -466,6 +521,8 @@ impl SwarmClient {
                 verification: None,
                 early_exit: Some(decision),
                 exited_stage,
+                stage_telemetry: resp.stage_telemetry,
+                client_net_micros,
             });
         }
         if verify.is_some() && resp.verification.is_none() {
@@ -476,6 +533,8 @@ impl SwarmClient {
             verification: resp.verification,
             early_exit: None,
             exited_stage: None,
+            stage_telemetry: resp.stage_telemetry,
+            client_net_micros,
         })
     }
 
@@ -664,25 +723,27 @@ impl SwarmClient {
                 .build_for_rtt(token_input, &tokens[start..end], offset, rtt_ms)
                 .await?;
             // Prefill output is never used, so the terminal stage need not send it.
-            self.run_pipeline(
-                route,
-                session,
-                offset,
-                acts,
-                tally,
-                chained,
-                None,
-                None,
-                true,
-                1.0,
-                &[],
-                None,
-                &[],
-                None,
-                1.0,
-            )
-            .await
-            .with_context(|| format!("prefill chunk {start}..{end}"))?;
+            let out = self
+                .run_pipeline(
+                    route,
+                    session,
+                    offset,
+                    acts,
+                    tally,
+                    chained,
+                    None,
+                    None,
+                    true,
+                    1.0,
+                    &[],
+                    None,
+                    &[],
+                    None,
+                    1.0,
+                )
+                .await
+                .with_context(|| format!("prefill chunk {start}..{end}"))?;
+            let _ = out;
             chunks += 1;
             if chained && route.len() > 1 {
                 chained_chunks += 1;
@@ -1042,6 +1103,9 @@ impl SwarmClient {
             .await
             .with_context(|| format!("round {}", st.run.report.rounds))
             .map_err(StepError::Stage)?;
+        st.run
+            .stage_telemetry
+            .record(&st.route, &out.stage_telemetry, out.client_net_micros);
         if let Some(decision) = out.early_exit {
             let exited_stage = out.exited_stage.unwrap_or(0);
             let new_stage_offset = p.saturating_add(1);
@@ -1252,6 +1316,49 @@ impl SwarmClient {
                 self.net
                     .registry()
                     .credit_forwarded_tokens(&stage.peer_id, committed_len);
+            }
+            if let Some(store) = &self.audit_attribution {
+                let wire_bytes: u64 = out
+                    .stage_telemetry
+                    .iter()
+                    .map(|h| h.outbound_wire_bytes)
+                    .sum();
+                let round_compute_ms: f64 = out
+                    .stage_telemetry
+                    .iter()
+                    .map(|h| h.compute_micros as f64 / 1000.0)
+                    .sum();
+                let round_network_ms: f64 = (out.client_net_micros
+                    + out
+                        .stage_telemetry
+                        .iter()
+                        .map(|h| h.downstream_network_micros)
+                        .sum::<u64>()) as f64
+                    / 1000.0;
+                store.record(
+                    &verifier.peer_id,
+                    st.session.0,
+                    crate::audit_log::AuditAttribution {
+                        wire_quant: Some(st.run.stage_telemetry.wire_quant_used().to_string()),
+                        wire_bytes: Some(wire_bytes),
+                        compute_ms: Some(round_compute_ms),
+                        network_ms: Some(round_network_ms),
+                        stage_hops: Some(st.route.len()),
+                        cross_host_hops: Some(
+                            st.route
+                                .windows(2)
+                                .filter(|pair| {
+                                    let a = super::extract_host_ip(&pair[0].listen_addr);
+                                    let b = super::extract_host_ip(&pair[1].listen_addr);
+                                    match (a, b) {
+                                        (Some(ha), Some(hb)) => ha != hb,
+                                        _ => pair[0].peer_id != pair[1].peer_id,
+                                    }
+                                })
+                                .count(),
+                        ),
+                    },
+                );
             }
             let _ = self.net.record_work_receipt(
                 &verifier.peer_id,

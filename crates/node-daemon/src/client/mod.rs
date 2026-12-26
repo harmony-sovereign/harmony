@@ -228,6 +228,30 @@ pub struct GenerationReport {
     pub early_exits: u32,
     /// Layer boundary of the most recent early-exit decision, if any.
     pub last_early_exit_layer: Option<u16>,
+    /// Per-stage compute, network transit RTT, and wire quantization telemetry.
+    pub stage_metrics: Vec<AggregatedStageTelemetry>,
+    /// Sum of per-stage compute latency across all stages (ms).
+    pub total_compute_ms: f64,
+    /// Sum of inter-stage and client-to-stage network transit RTT (ms).
+    pub total_network_ms: f64,
+    /// Number of adjacent stage transitions crossing distinct host IPs.
+    pub cross_host_hops: usize,
+    /// Dominant activation wire quantization format used (`"aswt-int8"`, `"fp16"`, or `"fp32"`).
+    pub wire_quant_used: &'static str,
+}
+
+/// Aggregated per-stage compute, network RTT, and wire quantization metrics for a [`GenerationReport`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AggregatedStageTelemetry {
+    pub peer_id: PeerId,
+    pub layer_range: LayerRange,
+    pub compute_ms: f64,
+    pub network_rtt_ms: f64,
+    pub forwards: u64,
+    pub wire_dtype: Option<WireDType>,
+    pub wire_bytes: u64,
+    pub compute_class: protocol::ComputeClass,
+    pub host_ip: Option<String>,
 }
 
 impl GenerationReport {
@@ -409,6 +433,8 @@ pub struct SwarmClient {
     next_draft_id: Arc<AtomicU64>,
     /// Hysteresis-guarded pinned route cache shared across requests on this client.
     pinned_route: Arc<std::sync::Mutex<route_pin::PinnedRouteCache>>,
+    /// Optional sidecar attribution store for enriching `--audit-log-path` JSONL receipts.
+    audit_attribution: Option<crate::audit_log::AuditAttributionStore>,
 }
 
 pub(super) type CommitHook<'a> = Option<&'a mut (dyn FnMut(&[u32]) + Send)>;
@@ -495,6 +521,135 @@ impl Tally {
         self.wire += payload.wire_bytes() as u64;
         self.fp32 += payload.total_elements() as u64 * 4;
     }
+
+    pub(super) fn add_wire_hop(&mut self, dtype: Option<WireDType>, wire_bytes: u64) {
+        if wire_bytes == 0 {
+            return;
+        }
+        self.wire = self.wire.saturating_add(wire_bytes);
+        let fp32_equiv = match dtype {
+            Some(WireDType::Int8PerToken) => wire_bytes.saturating_mul(4),
+            Some(WireDType::F16 | WireDType::Bf16) => wire_bytes.saturating_mul(2),
+            Some(WireDType::F32) | None => wire_bytes,
+        };
+        self.fp32 = self.fp32.saturating_add(fp32_equiv);
+    }
+}
+
+pub(super) fn extract_host_ip(listen_addr: &str) -> Option<String> {
+    let trimmed = listen_addr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+        return Some(sock.ip().to_string());
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return Some(ip.to_string());
+    }
+    trimmed
+        .rsplit_once(':')
+        .map(|(host, _)| host.trim_matches(|c| c == '[' || c == ']').to_string())
+        .or_else(|| Some(trimmed.to_string()))
+}
+
+#[derive(Debug, Default)]
+pub(super) struct StageTelemetryAccumulator {
+    stages: Vec<AggregatedStageTelemetry>,
+    cross_host_hops: usize,
+    saw_int8: bool,
+    saw_fp16_or_bf16: bool,
+    saw_fp32: bool,
+}
+
+impl StageTelemetryAccumulator {
+    pub(super) fn record(
+        &mut self,
+        route: &[PeerCapability],
+        hops: &[protocol::StageHopTelemetry],
+        client_net_micros: u64,
+    ) {
+        self.cross_host_hops = route
+            .windows(2)
+            .filter(|pair| {
+                let a = extract_host_ip(&pair[0].listen_addr);
+                let b = extract_host_ip(&pair[1].listen_addr);
+                match (a, b) {
+                    (Some(ha), Some(hb)) => ha != hb,
+                    _ => pair[0].peer_id != pair[1].peer_id,
+                }
+            })
+            .count();
+
+        for (idx, hop) in hops.iter().enumerate() {
+            let cap = route
+                .iter()
+                .find(|s| s.peer_id == hop.peer_id && s.layer_range == hop.layer_range)
+                .or_else(|| route.iter().find(|s| s.peer_id == hop.peer_id));
+            let compute_class = cap
+                .map(PeerCapability::compute_class)
+                .unwrap_or(protocol::ComputeClass::Cpu);
+            let host_ip = cap.and_then(|c| extract_host_ip(&c.listen_addr));
+
+            let net_micros = if idx == 0 {
+                client_net_micros.saturating_add(hop.downstream_network_micros)
+            } else {
+                hop.downstream_network_micros
+            };
+            match hop.outbound_wire_dtype {
+                Some(WireDType::Int8PerToken) => self.saw_int8 = true,
+                Some(WireDType::F16 | WireDType::Bf16) => self.saw_fp16_or_bf16 = true,
+                Some(WireDType::F32) => self.saw_fp32 = true,
+                None => {}
+            }
+
+            if let Some(existing) = self
+                .stages
+                .iter_mut()
+                .find(|s| s.peer_id == hop.peer_id && s.layer_range == hop.layer_range)
+            {
+                existing.compute_ms += hop.compute_micros as f64 / 1000.0;
+                existing.network_rtt_ms += net_micros as f64 / 1000.0;
+                existing.forwards += 1;
+                if hop.outbound_wire_dtype.is_some() {
+                    existing.wire_dtype = hop.outbound_wire_dtype;
+                }
+                existing.wire_bytes = existing.wire_bytes.saturating_add(hop.outbound_wire_bytes);
+            } else {
+                self.stages.push(AggregatedStageTelemetry {
+                    peer_id: hop.peer_id.clone(),
+                    layer_range: hop.layer_range,
+                    compute_ms: hop.compute_micros as f64 / 1000.0,
+                    network_rtt_ms: net_micros as f64 / 1000.0,
+                    forwards: 1,
+                    wire_dtype: hop.outbound_wire_dtype,
+                    wire_bytes: hop.outbound_wire_bytes,
+                    compute_class,
+                    host_ip,
+                });
+            }
+        }
+    }
+
+    pub(super) fn wire_quant_used(&self) -> &'static str {
+        if self.saw_int8 {
+            "aswt-int8"
+        } else if self.saw_fp16_or_bf16 {
+            "fp16"
+        } else if self.saw_fp32 {
+            "fp32"
+        } else {
+            "fp16"
+        }
+    }
+
+    pub(super) fn total_compute_ms(&self) -> f64 {
+        self.stages.iter().map(|s| s.compute_ms).sum()
+    }
+
+    pub(super) fn total_network_ms(&self) -> f64 {
+        self.stages.iter().map(|s| s.network_rtt_ms).sum()
+    }
 }
 
 /// Counters accumulated during one generation.
@@ -502,6 +657,7 @@ pub(super) struct RunState {
     pub(super) started: Instant,
     pub(super) bytes_before: u64,
     pub(super) report: GenerationReport,
+    pub(super) stage_telemetry: StageTelemetryAccumulator,
 }
 
 pub(super) fn short(peer: &str) -> &str {
@@ -534,7 +690,18 @@ impl SwarmClient {
             pinned_route: Arc::new(std::sync::Mutex::new(route_pin::PinnedRouteCache::new(
                 route_policy,
             ))),
+            audit_attribution: None,
         }
+    }
+
+    /// Attach an [`AuditAttributionStore`] so [`SwarmClient`] enriches `--audit-log-path`
+    /// JSONL receipts with per-round wire quantization, compute, and network telemetry.
+    pub fn with_audit_attribution_store(
+        mut self,
+        store: crate::audit_log::AuditAttributionStore,
+    ) -> Self {
+        self.audit_attribution = Some(store);
+        self
     }
 
     /// Share an external monotonic `DraftId` counter across multiple `SwarmClient` instances
@@ -972,8 +1139,10 @@ impl SwarmClient {
             bytes_before: self.net.transport().bytes_sent() + self.net.transport().bytes_received(),
             report: GenerationReport {
                 stages,
+                wire_quant_used: "fp16",
                 ..GenerationReport::default()
             },
+            stage_telemetry: StageTelemetryAccumulator::default(),
         }
     }
 
@@ -997,6 +1166,11 @@ impl SwarmClient {
         run.report.activation_bytes_fp32 = tally.fp32;
         let now = self.net.transport().bytes_sent() + self.net.transport().bytes_received();
         run.report.transport_bytes = now.saturating_sub(run.bytes_before);
+        run.report.total_compute_ms = run.stage_telemetry.total_compute_ms();
+        run.report.total_network_ms = run.stage_telemetry.total_network_ms();
+        run.report.cross_host_hops = run.stage_telemetry.cross_host_hops;
+        run.report.wire_quant_used = run.stage_telemetry.wire_quant_used();
+        run.report.stage_metrics = run.stage_telemetry.stages;
         run.report
     }
 

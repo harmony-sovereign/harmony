@@ -195,6 +195,7 @@ fn all_messages() -> Vec<Message> {
             early_exit: None,
             stage_kv_stored_bytes: 1024,
             stage_kv_fp16_bytes: 4915,
+            stage_telemetry: Vec::new(),
         }),
         Message::ForwardResponse(ForwardResponse::early_exit(
             SessionId(1),
@@ -229,6 +230,7 @@ fn all_messages() -> Vec<Message> {
             early_exit: None,
             stage_kv_stored_bytes: 0,
             stage_kv_fp16_bytes: 0,
+            stage_telemetry: Vec::new(),
         }),
         Message::VerifyBatchRequest(VerifyBatchRequest {
             batch: SpeculativeBatch {
@@ -713,6 +715,7 @@ fn binary_activation_frames_51_to_53_round_trip_and_zero_copy_decode() {
         early_exit: None,
         stage_kv_stored_bytes: 512,
         stage_kv_fp16_bytes: 2048,
+        stage_telemetry: Vec::new(),
     });
     let resp_chunks = encode_frame_chunks(&fwd_resp).unwrap();
     assert_eq!(resp_chunks[0][5], 52);
@@ -796,6 +799,78 @@ fn binary_activation_frame_fails_fast_on_bad_magic_or_version() {
         decode_frame_body(&bytes_vec),
         Err(ProtocolError::Frame(_))
     ));
+}
+
+#[test]
+fn forward_response_bin_decodes_both_extended_stage_telemetry_and_legacy_v0_1_3_frames() {
+    let raw_f16 = TensorPayload::from_f16(vec![1, 1, 2], &[1.5, -2.5]);
+    let hop0 = StageHopTelemetry {
+        peer_id: "stage-0".into(),
+        layer_range: LayerRange { start: 0, end: 12 },
+        compute_micros: 420,
+        downstream_network_micros: 180,
+        outbound_wire_dtype: Some(WireDType::Int8PerToken),
+        outbound_wire_bytes: 1024,
+    };
+    let hop1 = StageHopTelemetry {
+        peer_id: "stage-1".into(),
+        layer_range: LayerRange { start: 12, end: 28 },
+        compute_micros: 610,
+        downstream_network_micros: 0,
+        outbound_wire_dtype: None,
+        outbound_wire_bytes: 0,
+    };
+    let extended = Message::ForwardResponse(ForwardResponse {
+        session_id: SessionId(88),
+        sequence_offset: SequenceOffset(5),
+        layer_range: LayerRange { start: 12, end: 28 },
+        activations: raw_f16.clone(),
+        compute_micros: 1030,
+        verification: None,
+        early_exit: None,
+        stage_kv_stored_bytes: 256,
+        stage_kv_fp16_bytes: 1024,
+        stage_telemetry: vec![hop0.clone(), hop1.clone()],
+    });
+    let ext_chunks = encode_frame_chunks(&extended).unwrap();
+    let mut ext_body = bytes::BytesMut::from(&ext_chunks[0][LEN_PREFIX_BYTES..]);
+    ext_body.extend_from_slice(&ext_chunks[1]);
+    assert_eq!(
+        decode_frame_body_bytes(ext_body.freeze()).unwrap(),
+        extended
+    );
+
+    // Construct an exact legacy v0.1.3 ForwardResponseBin frame (without stage_telemetry).
+    let legacy_ctrl = ForwardResponseControl {
+        session_id: SessionId(88),
+        sequence_offset: SequenceOffset(5),
+        layer_range: LayerRange { start: 12, end: 28 },
+        compute_micros: 610,
+        verification: &None,
+        early_exit: None,
+        stage_kv_stored_bytes: 256,
+        stage_kv_fp16_bytes: 1024,
+        scale_factors: &raw_f16.scale_factors,
+        block_size: None,
+    };
+    let legacy_chunks = encode_binary_activation_chunks(
+        MessageType::ForwardResponseBin,
+        &legacy_ctrl,
+        SessionId(88),
+        &raw_f16,
+    )
+    .unwrap()
+    .unwrap();
+    let mut legacy_body = bytes::BytesMut::from(&legacy_chunks[0][LEN_PREFIX_BYTES..]);
+    legacy_body.extend_from_slice(&legacy_chunks[1]);
+    let decoded_legacy = decode_frame_body_bytes(legacy_body.freeze()).unwrap();
+    match decoded_legacy {
+        Message::ForwardResponse(resp) => {
+            assert_eq!(resp.compute_micros, 610);
+            assert!(resp.stage_telemetry.is_empty());
+        }
+        other => panic!("expected ForwardResponse, got {other:?}"),
+    }
 }
 
 #[test]

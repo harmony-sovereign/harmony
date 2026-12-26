@@ -443,6 +443,7 @@ async fn test_binary_activation_scatter_gather_round_trips_over_pooled_quic_stre
                     early_exit: None,
                     stage_kv_stored_bytes: 0,
                     stage_kv_fp16_bytes: 0,
+                    stage_telemetry: Vec::new(),
                 }),
                 other => other,
             }
@@ -800,6 +801,7 @@ async fn test_aswt_wire_telemetry_counters() {
                     early_exit: None,
                     stage_kv_stored_bytes: 0,
                     stage_kv_fp16_bytes: 0,
+                    stage_telemetry: Vec::new(),
                 }),
                 _ => Message::Ack(Ack),
             }

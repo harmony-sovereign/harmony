@@ -534,6 +534,7 @@ async fn prefill_failure_with_zero_committed_tokens_allocates_fresh_session_with
                         early_exit: None,
                         stage_kv_stored_bytes: 0,
                         stage_kv_fp16_bytes: 0,
+                        stage_telemetry: Vec::new(),
                     })
                 }
                 _ => Message::error(RpcErrorCode::Unsupported, "unsupported"),
@@ -634,4 +635,164 @@ async fn prefill_failure_with_zero_committed_tokens_allocates_fresh_session_with
 
     client_net.shutdown().await;
     worker.shutdown().await;
+}
+
+#[tokio::test]
+async fn generation_report_separates_per_stage_compute_ms_from_network_rtt_ms_and_counts_cross_host_hops(
+) {
+    use control_plane::NetworkDiscovery;
+    use protocol::InferenceEngine;
+    struct NoopHandler;
+    #[async_trait::async_trait]
+    impl control_plane::RequestHandler for NoopHandler {
+        async fn handle(&self, _from: &PeerId, _msg: Message) -> Message {
+            Message::Ack(protocol::Ack)
+        }
+    }
+
+    let mut e0 = compute_plane::MockBackend::new().with_reference_target();
+    e0.load_layer_slice(0, 12).await.unwrap();
+    let h0 = Arc::new(
+        crate::handler::NodeHandler::new(
+            Arc::new(tokio::sync::Mutex::new(Box::new(e0))),
+            Arc::new(std::sync::RwLock::new(Some(LayerRange {
+                start: 0,
+                end: 12,
+            }))),
+            Arc::new(latency_engine::ActivationQuantizer::new(128)),
+            true,
+        )
+        .with_total_layers(28)
+        .with_wire_quant_mode(protocol::WireQuantMode::Int8),
+    );
+    let mut e1 = compute_plane::MockBackend::new().with_reference_target();
+    e1.load_layer_slice(12, 28).await.unwrap();
+    let h1 = Arc::new(
+        crate::handler::NodeHandler::new(
+            Arc::new(tokio::sync::Mutex::new(Box::new(e1))),
+            Arc::new(std::sync::RwLock::new(Some(LayerRange {
+                start: 12,
+                end: 28,
+            }))),
+            Arc::new(latency_engine::ActivationQuantizer::new(128)),
+            true,
+        )
+        .with_total_layers(28)
+        .with_wire_quant_mode(protocol::WireQuantMode::Int8),
+    );
+
+    let net_cfg = || control_plane::NetworkConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        plan: control_plane::LayerPlan {
+            total_layers: 28,
+            layer_mem_mb: 512,
+            max_slice_layers: 28,
+            vocab_fingerprint: 0,
+        },
+        lan_discovery: false,
+        dns_seeds: Vec::new(),
+        ..control_plane::NetworkConfig::default()
+    };
+    let mut net0 = control_plane::ControlPlaneNetwork::start(net_cfg(), h0.clone())
+        .await
+        .unwrap();
+    let net1 = control_plane::ControlPlaneNetwork::start(net_cfg(), h1.clone())
+        .await
+        .unwrap();
+    let mut client_net =
+        control_plane::ControlPlaneNetwork::start(net_cfg(), Arc::new(NoopHandler))
+            .await
+            .unwrap();
+    h0.attach_network(&net0);
+    h1.attach_network(&net1);
+
+    let addr0 = net0.local_addr().unwrap();
+    let addr1 = net1.local_addr().unwrap();
+    client_net
+        .bootstrap(vec![
+            format!("{}@{}", net0.local_peer_id(), addr0),
+            format!("{}@{}", net1.local_peer_id(), addr1),
+        ])
+        .await
+        .unwrap();
+    net0.bootstrap(vec![format!("{}@{}", net1.local_peer_id(), addr1)])
+        .await
+        .unwrap();
+
+    let mut cap0 = stage(net0.local_peer_id(), 0, 12);
+    cap0.available_vram_mb = 6144;
+    cap0.listen_addr = addr0.to_string();
+    cap0.total_layers = Some(28);
+    cap0.activation_wire_version = protocol::ACTIVATION_WIRE_VERSION;
+    cap0.quantization_capable = true;
+
+    let mut cap1 = stage(net1.local_peer_id(), 12, 28);
+    cap1.available_vram_mb = 8192;
+    // Distinct host IP on cap1 to exercise cross_host_hops counting in report aggregation,
+    // while net0 dials addr1 via pre-established peer connection.
+    cap1.listen_addr = format!("192.168.0.180:{}", addr1.port());
+    cap1.total_layers = Some(28);
+    cap1.activation_wire_version = protocol::ACTIVATION_WIRE_VERSION;
+    cap1.quantization_capable = true;
+
+    net0.registry()
+        .register(
+            net1.local_peer_id(),
+            protocol::PeerRegister {
+                admission: None,
+                capability: PeerCapability {
+                    listen_addr: addr1.to_string(),
+                    ..cap1.clone()
+                },
+                role: protocol::NodeRole::ComputeWorker,
+                load: protocol::LoadMetrics::default(),
+                knowledge: None,
+                kv_prefix_bloom: Vec::new(),
+                kv_block_tokens: 16,
+            },
+        )
+        .unwrap();
+
+    let client = SwarmClient::new(
+        client_net.clone(),
+        ClientConfig {
+            direct_chaining: true,
+            wire_quant_mode: protocol::WireQuantMode::Int8,
+            wire_dtype: protocol::WireDType::Int8PerToken,
+            wire_dtype_explicit: true,
+            draft_k: 1,
+            total_layers: 28,
+            hidden_dim: 4,
+            ..ClientConfig::default()
+        },
+        None,
+    );
+
+    let report = client
+        .generate_pipeline(
+            &[cap0, cap1],
+            SessionId(909),
+            &[10, 11, 12],
+            2,
+            &compute_plane::MockBackend::new(),
+        )
+        .await
+        .expect("chained two-stage generation succeeds");
+
+    assert_eq!(report.stage_metrics.len(), 2);
+    assert_eq!(report.cross_host_hops, 1);
+    assert_eq!(report.wire_quant_used, "aswt-int8");
+    assert!(report.activation_bytes_wire > 0);
+    assert!(report.activation_bytes_fp32 > report.activation_bytes_wire);
+    assert!(report.total_compute_ms >= 0.0);
+    assert!(report.total_network_ms >= 0.0);
+    assert_eq!(
+        report.stage_metrics[0].wire_dtype,
+        Some(protocol::WireDType::Int8PerToken)
+    );
+    assert!(report.stage_metrics[0].wire_bytes > 0);
+
+    client_net.shutdown().await;
+    net0.shutdown().await;
+    net1.shutdown().await;
 }

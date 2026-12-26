@@ -239,6 +239,20 @@ pub struct PipelineHop {
     pub layer_range: LayerRange,
 }
 
+/// Per-stage compute, network transit, and wire quantization telemetry carried on [`ForwardResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageHopTelemetry {
+    pub peer_id: PeerId,
+    pub layer_range: LayerRange,
+    pub compute_micros: u64,
+    /// Downstream RPC wall time minus downstream stages' reported total time (0 on terminal stage).
+    pub downstream_network_micros: u64,
+    /// Outbound wire dtype sent from this stage (`None` on terminal verification reply).
+    pub outbound_wire_dtype: Option<WireDType>,
+    /// Outbound activation payload wire bytes sent from this stage.
+    pub outbound_wire_bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ForwardResponse {
     pub session_id: SessionId,
@@ -258,6 +272,9 @@ pub struct ForwardResponse {
     /// Uncompressed FP16-equivalent KV cache bytes across traversed stages in this forward response.
     #[serde(default)]
     pub stage_kv_fp16_bytes: u64,
+    /// Per-stage compute, network transit, and wire quantization attribution along this forward.
+    #[serde(default)]
+    pub stage_telemetry: Vec<StageHopTelemetry>,
 }
 
 impl ForwardResponse {
@@ -279,6 +296,7 @@ impl ForwardResponse {
             early_exit: Some(decision),
             stage_kv_stored_bytes: 0,
             stage_kv_fp16_bytes: 0,
+            stage_telemetry: Vec::new(),
         }
     }
 }

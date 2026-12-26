@@ -857,20 +857,34 @@ impl NodeHandler {
         self.stats
             .tokens_processed
             .fetch_add(u64::from(seq_len), Ordering::Relaxed);
+        let local_peer_id = self
+            .network()
+            .map(|n| n.local_peer_id().clone())
+            .unwrap_or_else(|| "local".to_string());
         if verification.is_some() || discard {
             if verification.is_some() {
                 self.stats.verifies.fetch_add(1, Ordering::Relaxed);
             }
+            let total_compute_micros = started.elapsed().as_micros() as u64;
+            let stage_hop = protocol::StageHopTelemetry {
+                peer_id: local_peer_id,
+                layer_range,
+                compute_micros: total_compute_micros,
+                downstream_network_micros: 0,
+                outbound_wire_dtype: None,
+                outbound_wire_bytes: 0,
+            };
             let reply = Message::ForwardResponse(ForwardResponse {
                 session_id,
                 sequence_offset,
                 layer_range,
                 activations: TensorPayload::new(vec![1, 0, 0], DataType::Fp32, Vec::new()),
-                compute_micros,
+                compute_micros: total_compute_micros,
                 verification,
                 early_exit: None,
                 stage_kv_stored_bytes: local_kv.stored_bytes,
                 stage_kv_fp16_bytes: local_kv.fp16_equivalent_bytes,
+                stage_telemetry: vec![stage_hop],
             });
             if let Some(id) = draft_id {
                 self.dedup
@@ -911,7 +925,23 @@ impl NodeHandler {
                 Err(e) => return *e,
             }
         };
+        let outbound_wire_bytes = activations.wire_bytes() as u64;
+        let outbound_wire_dtype = match activations.dtype {
+            DataType::Fp32 => Some(WireDType::F32),
+            DataType::Fp16 => Some(WireDType::F16),
+            DataType::Bf16 => Some(WireDType::Bf16),
+            DataType::Int8PerToken => Some(WireDType::Int8PerToken),
+            _ => None,
+        };
         if remaining_hops.is_empty() {
+            let stage_hop = protocol::StageHopTelemetry {
+                peer_id: local_peer_id,
+                layer_range,
+                compute_micros,
+                downstream_network_micros: 0,
+                outbound_wire_dtype,
+                outbound_wire_bytes,
+            };
             let reply = Message::ForwardResponse(ForwardResponse {
                 session_id,
                 sequence_offset,
@@ -922,6 +952,7 @@ impl NodeHandler {
                 early_exit: None,
                 stage_kv_stored_bytes: local_kv.stored_bytes,
                 stage_kv_fp16_bytes: local_kv.fp16_equivalent_bytes,
+                stage_telemetry: vec![stage_hop],
             });
             if let Some(id) = draft_id {
                 self.dedup
@@ -932,6 +963,7 @@ impl NodeHandler {
             return reply;
         }
         self.stats.chained_forwards.fetch_add(1, Ordering::Relaxed);
+        let downstream_started = Instant::now();
         let mut reply = self
             .forward_downstream(
                 session_id,
@@ -952,6 +984,7 @@ impl NodeHandler {
                 wire_dtype,
             )
             .await;
+        let downstream_elapsed_micros = downstream_started.elapsed().as_micros() as u64;
         if let Message::ForwardResponse(ref mut resp) = reply {
             resp.stage_kv_stored_bytes = resp
                 .stage_kv_stored_bytes
@@ -959,6 +992,25 @@ impl NodeHandler {
             resp.stage_kv_fp16_bytes = resp
                 .stage_kv_fp16_bytes
                 .saturating_add(local_kv.fp16_equivalent_bytes);
+            let downstream_reported_micros: u64 = resp
+                .stage_telemetry
+                .iter()
+                .map(|s| s.compute_micros.saturating_add(s.downstream_network_micros))
+                .sum();
+            let downstream_network_micros =
+                downstream_elapsed_micros.saturating_sub(downstream_reported_micros);
+            let mut merged = Vec::with_capacity(resp.stage_telemetry.len() + 1);
+            merged.push(protocol::StageHopTelemetry {
+                peer_id: local_peer_id,
+                layer_range,
+                compute_micros,
+                downstream_network_micros,
+                outbound_wire_dtype,
+                outbound_wire_bytes,
+            });
+            merged.append(&mut resp.stage_telemetry);
+            resp.stage_telemetry = merged;
+            resp.compute_micros = resp.compute_micros.saturating_add(compute_micros);
         }
         if let (Some(id), Message::ForwardResponse(_)) = (draft_id, &reply) {
             self.dedup
