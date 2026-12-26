@@ -90,9 +90,161 @@ fn test_auto_mode_resolution() {
         ResolvedWirePrecision::Int8
     );
 
+    assert_eq!(ResolvedWirePrecision::Fp16.as_str(), "fp16");
+    assert_eq!(ResolvedWirePrecision::Int8.as_str(), "int8");
     assert_eq!(ResolvedWirePrecision::Fp16.to_wire_dtype(), WireDType::F16);
     assert_eq!(
         ResolvedWirePrecision::Int8.to_wire_dtype(),
         WireDType::Int8PerToken
+    );
+    assert_eq!(
+        ResolvedWirePrecision::Fp16.to_data_type(),
+        crate::DataType::Fp16
+    );
+    assert_eq!(
+        ResolvedWirePrecision::Int8.to_data_type(),
+        crate::DataType::Int8PerToken
+    );
+}
+
+fn cap_with_wire(activation_wire_version: u8, quantization_capable: bool) -> crate::PeerCapability {
+    crate::PeerCapability {
+        peer_id: "peer-target".to_string(),
+        available_ram_mb: 8192,
+        available_vram_mb: 6144,
+        compute_score: 10.0,
+        rtt_bucket_ms: 2,
+        layer_range: crate::LayerRange { start: 12, end: 28 },
+        quantization_capable,
+        uptime_pct: 100.0,
+        execution_mode: crate::ExecutionMode::TensorSlice,
+        listen_addr: "192.168.0.179:4002".to_string(),
+        vocab_fingerprint: 1,
+        answers_subqueries: false,
+        token_input: false,
+        total_layers: Some(28),
+        advertised_models: vec!["qwen2.5-coder-1.5b".to_string()],
+        specialization: crate::ComputeSpecialization::Balanced,
+        advertised_adapters: Vec::new(),
+        activation_wire_version,
+    }
+}
+
+#[test]
+fn wire_quant_parses_aswt_int8_and_fp16_aliases_case_insensitively() {
+    for (input, expected_mode, expected_label) in [
+        ("aswt-int8", WireQuantMode::Int8, "aswt-int8"),
+        ("ASWT-INT8", WireQuantMode::Int8, "aswt-int8"),
+        ("  aswt_int8 ", WireQuantMode::Int8, "aswt-int8"),
+        ("int8", WireQuantMode::Int8, "aswt-int8"),
+        ("fp16", WireQuantMode::Fp16, "fp16"),
+        ("F16", WireQuantMode::Fp16, "fp16"),
+        ("auto", WireQuantMode::Auto, "auto"),
+    ] {
+        let mode: WireQuantMode = input.parse().expect("valid wire quant");
+        assert_eq!(mode, expected_mode);
+        assert_eq!(mode.canonical_wire_label(), expected_label);
+    }
+}
+
+#[test]
+fn negotiate_hop_wire_dtype_falls_back_to_fp16_for_legacy_or_non_quant_peer() {
+    let legacy_wire = cap_with_wire(0, true);
+    let no_quant = cap_with_wire(1, false);
+    let modern = cap_with_wire(1, true);
+
+    assert_eq!(
+        negotiate_hop_wire_dtype(
+            WireQuantMode::Int8,
+            None,
+            Some(&legacy_wire),
+            Some(2.0),
+            false
+        ),
+        NegotiatedHopWire {
+            dtype: WireDType::F16,
+            fell_back_to_fp16: true,
+        }
+    );
+    assert_eq!(
+        negotiate_hop_wire_dtype(WireQuantMode::Int8, None, Some(&no_quant), Some(2.0), false),
+        NegotiatedHopWire {
+            dtype: WireDType::F16,
+            fell_back_to_fp16: true,
+        }
+    );
+    assert_eq!(
+        negotiate_hop_wire_dtype(
+            WireQuantMode::Fp16,
+            Some(WireDType::Int8PerToken),
+            Some(&legacy_wire),
+            Some(0.2),
+            true,
+        ),
+        NegotiatedHopWire {
+            dtype: WireDType::F16,
+            fell_back_to_fp16: true,
+        }
+    );
+    assert_eq!(
+        negotiate_hop_wire_dtype(WireQuantMode::Int8, None, Some(&modern), Some(2.0), false),
+        NegotiatedHopWire {
+            dtype: WireDType::Int8PerToken,
+            fell_back_to_fp16: false,
+        }
+    );
+    assert_eq!(
+        negotiate_hop_wire_dtype(WireQuantMode::Int8, None, None, Some(2.0), false),
+        NegotiatedHopWire {
+            dtype: WireDType::Int8PerToken,
+            fell_back_to_fp16: false,
+        }
+    );
+}
+
+#[test]
+fn negotiate_hop_wire_dtype_auto_keeps_fp16_on_same_host_and_selects_int8_on_lan_wan() {
+    let modern = cap_with_wire(1, true);
+
+    // Explicit non-Int8 dtype always wins without fallback
+    for explicit in [WireDType::F32, WireDType::Bf16, WireDType::F16] {
+        assert_eq!(
+            negotiate_hop_wire_dtype(
+                WireQuantMode::Int8,
+                Some(explicit),
+                Some(&modern),
+                Some(5.0),
+                false
+            ),
+            NegotiatedHopWire {
+                dtype: explicit,
+                fell_back_to_fp16: false,
+            }
+        );
+    }
+
+    // Auto on same-host loopback with sub-1ms RTT keeps Fp16
+    assert_eq!(
+        negotiate_hop_wire_dtype(WireQuantMode::Auto, None, Some(&modern), Some(0.2), true),
+        NegotiatedHopWire {
+            dtype: WireDType::F16,
+            fell_back_to_fp16: false,
+        }
+    );
+
+    // Auto on LAN/WAN (non-loopback or >= 1ms RTT) selects Int8PerToken
+    assert_eq!(
+        negotiate_hop_wire_dtype(WireQuantMode::Auto, None, Some(&modern), Some(0.4), false),
+        NegotiatedHopWire {
+            dtype: WireDType::Int8PerToken,
+            fell_back_to_fp16: false,
+        }
+    );
+    assert_eq!(
+        negotiate_hop_wire_dtype(WireQuantMode::Auto, None, Some(&modern), Some(1.5), true),
+        NegotiatedHopWire {
+            dtype: WireDType::Int8PerToken,
+            fell_back_to_fp16: false,
+        }
     );
 }

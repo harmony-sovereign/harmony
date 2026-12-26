@@ -270,3 +270,41 @@ curl -fsS -X POST -H "Authorization: Bearer $(cat /etc/harmony/api.key)" \
 # Rotate the local 256-bit API token and export a fresh 0600 credentials file
 harmony --rotate-token --export-credentials ./harmony-credentials.env
 ```
+
+### Recipe F — Verified 3-Node Hybrid K3s + Windows Dual-GPU Pipeline (`Qwen/Qwen2.5-Coder-1.5B-Instruct`)
+
+Layer slices use **half-open `[start, end)`** semantics (`--layers START-END`). For a 28-layer model (`Qwen/Qwen2.5-Coder-1.5B-Instruct`), a verified 3-stage mixed CPU + dual-GPU layout is:
+
+- **`optiplex-worker-1` (`harmony-worker-0`, Linux CPU RAM):** `0..8` (`--layers 0-8`)
+- **Windows GTX 1660 (GPU VRAM):** `8..20` (`--layers 8-20`)
+- **Windows GTX 1070 (GPU VRAM):** `20..28` (`--layers 20-28`)
+
+> **Off-by-one pitfall & gateway role:** Because ranges are half-open `[start, end)`, `8-20` covers layers `8..19` and `20-28` covers `20..27`. Leaving a gap (e.g., `0-8`, `8-20`, `21-28`) leaves layer `20` uncovered and keeps `/readyz` at `503 warming_up`. The `harmony-gateway` (`serve`) pod does **not** host compute layers by default. Note also that CPU RAM spillover on OptiPlex/Lenovo mainly matters when total model weights exceed combined GPU VRAM.
+
+Always pin `--hf-revision 2e1fd397ee46e1388853d2af2c993145b0f1098a` across every node to avoid `revision="main"` warnings and tokenizer/weight drift. On Windows dual-GPU hosts, set `CUDA_DEVICE_ORDER=PCI_BUS_ID` and confirm `CUDA_VISIBLE_DEVICES` indices against `nvidia-smi`, use distinct `--listen-addr` ports and `--data-dir` paths, pass `--no-lan-discovery` when bootstrapping directly, or use `--join "swarm://..."`:
+
+```powershell
+# Terminal 1 — GTX 1660 (PCI index 0, layers [8..20))
+$env:CUDA_DEVICE_ORDER = "PCI_BUS_ID"
+$env:CUDA_VISIBLE_DEVICES = "0"
+.\harmony.exe --listen-addr 0.0.0.0:7777 --hf-model Qwen/Qwen2.5-Coder-1.5B-Instruct `
+  --hf-revision 2e1fd397ee46e1388853d2af2c993145b0f1098a --hf-cache-dir C:\harmony\hf-cache `
+  --layers 8-20 --contribute-vram-gb 4.0 --data-dir C:\harmony\gtx1660 `
+  --no-lan-discovery --bootstrap-peers 192.168.0.10:7777 contribute
+
+# Terminal 2 — GTX 1070 (PCI index 1, layers [20..28))
+$env:CUDA_DEVICE_ORDER = "PCI_BUS_ID"
+$env:CUDA_VISIBLE_DEVICES = "1"
+.\harmony.exe --listen-addr 0.0.0.0:7778 --hf-model Qwen/Qwen2.5-Coder-1.5B-Instruct `
+  --hf-revision 2e1fd397ee46e1388853d2af2c993145b0f1098a --hf-cache-dir C:\harmony\hf-cache `
+  --layers 20-28 --contribute-vram-gb 6.5 --data-dir C:\harmony\gtx1070 `
+  --no-lan-discovery --bootstrap-peers 192.168.0.10:7777 contribute
+```
+
+When scaling the Kubernetes cluster to zero while idle:
+
+```bash
+kubectl scale deploy/harmony-gateway --replicas=0
+kubectl scale statefulset/harmony-worker --replicas=0
+# Or in k9s: select the Deployment/StatefulSet -> press `s` -> enter `0`
+```

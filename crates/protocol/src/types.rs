@@ -138,7 +138,9 @@ impl std::str::FromStr for WireDType {
         match s.trim().to_ascii_lowercase().as_str() {
             "f16" | "fp16" => Ok(Self::F16),
             "bf16" | "bfloat16" => Ok(Self::Bf16),
-            "int8" | "i8" | "int8_per_token" | "int8-per-token" => Ok(Self::Int8PerToken),
+            "int8" | "i8" | "int8_per_token" | "int8-per-token" | "aswt-int8" | "aswt_int8" => {
+                Ok(Self::Int8PerToken)
+            }
             "f32" | "fp32" => Ok(Self::F32),
             other => Err(format!(
                 "invalid --wire-dtype '{other}'; expected f16, bf16, int8, or f32"
@@ -580,6 +582,62 @@ pub enum ExecutionMode {
     WholeModelToken,
 }
 
+/// Hardware compute class derived from a worker's advertised VRAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ComputeClass {
+    /// Worker has non-zero GPU VRAM (`available_vram_mb > 0`).
+    Gpu,
+    /// Worker executes on CPU/system RAM only (`available_vram_mb == 0`).
+    Cpu,
+}
+
+/// Policy governing whether CPU-only workers may participate in the active hot path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SpilloverPolicy {
+    /// Prefer pure GPU pipelines when GPUs cover `[0, total_layers)`; spill over to CPU only on VRAM shortfall.
+    #[default]
+    GpuPreferred,
+    /// Allow CPU-only workers in the active hot path alongside GPUs.
+    AllowCpuHotPath,
+    /// Strictly exclude CPU-only workers even when GPU VRAM is insufficient.
+    GpuOnly,
+}
+
+impl SpilloverPolicy {
+    /// Canonical kebab-case CLI / environment identifier.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GpuPreferred => "gpu-preferred",
+            Self::AllowCpuHotPath => "allow-cpu-hot-path",
+            Self::GpuOnly => "gpu-only",
+        }
+    }
+}
+
+impl std::fmt::Display for SpilloverPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SpilloverPolicy {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "gpu-preferred" | "gpu_preferred" | "default" => Ok(Self::GpuPreferred),
+            "allow-cpu" | "allow_cpu" | "allow-cpu-hot-path" | "allow_cpu_hot_path" | "all" => {
+                Ok(Self::AllowCpuHotPath)
+            }
+            "gpu-only" | "gpu_only" => Ok(Self::GpuOnly),
+            other => Err(format!(
+                "invalid spillover policy '{other}'; expected gpu-preferred, allow-cpu-hot-path, or gpu-only"
+            )),
+        }
+    }
+}
+
 /// Hardware-aware Prefill/Decode worker specialization.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ComputeSpecialization {
@@ -675,6 +733,17 @@ pub struct PeerCapability {
     /// Inner binary activation frame version supported by this peer (`1` when upgraded).
     #[serde(default)]
     pub activation_wire_version: u8,
+}
+
+impl PeerCapability {
+    /// Classify this peer as GPU-backed or CPU-only based on advertised VRAM.
+    pub fn compute_class(&self) -> ComputeClass {
+        if self.available_vram_mb > 0 {
+            ComputeClass::Gpu
+        } else {
+            ComputeClass::Cpu
+        }
+    }
 }
 
 /// FNV-1a, 64-bit. Stable across platforms and releases (unlike `DefaultHasher`),

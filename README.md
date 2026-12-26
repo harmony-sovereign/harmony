@@ -471,9 +471,26 @@ docker compose up -d --build
 # Optional: raise Linux UDP rmem_max/wmem_max (32 MiB), SO_BUSY_POLL, and Jumbo MTU 9000 on nodes
 sudo ./deploy/scripts/tune-host-network.sh
 
-# Deploy headless UDP service, worker StatefulSet, gateway Deployment, PDB, NetworkPolicy, and allowlist ConfigMap
+# 1. Provision the cluster admission secret (QUIC mesh) and persistent HTTP Bearer API key
+kubectl create secret generic harmony-cluster \
+  --from-literal=cluster-secret="$(openssl rand -hex 32)" \
+  --from-literal=api-key="$(openssl rand -hex 32)"
+
+# 2. Provision the gateway HTTPS TLS certificate & key (required by harmony-gateway)
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+  -keyout /tmp/harmony-gw.key -out /tmp/harmony-gw.crt \
+  -subj "/CN=harmony-gateway" \
+  -addext "subjectAltName=DNS:harmony-gateway,DNS:harmony-gateway.default.svc.cluster.local,IP:127.0.0.1"
+kubectl create secret tls harmony-gateway-tls --cert=/tmp/harmony-gw.crt --key=/tmp/harmony-gw.key
+rm -f /tmp/harmony-gw.crt /tmp/harmony-gw.key
+
+# 3. Deploy headless UDP service, worker StatefulSet, gateway Deployment, PDB, NetworkPolicy, and allowlist ConfigMap
 kubectl apply -k deploy/k8s/
 ```
+
+- **Gateway HTTPS & Probes:** [`deploy/k8s/gateway-deployment.yaml`](deploy/k8s/gateway-deployment.yaml) mounts `harmony-gateway-tls` (`optional: false`) at `/var/run/secrets/harmony-tls`, passes `--http-tls-cert` / `--http-tls-key`, and configures `scheme: HTTPS` on `/healthz` and `/readyz` so Bearer tokens and prompts are never sent in cleartext on the LAN.
+- **Persistent `HARMONY_API_KEY` vs. QUIC Join Secret:** `harmony-cluster` stores both `cluster-secret` (QUIC mesh admission proof) and `api-key` (`HARMONY_API_KEY`, `optional: false`). Pinning `api-key` in the Secret preserves the same Bearer token across pod restarts without breaking saved browser `localStorage` tokens or needing `--rotate-token`. Inspect the active key with `kubectl get secret harmony-cluster -o jsonpath='{.data.api-key}' | base64 -d`.
+- **Idle / Scale-to-Zero:** To park cluster workloads when idle, run `kubectl scale deploy/harmony-gateway --replicas=0` and `kubectl scale statefulset/harmony-worker --replicas=0` (or press `s` → `0` in `k9s`).
 
 See [`deploy/k8s`](deploy/k8s) and [`deploy/scripts/tune-host-network.sh`](deploy/scripts/tune-host-network.sh) for secret, peer-allowlist, and kernel sysctl configuration.
 
@@ -541,9 +558,12 @@ See [`deploy/k8s`](deploy/k8s) and [`deploy/scripts/tune-host-network.sh`](deplo
 
 ## Troubleshooting
 
-1. **Lost or locked Dashboard/API Bearer token (`401 Unauthorized` / `"already revealed"`):** Tokens persisted in `~/.harmony/node-profile.json` are revealed **once** on initial creation so secrets are never left in scrollback or disk logs. Run `harmony --rotate-token` (or `harmony --rotate-token --export-credentials ./harmony-credentials.env`) to issue and save a fresh 256-bit CSPRNG token.
-2. **Second machine cannot join (`BootstrapUnreachable` / QUIC timeout):** Open inbound **`UDP 7777`** on the seed host's OS firewall (Windows Defender Firewall, `sudo ufw allow 7777/udp` on Linux, or macOS Application Firewall). The HTTP gateway (`127.0.0.1:8787`) remains loopback-only by default and is not required by remote worker peers.
-3. **Choosing CPU vs `-cuda` release binaries (or Apple Metal):** Standard `harmony-{windows,linux,macos}-*` binaries run pure-Rust CPU inference out of the box with zero GPU drivers required. `harmony-{windows,linux}-x86_64-cuda` binaries require NVIDIA drivers (CUDA 12.6 runtime); Apple Silicon GPU acceleration builds from source with `cargo build --release --features node-daemon/metal`.
+1. **Lost or locked Dashboard/API Bearer token (`401 Unauthorized` / `"already revealed"`):** Tokens persisted in `~/.harmony/node-profile.json` are revealed **once** on initial creation so secrets are never left in scrollback or disk logs. Run `harmony --rotate-token` (or `harmony --rotate-token --export-credentials ./harmony-credentials.env`) to issue and save a fresh 256-bit CSPRNG token. On Kubernetes, persist `api-key` in the `harmony-cluster` Secret (`optional: false`) so `HARMONY_API_KEY` survives pod restarts.
+2. **Second machine cannot join (`BootstrapUnreachable` / QUIC timeout):** Open inbound **`UDP 7777`** on the seed host's OS firewall (Windows Defender Firewall via `deploy/scripts/configure-windows-firewall.ps1`, `sudo ufw allow 7777/udp` on Linux, or macOS Application Firewall). The HTTP gateway (`127.0.0.1:8787`) remains loopback-only by default and is not required by remote worker peers.
+3. **Gateway `/readyz` stays `503 warming_up` (off-by-one layer gap):** `--layers START-END` uses half-open `[start, end)` intervals (e.g., `0-8`, `8-20`, `20-28` for a 28-layer model). Passing `20-28` and `21-28` or skipping a boundary leaves layer `20` uncovered. Note that `harmony-gateway` (`serve`) does not host compute layers by default.
+4. **Hugging Face `revision="main"` warning or weight/tokenizer drift:** Always pin `--hf-revision <40-char SHA>` (for `Qwen/Qwen2.5-Coder-1.5B-Instruct`: `2e1fd397ee46e1388853d2af2c993145b0f1098a`) across all nodes so every worker loads the identical checkpoint and tokenizer.
+5. **Choosing CPU vs CUDA release binaries (or Apple Metal):** Standard `harmony-{windows,linux,macos}-*` binaries run pure-Rust CPU inference out of the box with zero GPU drivers required. Prebuilt CUDA 12.6 bundles (`harmony-x86_64-pc-windows-msvc-cuda12.zip` and `harmony-x86_64-unknown-linux-gnu-cuda12.tar.gz`) require NVIDIA drivers (no local CUDA Toolkit or VS Build Tools needed); Apple Silicon GPU acceleration builds from source with `cargo build --release --features node-daemon/metal`.
+6. **Release workflow & tag hygiene (`v0.1.2`+):** [`.github/workflows/release.yml`](.github/workflows/release.yml) uses `continue-on-error: true` on the `Trigger website_swarm rebuild on release` step (`peter-evans/repository-dispatch` `v4.0.1`) so an expired `WEBSITE_DISPATCH_TOKEN` cannot block npm, PyPI, or crates.io publishing. Never move or force-push existing release tags (`v0.1.2`, etc.)—always cut a new patch tag for fixes.
 
 ---
 

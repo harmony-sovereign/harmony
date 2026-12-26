@@ -28,7 +28,10 @@ pub use messages::*;
 pub use traits::*;
 pub use turboquant::*;
 pub use types::*;
-pub use wire_quant::{ResolvedWirePrecision, WireQuantMode, DEFAULT_WIRE_QUANT};
+pub use wire_quant::{
+    negotiate_hop_wire_dtype, NegotiatedHopWire, ResolvedWirePrecision, WireQuantMode,
+    DEFAULT_WIRE_QUANT,
+};
 
 #[cfg(test)]
 #[path = "lib_tests.rs"]
