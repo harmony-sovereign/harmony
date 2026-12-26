@@ -8,7 +8,7 @@ use crate::path_safety::{
     is_valid_safetensors_filename, load_sha256sums_from_dir, validate_contained_file_with_security,
     validate_single_model_file, verify_file_checksum_against_manifest, ModelLoadSecurity,
 };
-use candle_core::quantized::{gguf_file, QMatMul};
+use candle_core::quantized::QMatMul;
 use candle_core::{DType, Device, Tensor};
 use memmap2::Mmap;
 use std::collections::HashMap;
@@ -107,13 +107,32 @@ impl Layout {
     }
 }
 
-/// Supplies named weight tensors as `f32`, one at a time.
+/// Supplies named weight tensors as `f32` (or native `f16`/`bf16` on CUDA), one at a time.
 pub trait WeightSource: Send + Sync {
     fn layout(&self) -> Layout;
     fn contains(&self, name: &str) -> bool;
     fn load(&self, name: &str, device: &Device) -> CResult<Tensor>;
     fn load_qmatmul(&self, _name: &str, _device: &Device) -> CResult<Option<QMatMul>> {
         Ok(None)
+    }
+    /// Load only the requested `token_ids` rows from an embedding matrix when supported.
+    fn load_embedding_rows(
+        &self,
+        _name: &str,
+        _token_ids: &[u32],
+        _device: &Device,
+    ) -> CResult<Option<Tensor>> {
+        Ok(None)
+    }
+    /// Format-accurate memory profile for slice placement and KV budgeting.
+    fn memory_profile(&self, cfg: &CandleConfig) -> crate::loader::ModelMemoryProfile {
+        crate::loader::ModelMemoryProfile::from_fp16_config(
+            cfg,
+            match self.layout() {
+                Layout::Hf => crate::loader::ModelArtifactFormat::SafetensorsSharded,
+                Layout::Gguf => crate::loader::ModelArtifactFormat::GgufSingle,
+            },
+        )
     }
 }
 fn splitmix64(state: &mut u64) -> u64 {
@@ -127,9 +146,9 @@ fn splitmix64(state: &mut u64) -> u64 {
 /// Seeded in-memory weights. Every tensor is generated from `(seed, name)`
 /// alone, so stages of the same model agree exactly without sharing anything,
 /// and a stage only ever generates what it asks for.
-pub(super) struct TinyWeights {
-    pub(super) cfg: CandleConfig,
-    pub(super) seed: u64,
+pub(crate) struct TinyWeights {
+    pub(crate) cfg: CandleConfig,
+    pub(crate) seed: u64,
 }
 
 impl TinyWeights {
@@ -527,17 +546,70 @@ impl WeightSource for SafetensorsWeights {
         let map = maps
             .get(&entry.shard)
             .ok_or_else(|| CandleError::Weights("missing shard mmap".into()))?;
-        let bytes = map[entry.start as usize..entry.end as usize].to_vec();
-        let tensor = Tensor::from_raw_buffer(&bytes, entry.dtype, &entry.shape, device)?;
-        Ok(tensor.to_dtype(DType::F32)?)
+        let slice = &map[entry.start as usize..entry.end as usize];
+        let tensor = Tensor::from_raw_buffer(slice, entry.dtype, &entry.shape, device)?;
+        if device.is_cuda() && matches!(entry.dtype, DType::F16 | DType::BF16) {
+            Ok(tensor)
+        } else {
+            Ok(tensor.to_dtype(DType::F32)?)
+        }
+    }
+
+    fn memory_profile(&self, cfg: &CandleConfig) -> crate::loader::ModelMemoryProfile {
+        self.memory_profile(cfg)
     }
 }
 
-/// A `.gguf` file; linear projection tensors are kept quantized.
-pub struct GgufWeights {
-    path: PathBuf,
-    content: gguf_file::Content,
+impl SafetensorsWeights {
+    /// Compute a format-accurate [`ModelMemoryProfile`](crate::loader::ModelMemoryProfile)
+    /// from the parsed Safetensors header entries.
+    pub fn memory_profile(&self, cfg: &CandleConfig) -> crate::loader::ModelMemoryProfile {
+        let mut per_layer_bytes = 0u64;
+        let mut stage0_embedding_bytes = 0u64;
+        let mut tail_head_bytes = 0u64;
+        let mut dominant_dtype = DType::F16;
+
+        for (name, entry) in &self.entries {
+            let byte_len = entry.end.saturating_sub(entry.start);
+            if name.starts_with("model.layers.0.") {
+                per_layer_bytes = per_layer_bytes.saturating_add(byte_len);
+                if name.ends_with("q_proj.weight") {
+                    dominant_dtype = entry.dtype;
+                }
+            } else if name == "model.embed_tokens.weight" {
+                stage0_embedding_bytes = byte_len;
+            } else if name == "lm_head.weight" || name == "model.norm.weight" {
+                tail_head_bytes = tail_head_bytes.saturating_add(byte_len);
+            }
+        }
+        if tail_head_bytes == 0 {
+            tail_head_bytes = stage0_embedding_bytes;
+        }
+        if per_layer_bytes == 0 {
+            return crate::loader::ModelMemoryProfile::from_safetensors_config(
+                cfg,
+                dominant_dtype,
+                true,
+            );
+        }
+        let kv_bytes_per_token_per_layer = 2u64
+            .saturating_mul(u64::try_from(cfg.n_kv_heads).unwrap_or(u64::MAX))
+            .saturating_mul(u64::try_from(cfg.head_dim).unwrap_or(u64::MAX))
+            .saturating_mul(2);
+
+        crate::loader::ModelMemoryProfile {
+            format: crate::loader::ModelArtifactFormat::SafetensorsSharded,
+            per_layer_weight_bytes: per_layer_bytes,
+            stage0_embedding_bytes,
+            tail_head_bytes,
+            kv_bytes_per_token_per_layer,
+            quantization_tag: format!("{dominant_dtype:?}"),
+        }
+    }
 }
+
+/// A `.gguf` file or split-shard directory; linear projection tensors are kept quantized.
+pub struct GgufWeights(crate::loader::GgufShardedWeights);
 
 impl GgufWeights {
     pub fn open(path: &Path) -> CResult<(Self, CandleConfig)> {
@@ -548,64 +620,38 @@ impl GgufWeights {
         path: &Path,
         security: &ModelLoadSecurity,
     ) -> CResult<(Self, CandleConfig)> {
-        let verified_path = validate_single_model_file(path, security)?;
-        if let Some(parent) = path.parent() {
-            let manifest = load_sha256sums_from_dir(parent, security)?;
-            if security.require_checksums && manifest.is_none() {
-                return Err(CandleError::Weights(format!(
-                    "missing SHA256SUMS manifest in {} (--require-model-checksums is active)",
-                    parent.display()
-                )));
-            }
-            if let Some(name_str) = path.file_name().and_then(|n| n.to_str()) {
-                verify_file_checksum_against_manifest(
-                    name_str,
-                    &verified_path,
-                    manifest.as_ref(),
-                    security.require_checksums,
-                    true,
-                )?;
-            }
-        } else if security.require_checksums {
-            return Err(CandleError::Weights(format!(
-                "cannot verify SHA256SUMS for {} without parent directory",
-                path.display()
-            )));
-        }
-        let mut file = File::open(&verified_path)?;
-        let content = gguf_file::Content::read(&mut file)?;
-        let cfg = CandleConfig::from_gguf(&content)?;
-        Ok((
-            Self {
-                path: verified_path,
-                content,
-            },
-            cfg,
-        ))
+        let (inner, cfg) = crate::loader::GgufShardedWeights::open_with_security(path, security)?;
+        Ok((Self(inner), cfg))
     }
 }
 
 impl WeightSource for GgufWeights {
     fn layout(&self) -> Layout {
-        Layout::Gguf
+        self.0.layout()
     }
 
     fn contains(&self, name: &str) -> bool {
-        self.content.tensor_infos.contains_key(name)
+        self.0.contains(name)
     }
 
     fn load(&self, name: &str, device: &Device) -> CResult<Tensor> {
-        let mut file = File::open(&self.path)?;
-        let q = self.content.tensor(&mut file, name, device)?;
-        Ok(q.dequantize(device)?)
+        self.0.load(name, device)
     }
 
     fn load_qmatmul(&self, name: &str, device: &Device) -> CResult<Option<QMatMul>> {
-        if !self.contains(name) {
-            return Ok(None);
-        }
-        let mut file = File::open(&self.path)?;
-        let q = self.content.tensor(&mut file, name, device)?;
-        Ok(Some(QMatMul::from_qtensor(q)?))
+        self.0.load_qmatmul(name, device)
+    }
+
+    fn load_embedding_rows(
+        &self,
+        name: &str,
+        token_ids: &[u32],
+        device: &Device,
+    ) -> CResult<Option<Tensor>> {
+        self.0.load_embedding_rows(name, token_ids, device)
+    }
+
+    fn memory_profile(&self, cfg: &CandleConfig) -> crate::loader::ModelMemoryProfile {
+        self.0.memory_profile(cfg)
     }
 }

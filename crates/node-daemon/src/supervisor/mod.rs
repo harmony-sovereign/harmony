@@ -170,6 +170,7 @@ pub(crate) async fn resolve_supervisor_model_geometry(config: &Config) -> Superv
             allow_symlinks: config.allow_model_symlinks,
             require_checksums: config.require_model_checksums,
             air_gapped: config.air_gapped,
+            gguf_file: config.hf_gguf_file.as_deref(),
         };
         if let Ok(meta) =
             prepare_model_metadata_with_options(repo, config.hf_cache_dir.as_deref(), opts).await

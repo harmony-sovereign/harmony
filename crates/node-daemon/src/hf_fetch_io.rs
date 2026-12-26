@@ -150,6 +150,9 @@ pub(super) async fn resolve_needed_shards(
     total_layers: u16,
     include_exit_head: bool,
 ) -> Result<Vec<String>> {
+    if let Some(ref gguf) = metadata.gguf_file {
+        return Ok(vec![gguf.clone()]);
+    }
     if !metadata.has_index {
         return Ok(vec!["model.safetensors".to_string()]);
     }

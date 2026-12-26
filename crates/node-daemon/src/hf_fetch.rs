@@ -9,8 +9,8 @@ pub(crate) mod shard_lock;
 
 use anyhow::{anyhow, bail, Context, Result};
 use compute_plane::{
-    is_valid_safetensors_filename, validate_contained_file_with_security, CandleConfig,
-    ModelLoadSecurity, SHA256SUMS_FILENAMES,
+    is_valid_gguf_filename, is_valid_safetensors_filename, validate_contained_file_with_security,
+    CandleConfig, GgufShardedWeights, ModelLoadSecurity, SHA256SUMS_FILENAMES,
 };
 #[cfg(test)]
 pub(crate) use io::is_allowed_hf_redirect_url;
@@ -33,6 +33,7 @@ pub struct HfFetchOptions<'a> {
     pub allow_symlinks: bool,
     pub require_checksums: bool,
     pub air_gapped: bool,
+    pub gguf_file: Option<&'a str>,
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +43,7 @@ pub struct HfModelMetadata {
     pub layer_mem_mb: u32,
     pub vocab_size: usize,
     pub has_index: bool,
+    pub gguf_file: Option<String>,
 }
 
 pub async fn prepare_model_metadata(
@@ -323,6 +325,62 @@ async fn prepare_model_metadata_with_base_and_options(
         None
     };
 
+    if let Some(gguf_name) = opts.gguf_file {
+        if !is_valid_gguf_filename(gguf_name) {
+            bail!("invalid --hf-gguf-file '{gguf_name}'");
+        }
+        let _ = download_if_missing_with_options(
+            client.as_ref(),
+            base_url,
+            &clean_repo,
+            resolved_rev.as_deref(),
+            "tokenizer.json",
+            &cache_dir,
+            true,
+            &security,
+            manifest.as_ref(),
+        )
+        .await
+        .context("probing tokenizer.json for GGUF repo")?;
+        download_if_missing_with_options(
+            client.as_ref(),
+            base_url,
+            &clean_repo,
+            resolved_rev.as_deref(),
+            gguf_name,
+            &cache_dir,
+            false,
+            &security,
+            manifest.as_ref(),
+        )
+        .await
+        .with_context(|| format!("downloading GGUF artifact {gguf_name}"))?;
+
+        let dir_for_gguf = cache_dir.clone();
+        let gguf_rel = gguf_name.to_string();
+        let sec_for_gguf = security.clone();
+        let (cfg, layer_mem_mb) = tokio::task::spawn_blocking(move || {
+            let verified =
+                validate_contained_file_with_security(&dir_for_gguf, &gguf_rel, &sec_for_gguf)?;
+            let (weights, cfg) = GgufShardedWeights::open_with_security(&verified, &sec_for_gguf)?;
+            let profile = weights.memory_profile(&cfg);
+            let mb = profile.estimated_layer_mb(cfg.max_positions);
+            Ok::<_, compute_plane::CandleError>((cfg, mb))
+        })
+        .await
+        .context("GGUF metadata inspection task panicked")?
+        .map_err(|e| anyhow!(e.to_string()))?;
+
+        return Ok(HfModelMetadata {
+            cache_dir,
+            total_layers: cfg.n_layers,
+            layer_mem_mb,
+            vocab_size: cfg.vocab_size,
+            has_index: false,
+            gguf_file: Some(gguf_name.to_string()),
+        });
+    }
+
     download_if_missing_with_options(
         client.as_ref(),
         base_url,
@@ -383,6 +441,7 @@ async fn prepare_model_metadata_with_base_and_options(
         layer_mem_mb: cfg.estimated_layer_mb(),
         vocab_size: cfg.vocab_size,
         has_index,
+        gguf_file: None,
     })
 }
 
@@ -461,7 +520,9 @@ async fn fetch_slice_artifacts_with_p2p_and_base_and_options(
         resolve_needed_shards(&metadata, &security, range, total_layers, include_exit_head).await?;
 
     for shard in shards {
-        if !control_plane::is_valid_shard_name(&shard) || !is_valid_safetensors_filename(&shard) {
+        if !control_plane::is_valid_shard_name(&shard)
+            || (!is_valid_safetensors_filename(&shard) && !is_valid_gguf_filename(&shard))
+        {
             bail!("invalid shard filename '{shard}'");
         }
         let target = metadata.cache_dir.join(&shard);
@@ -701,7 +762,8 @@ fn is_allowed_artifact_rel_path(rel_path: &str) -> bool {
             | "model.safetensors.index.json"
             | "SHA256SUMS"
             | "SHA256SUMS.txt"
-    ) || (control_plane::is_valid_shard_name(rel_path) && is_valid_safetensors_filename(rel_path))
+    ) || (control_plane::is_valid_shard_name(rel_path)
+        && (is_valid_safetensors_filename(rel_path) || is_valid_gguf_filename(rel_path)))
 }
 
 #[cfg(test)]

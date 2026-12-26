@@ -190,6 +190,24 @@ pub(super) fn derive_cluster_secret_key(secret: &str) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+pub(super) fn draft_model_load_security(
+    config: &Config,
+    draft_path: &std::path::Path,
+) -> ModelLoadSecurity {
+    let containment_root = config.hf_cache_dir.clone().or_else(|| {
+        if draft_path.is_dir() {
+            Some(draft_path.to_path_buf())
+        } else {
+            draft_path.parent().map(std::path::Path::to_path_buf)
+        }
+    });
+    ModelLoadSecurity {
+        allow_symlinks: config.allow_model_symlinks,
+        containment_root,
+        require_checksums: config.require_model_checksums,
+    }
+}
+
 pub(super) fn model_load_security(config: &Config) -> ModelLoadSecurity {
     let containment_root = config.hf_cache_dir.clone().or_else(|| {
         config.candle_model.as_deref().and_then(|p| {
@@ -272,7 +290,8 @@ pub(super) async fn build_engine(
             }
         };
         let cfg = backend.config();
-        let layer_mb = cfg.estimated_layer_mb();
+        let profile = backend.memory_profile();
+        let layer_mb = profile.estimated_layer_mb(cfg.max_positions);
         let prefer_lan_fp16 = cfg.hidden_size > 256;
         let max_context_len = u32::try_from(backend.max_context_len()).ok();
         info!(
@@ -303,6 +322,7 @@ pub(super) async fn build_engine(
                 allow_symlinks: config.allow_model_symlinks,
                 require_checksums: config.require_model_checksums,
                 air_gapped: config.air_gapped,
+                gguf_file: config.hf_gguf_file.as_deref(),
             },
         )
         .await
@@ -435,11 +455,7 @@ pub(super) async fn build_drafter(
 ) -> Result<Arc<dyn DraftGenerator>> {
     if let (Some(path), true) = (&config.candle_draft_model, config.mode.drives_queries()) {
         let file = path.clone();
-        let draft_security = ModelLoadSecurity {
-            allow_symlinks: config.allow_model_symlinks,
-            containment_root: None,
-            require_checksums: config.require_model_checksums,
-        };
+        let draft_security = draft_model_load_security(config, path);
         let drafter = tokio::task::spawn_blocking(move || {
             CandleDrafter::from_file_with_security(&file, &draft_security)
         })

@@ -408,6 +408,10 @@ pub struct CliArgs {
     #[arg(long, value_name = "REV", requires = "hf_model")]
     pub hf_revision: Option<String>,
 
+    /// Specific `.gguf` filename to fetch from `--hf-model` (for GGUF repositories without `config.json`).
+    #[arg(long, value_name = "FILENAME", requires = "hf_model")]
+    pub hf_gguf_file: Option<String>,
+
     /// Cache directory for `--hf-model` downloads.
     #[arg(long, value_name = "PATH", requires = "hf_model")]
     pub hf_cache_dir: Option<PathBuf>,

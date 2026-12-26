@@ -42,6 +42,7 @@ pub struct Config {
     pub candle_draft_model: Option<PathBuf>,
     pub hf_model: Option<String>,
     pub hf_revision: Option<String>,
+    pub hf_gguf_file: Option<String>,
     pub hf_cache_dir: Option<PathBuf>,
     pub allow_model_symlinks: bool,
     pub require_model_checksums: bool,
@@ -289,6 +290,7 @@ impl Default for Config {
             candle_draft_model: None,
             hf_model: None,
             hf_revision: None,
+            hf_gguf_file: None,
             hf_cache_dir: None,
             allow_model_symlinks: false,
             require_model_checksums: false,
@@ -687,6 +689,12 @@ impl From<CliArgs> for Config {
             hf_model: a.hf_model,
             hf_revision: a.hf_revision.or_else(|| {
                 std::env::var("HARMONY_HF_REVISION")
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            }),
+            hf_gguf_file: a.hf_gguf_file.or_else(|| {
+                std::env::var("HARMONY_HF_GGUF_FILE")
                     .ok()
                     .map(|v| v.trim().to_string())
                     .filter(|v| !v.is_empty())

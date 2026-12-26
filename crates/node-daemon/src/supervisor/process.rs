@@ -210,6 +210,10 @@ pub fn build_child_command_spec(
         args.push("--hf-revision".to_string());
         args.push(rev.clone());
     }
+    if let Some(gguf) = &config.hf_gguf_file {
+        args.push("--hf-gguf-file".to_string());
+        args.push(gguf.clone());
+    }
     if let Some(model) = &config.candle_model {
         args.push("--candle-model".to_string());
         args.push(model.display().to_string());

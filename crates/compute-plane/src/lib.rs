@@ -22,6 +22,7 @@ pub mod grammar;
 mod grammar_pda;
 #[cfg(feature = "llama-cpp")]
 pub mod llama_backend;
+pub mod loader;
 pub mod lora;
 pub mod path_safety;
 pub mod speculation;
@@ -47,9 +48,13 @@ pub use engine::{reference_token, MockBackend};
 pub use grammar::{GrammarConstrainedDrafter, JsonGrammarMasker, PrefixValidity, VocabMaskTable};
 #[cfg(feature = "llama-cpp")]
 pub use llama_backend::LlamaCppBackend;
+pub use loader::{
+    GgufModelLoader, GgufShardedWeights, ModelArtifactFormat, ModelFormatLoader,
+    ModelMemoryProfile, SafeGgufHeaderParser, SafetensorsModelLoader,
+};
 pub use lora::{LoraAdapterRegistry, LoraLinearDelta, LoraTarget};
 pub use path_safety::{
-    is_sha256_hex, is_valid_safetensors_filename, load_sha256sums_from_dir,
+    is_sha256_hex, is_valid_gguf_filename, is_valid_safetensors_filename, load_sha256sums_from_dir,
     parse_sha256sums_manifest, sha256_bytes_hex, sha256_file_hex,
     validate_contained_file_with_security, validate_contained_regular_file,
     validate_relative_filename, validate_single_model_file, verify_file_checksum_against_manifest,

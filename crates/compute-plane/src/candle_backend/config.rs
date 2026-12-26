@@ -88,6 +88,7 @@ impl CandleConfig {
         if !self.rope_theta.is_finite() || self.rope_theta <= 0.0 {
             return bad("rope_theta must be positive");
         }
+        let _ = self.checked_layer_params()?;
         if let Some(scaling) = &self.rope_scaling {
             let valid = |x: f32| x.is_finite() && x > 0.0;
             match scaling {
@@ -144,31 +145,66 @@ impl CandleConfig {
         Ok(())
     }
 
+    /// Checked parameter count of one decoder layer, returning an error on `usize` overflow.
+    pub fn checked_layer_params(&self) -> CResult<usize> {
+        let h = self.hidden_size;
+        let q = self
+            .n_heads
+            .checked_mul(self.head_dim)
+            .ok_or_else(|| CandleError::Config("n_heads * head_dim overflows usize".into()))?;
+        let kv = self
+            .n_kv_heads
+            .checked_mul(self.head_dim)
+            .ok_or_else(|| CandleError::Config("n_kv_heads * head_dim overflows usize".into()))?;
+        let q_proj = 2usize
+            .checked_mul(h)
+            .and_then(|v| v.checked_mul(q))
+            .ok_or_else(|| CandleError::Config("attention Q/O params overflow usize".into()))?;
+        let kv_proj = 2usize
+            .checked_mul(h)
+            .and_then(|v| v.checked_mul(kv))
+            .ok_or_else(|| CandleError::Config("attention K/V params overflow usize".into()))?;
+        let mlp_proj = 3usize
+            .checked_mul(h)
+            .and_then(|v| v.checked_mul(self.intermediate_size))
+            .ok_or_else(|| CandleError::Config("MLP params overflow usize".into()))?;
+        let norms = 2usize
+            .checked_mul(h)
+            .ok_or_else(|| CandleError::Config("norm params overflow usize".into()))?;
+        q_proj
+            .checked_add(kv_proj)
+            .and_then(|v| v.checked_add(mlp_proj))
+            .and_then(|v| v.checked_add(norms))
+            .ok_or_else(|| CandleError::Config("total layer_params overflows usize".into()))
+    }
+
     /// Parameters of one decoder layer.
     pub fn layer_params(&self) -> usize {
-        let h = self.hidden_size;
-        let q = self.n_heads * self.head_dim;
-        let kv = self.n_kv_heads * self.head_dim;
-        2 * h * q + 2 * h * kv + 3 * h * self.intermediate_size + 2 * h
+        self.checked_layer_params().unwrap_or(usize::MAX)
     }
 
     /// Memory one layer needs as `f32`, in MB (rounded up): feeds the layer
     /// planner's `--layer-mem-mb`.
     pub fn estimated_layer_mb(&self) -> u32 {
-        (self.layer_params() * 4).div_ceil(1024 * 1024) as u32
+        let bytes = self.layer_params().saturating_mul(4);
+        u32::try_from(bytes.div_ceil(1024 * 1024)).unwrap_or(u32::MAX)
     }
 
     /// Memory one layer needs in FP16 plus default KV-cache headroom (2048 tokens),
     /// in MB (rounded up), for multi-GPU VRAM-weighted layer partitioning.
     pub fn estimated_fp16_layer_mb(&self) -> u32 {
         let weight_bytes = self.layer_params().saturating_mul(2);
-        let kv_tokens = self.max_positions.min(2048);
+        let kv_tokens = self
+            .max_positions
+            .min(protocol::MAX_WIRE_SEQ_LEN as usize)
+            .min(2048);
         let kv_bytes = kv_tokens
             .saturating_mul(2)
             .saturating_mul(self.n_kv_heads)
             .saturating_mul(self.head_dim)
             .saturating_mul(2);
-        weight_bytes.saturating_add(kv_bytes).div_ceil(1024 * 1024) as u32
+        u32::try_from(weight_bytes.saturating_add(kv_bytes).div_ceil(1024 * 1024))
+            .unwrap_or(u32::MAX)
     }
 
     /// Extra FP16 memory reserved on Stage 0 for `embed_tokens` / `lm_head`, in MB.
@@ -225,7 +261,7 @@ impl CandleConfig {
     }
 
     /// Read the hyper-parameters from GGUF metadata (`llama` or `qwen2`).
-    pub(super) fn from_gguf(content: &gguf_file::Content) -> CResult<Self> {
+    pub(crate) fn from_gguf(content: &gguf_file::Content) -> CResult<Self> {
         let md = &content.metadata;
         let arch = md
             .get("general.architecture")

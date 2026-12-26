@@ -32,14 +32,11 @@ struct IndexedShard {
     chunk_blake3_hashes: Vec<[u8; 32]>,
 }
 
-/// Validate a shard file name, rejecting path traversal or non-safetensors targets.
+/// Validate a shard file name, rejecting path traversal or non-safetensors/gguf targets.
 pub fn is_valid_shard_name(name: &str) -> bool {
-    if name.is_empty()
-        || !name.ends_with(".safetensors")
-        || name == ".safetensors"
-        || name.starts_with('.')
-        || name.contains("..")
-    {
+    let has_valid_ext = (name.ends_with(".safetensors") && name != ".safetensors")
+        || (name.ends_with(".gguf") && name != ".gguf");
+    if name.is_empty() || !has_valid_ext || name.starts_with('.') || name.contains("..") {
         return false;
     }
     name.bytes()

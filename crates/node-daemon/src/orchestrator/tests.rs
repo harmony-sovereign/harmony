@@ -839,3 +839,18 @@ async fn api_key_file_loading_trims_rejects_empty_placeholder_and_wires_orchestr
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn draft_model_load_security_enforces_canonical_containment_root() {
+    let dir = std::path::PathBuf::from("/tmp/harmony-draft-sec");
+    let draft_file = dir.join("draft.gguf");
+    let cfg = Config {
+        allow_model_symlinks: false,
+        require_model_checksums: true,
+        ..Config::default()
+    };
+    let sec = builders::draft_model_load_security(&cfg, &draft_file);
+    assert_eq!(sec.containment_root.as_deref(), Some(dir.as_path()));
+    assert!(!sec.allow_symlinks);
+    assert!(sec.require_checksums);
+}

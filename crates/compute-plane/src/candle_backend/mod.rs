@@ -62,7 +62,7 @@ use thiserror::Error;
 use tracing::info;
 use tracing::warn;
 use verify::verify_greedy_constrained;
-use weights::TinyWeights;
+pub(crate) use weights::TinyWeights;
 
 /// Logit rows a terminal stage returns: the last positions of the batch. A
 /// speculative batch of `K` drafts needs `K + 1` rows; anything longer (a
@@ -260,8 +260,18 @@ impl CandleSliceBackend {
         device_preference: CandleDevicePreference,
         security: &crate::path_safety::ModelLoadSecurity,
     ) -> CResult<Self> {
-        if path.extension().is_some_and(|x| x == "gguf") {
-            let (source, cfg) = GgufWeights::open_with_security(path, security)?;
+        let is_gguf_dir = path.is_dir()
+            && !path.join("config.json").exists()
+            && std::fs::read_dir(path).ok().is_some_and(|mut entries| {
+                entries.any(|e| {
+                    e.ok()
+                        .and_then(|ent| ent.file_name().to_str().map(|s| s.ends_with(".gguf")))
+                        .unwrap_or(false)
+                })
+            });
+        if path.extension().is_some_and(|x| x == "gguf") || is_gguf_dir {
+            let (source, cfg) =
+                crate::loader::GgufShardedWeights::open_with_security(path, security)?;
             return Ok(
                 Self::with_device_preference(cfg, Arc::new(source), device_preference)?
                     .with_ram_constrained_auto(true),
@@ -316,6 +326,12 @@ impl CandleSliceBackend {
 
     pub fn vocab_size(&self) -> usize {
         self.cfg.vocab_size
+    }
+
+    /// Return the format-accurate [`ModelMemoryProfile`](crate::loader::ModelMemoryProfile)
+    /// for this backend's underlying weight source.
+    pub fn memory_profile(&self) -> crate::loader::ModelMemoryProfile {
+        self.source.memory_profile(&self.cfg)
     }
 
     /// Names of the tensors the current slice read from its source (sorted).

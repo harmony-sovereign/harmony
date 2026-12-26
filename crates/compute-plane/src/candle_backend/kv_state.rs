@@ -274,10 +274,13 @@ impl Inner {
             )));
         }
         let mut loaded = Vec::new();
-        let estimated_slice_mb = self
-            .cfg
-            .estimated_layer_mb()
-            .saturating_mul((end.saturating_sub(start)) as u32);
+        let profile = self.source.memory_profile(&self.cfg);
+        let estimated_slice_mb = profile.estimated_slice_mb(
+            start,
+            end,
+            self.cfg.n_layers,
+            self.max_context_len.min(2048),
+        );
         self.device = select_device(self.device_preference, estimated_slice_mb);
         let slice = Slice::load(
             &self.cfg,
@@ -327,6 +330,7 @@ impl Inner {
 
         if new_range.start > 0 {
             slice.embed = None;
+            slice.on_demand_embed = false;
         }
         if new_range.end < self.cfg.n_layers {
             if let Some(old_head) = slice.head.take() {
@@ -455,14 +459,14 @@ impl Inner {
             .ok_or_else(|| engine_err("no layer slice loaded"))?;
 
         let can_use_local_prefix_cache = offset == 0
-            && slice.embed.is_some()
+            && slice.has_embed()
             && slice.head.is_some()
             && session != DRAFT_SESSION
             && adapter_id.is_none();
         let mut raw_token_ids: Option<Vec<u32>> = None;
 
-        let mut x = match (&slice.embed, &payload.dtype) {
-            (Some(embed), DataType::TokenIds) => {
+        let mut x = match (slice.has_embed(), &payload.dtype) {
+            (true, DataType::TokenIds) => {
                 let mut ids = payload
                     .to_token_ids()
                     .map_err(|e| engine_err(e.to_string()))?;
@@ -547,18 +551,17 @@ impl Inner {
                         raw_token_ids = Some(ids.clone());
                     }
                 }
-                let ids_t = Tensor::from_vec(ids, t, &self.device)?;
-                embed.index_select(&ids_t, 0)?.unsqueeze(0)?
+                slice.embed_tokens(&ids, self.source.as_ref(), &self.device)?
             }
-            (None, DataType::Fp32 | DataType::Fp16 | DataType::Bf16 | DataType::Int8PerToken) => {
+            (false, DataType::Fp32 | DataType::Fp16 | DataType::Bf16 | DataType::Int8PerToken) => {
                 wire_payload_to_tensor(payload, &self.device, cfg.hidden_size)?
             }
-            (Some(_), other) => {
+            (true, other) => {
                 return Err(engine_err(format!(
                     "the first stage takes TokenIds, not {other:?}"
                 )))
             }
-            (None, other) => {
+            (false, other) => {
                 return Err(engine_err(format!(
                     "this stage takes Fp32/Fp16/Bf16/Int8PerToken hidden states, not {other:?}"
                 )))

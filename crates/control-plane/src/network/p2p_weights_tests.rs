@@ -395,3 +395,15 @@ async fn test_fetch_shard_p2p_streams_to_part_and_cleans_up_on_root_mismatch() {
     let _ = std::fs::remove_dir_all(dir_a);
     let _ = std::fs::remove_dir_all(dir_c);
 }
+
+#[test]
+fn is_valid_shard_name_accepts_gguf_and_safetensors_and_rejects_traversal() {
+    assert!(is_valid_shard_name("model-00001-of-00002.safetensors"));
+    assert!(is_valid_shard_name("Qwen2.5-7B-Instruct-Q4_K_M.gguf"));
+    assert!(is_valid_shard_name("model-00001-of-00003.gguf"));
+    assert!(!is_valid_shard_name(".gguf"));
+    assert!(!is_valid_shard_name(".hidden.gguf"));
+    assert!(!is_valid_shard_name("../escape.gguf"));
+    assert!(!is_valid_shard_name("sub/model.gguf"));
+    assert!(!is_valid_shard_name("model.bin"));
+}

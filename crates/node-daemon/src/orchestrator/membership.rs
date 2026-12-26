@@ -193,6 +193,7 @@ impl Orchestrator {
                         allow_symlinks: self.config.allow_model_symlinks,
                         require_checksums: self.config.require_model_checksums,
                         air_gapped: self.config.air_gapped,
+                        gguf_file: self.config.hf_gguf_file.as_deref(),
                     },
                 )
                 .await

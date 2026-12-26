@@ -69,6 +69,14 @@ pub fn is_valid_safetensors_filename(relative_name: &str) -> bool {
         && !relative_name.starts_with('.')
 }
 
+/// Return `true` when `relative_name` is a safe single-segment `.gguf` filename.
+pub fn is_valid_gguf_filename(relative_name: &str) -> bool {
+    validate_relative_filename(relative_name).is_ok()
+        && relative_name.ends_with(".gguf")
+        && relative_name != ".gguf"
+        && !relative_name.starts_with('.')
+}
+
 /// Validate `base_dir.join(relative_name)` under `security` (filename safety, symlink policy,
 /// and canonical containment inside `security.containment_root` / `base_dir`).
 pub fn validate_contained_file_with_security(

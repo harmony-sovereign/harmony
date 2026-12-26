@@ -652,6 +652,7 @@ async fn hf_fetch_pins_revision_verifies_x_linked_etag_and_enforces_require_chec
         allow_symlinks: false,
         require_checksums: true,
         air_gapped: false,
+        gguf_file: None,
     };
 
     let err = fetch_slice_artifacts_with_p2p_and_base_and_options(
@@ -1477,4 +1478,107 @@ async fn test_concurrent_distinct_shards_preserve_all_verified_lock_entries() {
 
     server.abort();
     let _ = std::fs::remove_dir_all(cache);
+}
+
+#[tokio::test]
+async fn hf_fetch_gguf_file_prepares_metadata_without_config_json() {
+    let dir = temp_dir("hf-gguf-src");
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("tiny-q8.gguf");
+    let mut cfg = compute_plane::CandleConfig::tiny();
+    cfg.n_layers = 2;
+    let emb = candle_core::Tensor::zeros(
+        (cfg.vocab_size, cfg.hidden_size),
+        candle_core::DType::F32,
+        &candle_core::Device::Cpu,
+    )
+    .unwrap();
+    let qt =
+        candle_core::quantized::QTensor::quantize(&emb, candle_core::quantized::GgmlDType::Q8_0)
+            .unwrap();
+    let md = [
+        (
+            "general.architecture",
+            candle_core::quantized::gguf_file::Value::String("llama".into()),
+        ),
+        (
+            "llama.block_count",
+            candle_core::quantized::gguf_file::Value::U32(2),
+        ),
+        (
+            "llama.embedding_length",
+            candle_core::quantized::gguf_file::Value::U32(cfg.hidden_size as u32),
+        ),
+        (
+            "llama.feed_forward_length",
+            candle_core::quantized::gguf_file::Value::U32(cfg.intermediate_size as u32),
+        ),
+        (
+            "llama.attention.head_count",
+            candle_core::quantized::gguf_file::Value::U32(cfg.n_heads as u32),
+        ),
+        (
+            "llama.attention.head_count_kv",
+            candle_core::quantized::gguf_file::Value::U32(cfg.n_kv_heads as u32),
+        ),
+    ];
+    let md_refs: Vec<(&str, &candle_core::quantized::gguf_file::Value)> =
+        md.iter().map(|(k, v)| (*k, v)).collect();
+    let tensor_refs = vec![("token_embd.weight", &qt)];
+    candle_core::quantized::gguf_file::write(
+        &mut std::fs::File::create(&gguf_path).unwrap(),
+        &md_refs,
+        &tensor_refs,
+    )
+    .unwrap();
+    let gguf_bytes = std::fs::read(&gguf_path).unwrap();
+
+    let app = axum::Router::new().route(
+        "/org/repo/resolve/main/tiny-q8.gguf",
+        axum::routing::get({
+            let bytes = gguf_bytes.clone();
+            move || {
+                let b = bytes.clone();
+                async move { b }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cache_root = temp_dir("hf-gguf-cache");
+    let opts = HfFetchOptions {
+        gguf_file: Some("tiny-q8.gguf"),
+        ..HfFetchOptions::default()
+    };
+    let meta = prepare_model_metadata_with_base_and_options(
+        "org/repo",
+        Some(&cache_root),
+        &format!("http://{addr}"),
+        opts,
+    )
+    .await
+    .unwrap();
+    assert_eq!(meta.total_layers, 2);
+    assert_eq!(meta.vocab_size, cfg.vocab_size);
+    assert_eq!(meta.gguf_file.as_deref(), Some("tiny-q8.gguf"));
+    assert!(!meta.has_index);
+
+    let shards = resolve_needed_shards(
+        &meta,
+        &compute_plane::ModelLoadSecurity::default(),
+        LayerRange { start: 0, end: 2 },
+        2,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(shards, vec!["tiny-q8.gguf".to_string()]);
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(cache_root);
 }

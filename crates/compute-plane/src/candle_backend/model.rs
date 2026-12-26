@@ -39,6 +39,7 @@ pub(super) struct RopeTables {
 
 pub(super) struct Slice {
     pub(super) embed: Option<Tensor>,
+    pub(super) on_demand_embed: bool,
     pub(super) layers: Vec<Layer>,
     pub(super) head: Option<Head>,
     pub(super) exit_head: Option<Head>,
@@ -59,7 +60,14 @@ pub(super) enum LinearWeight {
 impl LinearWeight {
     pub(super) fn forward(&self, x: &Tensor) -> CResult<Tensor> {
         match self {
-            Self::Dense(w) => Ok(x.broadcast_matmul(w)?),
+            Self::Dense(w) => {
+                if w.dtype() == x.dtype() {
+                    Ok(x.broadcast_matmul(w)?)
+                } else {
+                    let x_cast = x.to_dtype(w.dtype())?;
+                    Ok(x_cast.broadcast_matmul(w)?.to_dtype(x.dtype())?)
+                }
+            }
             Self::Quantized(w) => Ok(w.forward(x)?),
         }
     }
@@ -109,6 +117,29 @@ fn repeat_kv(x: &Tensor, n_rep: usize) -> CResult<Tensor> {
         .reshape((b, h * n_rep, t, d))?)
 }
 impl Slice {
+    pub(super) fn has_embed(&self) -> bool {
+        self.embed.is_some() || self.on_demand_embed
+    }
+
+    pub(super) fn embed_tokens(
+        &self,
+        ids: &[u32],
+        source: &dyn WeightSource,
+        device: &Device,
+    ) -> CResult<Tensor> {
+        if let Some(embed) = &self.embed {
+            let ids_t = Tensor::from_vec(ids.to_vec(), ids.len(), device)?;
+            return Ok(embed.index_select(&ids_t, 0)?.unsqueeze(0)?);
+        }
+        if self.on_demand_embed {
+            let name = source.layout().embed();
+            if let Some(rows) = source.load_embedding_rows(name, ids, device)? {
+                return Ok(rows.unsqueeze(0)?);
+            }
+        }
+        Err(super::engine_err("slice has no embedding weights"))
+    }
+
     fn load_tensor(
         source: &dyn WeightSource,
         device: &Device,
@@ -116,6 +147,11 @@ impl Slice {
         name: String,
     ) -> CResult<Tensor> {
         let t = source.load(&name, device)?;
+        let t = if t.dtype() != candle_core::DType::F32 {
+            t.to_dtype(candle_core::DType::F32)?
+        } else {
+            t
+        };
         loaded.push(name);
         Ok(t)
     }
@@ -176,20 +212,35 @@ impl Slice {
         let is_first = range.start == 0;
         let is_last = range.end == cfg.n_layers;
 
-        let embed = if is_first {
-            Some(Self::load_tensor(
-                source,
-                device,
-                loaded,
-                layout.embed().to_string(),
-            )?)
+        let (embed, on_demand_embed) = if is_first {
+            let embed_name = layout.embed();
+            if source
+                .load_embedding_rows(embed_name, &[], device)?
+                .is_some()
+            {
+                loaded.push(embed_name.to_string());
+                (None, true)
+            } else {
+                (
+                    Some(Self::load_tensor(
+                        source,
+                        device,
+                        loaded,
+                        embed_name.to_string(),
+                    )?),
+                    false,
+                )
+            }
         } else {
-            None
+            (None, false)
         };
         let head = if is_last {
             let norm = Self::load_tensor(source, device, loaded, layout.final_norm().to_string())?;
             let lm_head = if source.contains(layout.lm_head()) {
                 Self::load_linear_weight(source, device, loaded, layout.lm_head().to_string())?
+            } else if let Some(q) = source.load_qmatmul(layout.embed(), device)? {
+                loaded.push(layout.embed().to_string());
+                LinearWeight::Quantized(q)
             } else {
                 // Tied embeddings: the output projection is the embedding matrix.
                 let tied = match &embed {
@@ -256,6 +307,7 @@ impl Slice {
         }
         Ok(Self {
             embed,
+            on_demand_embed,
             layers,
             head,
             exit_head,
@@ -266,9 +318,16 @@ impl Slice {
     fn rope_tables(cfg: &CandleConfig, device: &Device) -> CResult<RopeTables> {
         let (inv_freq, attention_factor) = cfg.scaled_inv_freq()?;
         let half = inv_freq.len();
-        let mut cos = Vec::with_capacity(cfg.max_positions * half);
-        let mut sin = Vec::with_capacity(cfg.max_positions * half);
-        for pos in 0..cfg.max_positions {
+        let max_pos = cfg
+            .max_positions
+            .min(protocol::MAX_WIRE_SEQ_LEN as usize)
+            .max(1);
+        let cap = max_pos
+            .checked_mul(half)
+            .ok_or_else(|| super::engine_err("RoPE table size overflow"))?;
+        let mut cos = Vec::with_capacity(cap);
+        let mut sin = Vec::with_capacity(cap);
+        for pos in 0..max_pos {
             for f in &inv_freq {
                 let angle = pos as f32 * f;
                 cos.push(angle.cos() * attention_factor);
@@ -276,8 +335,8 @@ impl Slice {
             }
         }
         Ok(RopeTables {
-            cos: Tensor::from_vec(cos, (cfg.max_positions, half), device)?,
-            sin: Tensor::from_vec(sin, (cfg.max_positions, half), device)?,
+            cos: Tensor::from_vec(cos, (max_pos, half), device)?,
+            sin: Tensor::from_vec(sin, (max_pos, half), device)?,
         })
     }
 }
