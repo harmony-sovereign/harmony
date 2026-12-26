@@ -144,7 +144,10 @@ harmony --hf-model Qwen/Qwen2.5-7B-Instruct --listen-addr 0.0.0.0:7777 --layers 
 | `--dns-seed <HOST[:PORT]>` | `HARMONY_DNS_SEEDS` | Empty | Repeatable A/AAAA or `_quic._udp` SRV DNS discovery seeds polled every 5s. |
 | `--lan-discovery` / `--no-lan-discovery` | — | Auto on private/loopback `--listen-addr`; off on public or `--air-gapped` | Controls UDP `:7778` signed LAN discovery beacons. |
 | `--wire-dtype <DTYPE>` | `HARMONY_WIRE_DTYPE` | `f16` | Explicit low-level activation dtype override (`f16`, `bf16`, `int8`, or `f32`; takes precedence over `--wire-quant`). |
-| `--wire-quant <MODE>` | `HARMONY_WIRE_QUANT` | `fp16` | Activation wire quantization policy (`fp16`, `int8`, or `auto`: keeps sub-1ms loopback in `fp16` and promotes `>= 1 ms` or non-loopback hops to per-token symmetric `int8`). Also persisted via `wire_quant` in `~/.harmony/config.toml`. |
+| `--wire-quant <MODE>` | `HARMONY_WIRE_QUANT` | `fp16` | Activation wire quantization policy (`fp16`, `aswt-int8`, `int8`, or `auto`: keeps sub-1ms loopback in `fp16` and promotes `>= 1 ms` or non-loopback hops to per-token symmetric `int8` with automatic `fp16` fallback on legacy peers). Also persisted via `wire_quant` in `~/.harmony/config.toml`. |
+| `--spillover-policy <POLICY>` | `HARMONY_SPILLOVER_POLICY` | `gpu-preferred` | CPU/GPU hot-path placement policy: `gpu-preferred` (excludes CPU-only workers when GPUs cover `[0, total_layers)` and retains them as warm standbys), `allow-cpu-hot-path`, or `gpu-only`. |
+| `--allow-cpu-hot-path` | `HARMONY_ALLOW_CPU_HOT_PATH` | `false` | Shorthand override for `--spillover-policy allow-cpu-hot-path` (testing / explicit mixed CPU+GPU routing). |
+| `--force-pipeline-stages <N>` | `HARMONY_FORCE_PIPELINE_STAGES` | Unset | Caps per-node auto-slice width to `ceil(total_layers / N)` to force an `N`-stage split for testing. |
 | `--kv-quant <MODE>` | — | `auto` | `auto` (~5× TurboQuant on CPU, FP16 on GPU), `turboquant`, or `fp16`. |
 | `--enable-quantization <BOOL>` | — | `true` | Legacy toggle (`false` selects `f32` when `--wire-dtype` is omitted). |
 | `--udp-busy-poll-us <US>` | `HARMONY_UDP_BUSY_POLL_US` | `50` | Linux `SO_BUSY_POLL` microseconds (`0` disables). |
@@ -273,13 +276,15 @@ harmony --rotate-token --export-credentials ./harmony-credentials.env
 
 ### Recipe F — Verified 3-Node Hybrid K3s + Windows Dual-GPU Pipeline (`Qwen/Qwen2.5-Coder-1.5B-Instruct`)
 
-Layer slices use **half-open `[start, end)`** semantics (`--layers START-END`). For a 28-layer model (`Qwen/Qwen2.5-Coder-1.5B-Instruct`), a verified 3-stage mixed CPU + dual-GPU layout is:
+Layer slices use **half-open `[start, end)`** semantics (`--layers START-END`). For a 28-layer model (`Qwen/Qwen2.5-Coder-1.5B-Instruct`), the hardware-aware planner (`--spillover-policy gpu-preferred`, default) automatically places the hot path across the two co-located Windows GPUs under `--layers auto` (`--max-slice-layers` uncapped when omitted) and keeps `optiplex-worker-1` (`harmony-worker-0`, CPU-only) in the warm standby pool:
 
-- **`optiplex-worker-1` (`harmony-worker-0`, Linux CPU RAM):** `0..8` (`--layers 0-8`)
-- **Windows GTX 1660 (GPU VRAM):** `8..20` (`--layers 8-20`)
-- **Windows GTX 1070 (GPU VRAM):** `20..28` (`--layers 20-28`)
+- **Windows GTX 1660 (6 GB VRAM, GPU 0):** `0..12` (`[0, 12)`, or `[0, 13)` depending on free VRAM ratio)
+- **Windows GTX 1070 (8 GB VRAM, GPU 1):** `12..28` (`[12, 28)`, or `[13, 28)`)
+- **`optiplex-worker-1` (`harmony-worker-0`, Linux CPU RAM):** warm standby backup (`0` hot-path steps while GPUs cover `[0, 28)`; automatically spills over for larger models such as `14B+` or 3-laptop low-memory splits)
 
-> **Off-by-one pitfall & gateway role:** Because ranges are half-open `[start, end)`, `8-20` covers layers `8..19` and `20-28` covers `20..27`. Leaving a gap (e.g., `0-8`, `8-20`, `21-28`) leaves layer `20` uncovered and keeps `/readyz` at `503 warming_up`. The `harmony-gateway` (`serve`) pod does **not** host compute layers by default. Note also that CPU RAM spillover on OptiPlex/Lenovo mainly matters when total model weights exceed combined GPU VRAM.
+> **HTTP Gateway Cache & Telemetry Headers:** `/v1/chat/completions` returns `X-Harmony-Cache: HIT|MISS`, `X-Harmony-Cache-Tier: exact|semantic|none`, `X-Harmony-Wire-Quant`, `X-Harmony-Stage-Hops`, and `X-Harmony-Cross-Host-Hops` (plus `Cache-Control: no-cache, no-transform` and `X-Accel-Buffering: no` for SSE). Pass `X-Harmony-Cache-Bypass: 1` (or `Cache-Control: no-cache`) to force a cold pipeline run; see `scripts/verify_harmony.sh`.
+
+> **Off-by-one pitfall & gateway role:** Because ranges are half-open `[start, end)`, `0-12` covers layers `0..11` and `12-28` covers `12..27`. Leaving a gap (e.g., `0-12`, `13-28`) leaves layer `12` uncovered and keeps `/readyz` at `503 warming_up`. The `harmony-gateway` (`serve`) pod does **not** host compute layers by default.
 
 Always pin `--hf-revision 2e1fd397ee46e1388853d2af2c993145b0f1098a` across every node to avoid `revision="main"` warnings and tokenizer/weight drift. On Windows dual-GPU hosts, set `CUDA_DEVICE_ORDER=PCI_BUS_ID` and confirm `CUDA_VISIBLE_DEVICES` indices against `nvidia-smi`, use distinct `--listen-addr` ports and `--data-dir` paths, pass `--no-lan-discovery` when bootstrapping directly, or use `--join "swarm://..."`:
 

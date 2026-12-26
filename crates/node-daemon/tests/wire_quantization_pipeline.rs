@@ -174,3 +174,70 @@ async fn candle_quic_pipeline_parity_and_wire_reduction_across_all_wire_dtypes()
         w.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn candle_quic_aswt_int8_direct_chaining_reports_stage_compute_and_wire_attribution() {
+    let cfg = tiny_cfg();
+    let prompt = synthetic_prompt(16);
+    let target_tokens = 8usize;
+
+    let mut workers = Vec::new();
+    for (start, end) in [(0u16, 4u16), (4, 8)] {
+        let mut wcfg = node_cfg(NodeMode::SwarmNode, Some((start, end)), cfg.n_layers);
+        wcfg.wire_quant_mode = protocol::WireQuantMode::Int8;
+        wcfg.wire_quant_explicit = true;
+        if let Some(seed) = workers.first() {
+            wcfg.bootstrap_peers = vec![pinned(seed)];
+        }
+        let engine: Box<dyn InferenceEngine> =
+            Box::new(CandleSliceBackend::from_tiny_config(cfg.clone(), SEED).expect("tiny"));
+        workers.push(
+            Orchestrator::start_with_engine(wcfg, engine, EngineKind::Candle)
+                .await
+                .expect("start worker"),
+        );
+    }
+
+    let mut ccfg = node_cfg(NodeMode::Client, None, cfg.n_layers);
+    ccfg.wire_quant_mode = protocol::WireQuantMode::Int8;
+    ccfg.wire_quant_explicit = true;
+    ccfg.bootstrap_peers = vec![pinned(&workers[0]), pinned(&workers[1])];
+    let client_node = Orchestrator::start(ccfg).await.expect("start client");
+    let drafter = CandleDrafter::from_tiny_config(cfg.clone(), SEED).expect("drafter");
+
+    let cli = client_node.client_with(|c| {
+        c.wire_quant_mode = protocol::WireQuantMode::Int8;
+        c.wire_quant_explicit = true;
+        c.direct_chaining = true;
+        c.repetition_penalty = 1.0;
+        c.stop_tokens.clear();
+        c.draft_k = 2;
+    });
+    let GenerationTarget::Pipeline(route) = cli
+        .wait_for_target(Duration::from_secs(5))
+        .await
+        .expect("pipeline")
+    else {
+        panic!("expected tensor pipeline");
+    };
+
+    let report = cli
+        .generate_pipeline(
+            &route,
+            SessionId(909),
+            &prompt,
+            target_tokens as u32,
+            &drafter,
+        )
+        .await
+        .expect("generate aswt-int8");
+    assert_eq!(report.tokens.len(), target_tokens);
+    assert_eq!(report.wire_quant_used, "aswt-int8");
+    assert!(report.total_compute_ms > 0.0);
+    assert_eq!(report.stage_metrics.len(), 2);
+
+    client_node.shutdown().await;
+    for w in workers {
+        w.shutdown().await;
+    }
+}

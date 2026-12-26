@@ -736,7 +736,24 @@ impl SwarmClient {
         } else if self.cfg.wire_quant_explicit {
             match self.cfg.wire_quant_mode {
                 protocol::WireQuantMode::Fp16 => Some(WireDType::F16),
-                protocol::WireQuantMode::Int8 => Some(WireDType::Int8PerToken),
+                protocol::WireQuantMode::Int8 => {
+                    let fell_back = route.iter().any(|peer| {
+                        protocol::negotiate_hop_wire_dtype(
+                            self.cfg.wire_quant_mode,
+                            None,
+                            Some(peer),
+                            None,
+                            false,
+                        )
+                        .fell_back_to_fp16
+                    });
+                    if fell_back {
+                        self.net.transport().record_aswt_fp16_fallback();
+                        Some(WireDType::F16)
+                    } else {
+                        Some(WireDType::Int8PerToken)
+                    }
+                }
                 protocol::WireQuantMode::Auto => None,
             }
         } else if route.first().is_some_and(|s| s.token_input) {
