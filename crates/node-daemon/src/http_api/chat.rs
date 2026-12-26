@@ -8,9 +8,10 @@ use super::auth::{
     target_unavailable_response,
 };
 use super::cache::{
-    await_call_result, cached_sse_response, canonical_request_hash, json_completion_response,
-    semantic_scope_hash, spawn_sse_follower, AcquireOutcome, CacheHitKind, CachedCompletion,
-    InFlightCall, SingleflightError, StreamChunkContext,
+    attach_harmony_headers, await_call_result, cached_sse_response, canonical_request_hash,
+    json_completion_response, semantic_scope_hash, spawn_sse_follower, AcquireOutcome,
+    CacheHitKind, CachedCompletion, InFlightCall, SingleflightError, StageTelemetrySummary,
+    StreamChunkContext,
 };
 use super::scheduler::QueueTier;
 use super::tools_json::{
@@ -74,11 +75,75 @@ pub(super) struct ChatCompletionRequest {
     pub(super) max_tokens: Option<u32>,
     pub(super) repetition_penalty: Option<f32>,
     #[serde(default)]
+    pub(super) temperature: Option<f32>,
+    #[serde(default)]
+    pub(super) seed: Option<u64>,
+    #[serde(default)]
+    pub(super) user: Option<String>,
+    #[serde(default)]
+    pub(super) cache_nonce: Option<String>,
+    #[serde(default)]
     pub(super) tools: Option<Vec<OpenAiToolSpec>>,
     #[serde(default)]
     pub(super) tool_choice: Option<Value>,
     #[serde(default)]
     pub(super) response_format: Option<ResponseFormatSpec>,
+}
+
+fn header_is_truthy(headers: &HeaderMap, name: &str) -> bool {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        })
+}
+
+fn cache_control_contains(headers: &HeaderMap, directive: &str) -> bool {
+    headers
+        .get(axum::http::header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| {
+            raw.split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case(directive))
+        })
+}
+
+pub(super) fn should_bypass_response_cache(headers: &HeaderMap) -> bool {
+    header_is_truthy(headers, "x-harmony-cache-bypass")
+        || cache_control_contains(headers, "no-cache")
+        || cache_control_contains(headers, "no-store")
+}
+
+pub(super) fn should_bypass_singleflight(headers: &HeaderMap) -> bool {
+    header_is_truthy(headers, "x-harmony-cache-bypass")
+        || cache_control_contains(headers, "no-store")
+}
+
+pub(super) fn has_no_store_directive(headers: &HeaderMap) -> bool {
+    cache_control_contains(headers, "no-store")
+}
+
+fn log_completion_telemetry(c: &CachedCompletion, cache_hit: CacheHitKind) {
+    tracing::info!(
+        target: "harmony::telemetry",
+        event = "chat_completion_finished",
+        cache = if cache_hit == CacheHitKind::None { "MISS" } else { "HIT" },
+        cache_tier = cache_hit.as_str(),
+        ttft_ms = c.ttft_ms,
+        total_latency_ms = c.total_latency_ms,
+        compute_latency_ms = c.compute_latency_ms,
+        network_latency_ms = c.network_latency_ms,
+        tokens_generated = c.tokens_generated,
+        tokens_per_second = c.tokens_per_second,
+        stage_hops = c.stage_hops,
+        cross_host_hops = c.cross_host_hops,
+        wire_quant = c.wire_quant,
+        wire_bytes = c.wire_bytes,
+    );
 }
 
 #[derive(Debug)]
@@ -216,6 +281,10 @@ pub(super) async fn chat_completions(
         vocab_fingerprint,
         max_tokens,
         repetition_penalty,
+        req.temperature,
+        req.seed,
+        req.user.as_deref(),
+        req.cache_nonce.as_deref(),
         &turns,
         Some(&format_key),
     );
@@ -225,66 +294,77 @@ pub(super) async fn chat_completions(
         vocab_fingerprint,
         max_tokens,
         repetition_penalty,
+        req.temperature,
+        req.seed,
+        req.user.as_deref(),
+        req.cache_nonce.as_deref(),
         &turns,
         Some(&format_key),
     );
 
     let id = completion_id();
     let created = unix_now();
+    let bypass_cache = should_bypass_response_cache(&headers);
+    let bypass_singleflight = should_bypass_singleflight(&headers);
+    let store_in_cache = !has_no_store_directive(&headers);
 
-    // Tier 1: BLAKE3 canonical exact-match LRU cache.
-    if let Some(cached) = state.exact_cache.lock().await.get(&req_hash) {
-        state.record_cache_hit(CacheHitKind::Exact);
-        state.record_active_adapter(cached.active_adapter.as_deref());
-        return if stream {
-            cached_sse_response(model, id, created, cached, CacheHitKind::Exact, queue_tier)
-        } else {
-            json_completion_response(
-                &model,
-                &id,
-                created,
-                &cached,
-                CacheHitKind::Exact,
-                queue_tier,
-            )
-        };
-    }
-
-    // Tier 2: Opt-in TurboQuant QJL semantic similarity cache.
     let mut semantic_query_emb: Option<Vec<f32>> = None;
-    if let Some(threshold) = state.semantic_cache_threshold {
-        let query_text = turns.last().map(|(_, c)| c.clone()).unwrap_or_default();
-        if let Ok(mut embs) = state.embedder.embed(&[query_text]).await {
-            if let Some(emb) = embs.pop() {
-                if let Some(cached) = state
-                    .semantic_cache
-                    .lock()
-                    .await
-                    .search(scope_hash, &emb, threshold)
-                {
-                    state.record_cache_hit(CacheHitKind::Semantic);
-                    state.record_active_adapter(cached.active_adapter.as_deref());
-                    return if stream {
-                        cached_sse_response(
-                            model,
-                            id,
-                            created,
-                            cached,
-                            CacheHitKind::Semantic,
-                            queue_tier,
-                        )
-                    } else {
-                        json_completion_response(
-                            &model,
-                            &id,
-                            created,
-                            &cached,
-                            CacheHitKind::Semantic,
-                            queue_tier,
-                        )
-                    };
+    if !bypass_cache {
+        // Tier 1: BLAKE3 canonical exact-match LRU cache.
+        if let Some(cached) = state.exact_cache.lock().await.get(&req_hash) {
+            state.record_cache_hit(CacheHitKind::Exact);
+            state.record_active_adapter(cached.active_adapter.as_deref());
+            log_completion_telemetry(&cached, CacheHitKind::Exact);
+            return if stream {
+                cached_sse_response(model, id, created, cached, CacheHitKind::Exact, queue_tier)
+            } else {
+                json_completion_response(
+                    &model,
+                    &id,
+                    created,
+                    &cached,
+                    CacheHitKind::Exact,
+                    queue_tier,
+                )
+            };
+        }
+
+        // Tier 2: Opt-in TurboQuant QJL semantic similarity cache.
+        if let Some(threshold) = state.semantic_cache_threshold {
+            let query_text = turns.last().map(|(_, c)| c.clone()).unwrap_or_default();
+            if let Ok(mut embs) = state.embedder.embed(&[query_text]).await {
+                if let Some(emb) = embs.pop() {
+                    if let Some(cached) = state
+                        .semantic_cache
+                        .lock()
+                        .await
+                        .search(scope_hash, &emb, threshold)
+                    {
+                        state.record_cache_hit(CacheHitKind::Semantic);
+                        state.record_active_adapter(cached.active_adapter.as_deref());
+                        log_completion_telemetry(&cached, CacheHitKind::Semantic);
+                        return if stream {
+                            cached_sse_response(
+                                model,
+                                id,
+                                created,
+                                cached,
+                                CacheHitKind::Semantic,
+                                queue_tier,
+                            )
+                        } else {
+                            json_completion_response(
+                                &model,
+                                &id,
+                                created,
+                                &cached,
+                                CacheHitKind::Semantic,
+                                queue_tier,
+                            )
+                        };
+                    }
+                    semantic_query_emb = Some(emb);
                 }
-                semantic_query_emb = Some(emb);
             }
         }
     }
@@ -293,9 +373,13 @@ pub(super) async fn chat_completions(
     state.record_active_adapter(adapter_id.as_deref());
 
     // Tier 3: Singleflight request coalescing for N concurrent identical callers.
-    let (call, is_leader) = match state.singleflight.acquire(req_hash).await {
-        AcquireOutcome::Leader(call) => (call, true),
-        AcquireOutcome::Follower(call) => (call, false),
+    let (call, is_leader, coalesced) = if bypass_singleflight {
+        (InFlightCall::new(), true, false)
+    } else {
+        match state.singleflight.acquire(req_hash).await {
+            AcquireOutcome::Leader(call) => (call, true, true),
+            AcquireOutcome::Follower(call) => (call, false, true),
+        }
     };
     call.add_waiter();
     let waiter = WaiterGuard { call: call.clone() };
@@ -316,6 +400,8 @@ pub(super) async fn chat_completions(
             semantic_query_emb,
             queue_tier,
             resolution,
+            coalesced,
+            store_in_cache,
         );
     }
 
@@ -335,13 +421,39 @@ pub(super) async fn chat_completions(
             _waiter: waiter,
             task: Some(task),
         };
-        return Sse::new(guarded)
+        let (pre_stage_hops, pre_cross_host_hops) = state
+            .pinned_route
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.pinned_route().map(|route| {
+                    let cross = route
+                        .windows(2)
+                        .filter(|pair| {
+                            super::dashboard_metrics::extract_host_ip(&pair[0].listen_addr)
+                                != super::dashboard_metrics::extract_host_ip(&pair[1].listen_addr)
+                        })
+                        .count();
+                    (Some(route.len()), Some(cross))
+                })
+            })
+            .unwrap_or((None, None));
+        let mut resp = Sse::new(guarded)
             .keep_alive(
                 KeepAlive::new()
                     .interval(Duration::from_secs(15))
                     .text("keep-alive"),
             )
             .into_response();
+        attach_harmony_headers(
+            &mut resp,
+            CacheHitKind::None,
+            pre_stage_hops,
+            pre_cross_host_hops,
+            state.client_cfg.wire_quant_mode.canonical_wire_label(),
+            true,
+        );
+        return resp;
     }
 
     let outcome = await_call_result(&call).await;
@@ -547,6 +659,8 @@ fn spawn_singleflight_leader(
     mut semantic_query_emb: Option<Vec<f32>>,
     queue_tier: QueueTier,
     resolution: ToolPromptResolution,
+    coalesced: bool,
+    store_in_cache: bool,
 ) {
     tokio::spawn(async move {
         let cancel_target: Arc<std::sync::Mutex<Option<(GenerationTarget, SessionId)>>> =
@@ -568,37 +682,47 @@ fn spawn_singleflight_leader(
             res = run => {
                 match res {
                     Ok(completion) => {
-                        state
-                            .exact_cache
-                            .lock()
-                            .await
-                            .insert(req_hash, completion.clone());
-                        if state.semantic_cache_threshold.is_some() {
-                            if semantic_query_emb.is_none() {
-                                let q = turns.last().map(|(_, c)| c.clone()).unwrap_or_default();
-                                if let Ok(mut embs) = state.embedder.embed(&[q]).await {
-                                    semantic_query_emb = embs.pop();
+                        state.record_generation_telemetry(&completion);
+                        log_completion_telemetry(&completion, CacheHitKind::None);
+                        if store_in_cache {
+                            state
+                                .exact_cache
+                                .lock()
+                                .await
+                                .insert(req_hash, completion.clone());
+                            if state.semantic_cache_threshold.is_some() {
+                                if semantic_query_emb.is_none() {
+                                    let q = turns.last().map(|(_, c)| c.clone()).unwrap_or_default();
+                                    if let Ok(mut embs) = state.embedder.embed(&[q]).await {
+                                        semantic_query_emb = embs.pop();
+                                    }
+                                }
+                                if let Some(emb) = semantic_query_emb {
+                                    state.semantic_cache.lock().await.insert(
+                                        scope_hash,
+                                        &emb,
+                                        completion.clone(),
+                                    );
                                 }
                             }
-                            if let Some(emb) = semantic_query_emb {
-                                state.semantic_cache.lock().await.insert(
-                                    scope_hash,
-                                    &emb,
-                                    completion.clone(),
-                                );
-                            }
                         }
-                        state.singleflight.finish(&req_hash, &call).await;
+                        if coalesced {
+                            state.singleflight.finish(&req_hash, &call).await;
+                        }
                         call.complete(Ok(completion));
                     }
                     Err(err) => {
-                        state.singleflight.finish(&req_hash, &call).await;
+                        if coalesced {
+                            state.singleflight.finish(&req_hash, &call).await;
+                        }
                         call.complete(Err(err));
                     }
                 }
             }
             _ = call.wait_all_gone() => {
-                state.singleflight.finish(&req_hash, &call).await;
+                if coalesced {
+                    state.singleflight.finish(&req_hash, &call).await;
+                }
                 let maybe_target = cancel_target
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1034,15 +1158,45 @@ async fn execute_swarm_generation_on_target(
         None
     };
 
+    let wire_quant = if report.wire_quant_used.is_empty() {
+        state.client_cfg.wire_quant_mode.canonical_wire_label()
+    } else {
+        report.wire_quant_used
+    };
+    let stages = report
+        .stage_metrics
+        .iter()
+        .map(|s| StageTelemetrySummary {
+            peer_id: s.peer_id.clone(),
+            layer_range: format!("[{}..{})", s.layer_range.start, s.layer_range.end),
+            compute_ms: s.compute_ms,
+            network_rtt_ms: s.network_rtt_ms,
+            forwards: s.forwards,
+            wire_dtype: s.wire_dtype.map(|d| d.as_str().to_string()),
+            wire_bytes: s.wire_bytes,
+            compute_class: match s.compute_class {
+                protocol::ComputeClass::Gpu => "gpu".to_string(),
+                protocol::ComputeClass::Cpu => "cpu".to_string(),
+            },
+            host_ip: s.host_ip.clone(),
+        })
+        .collect();
+
     Ok(CachedCompletion {
         text: trimmed_text,
         prompt_tokens: prompt_tokens.len(),
         tokens_generated,
         ttft_ms: report.ttft.as_secs_f64() * 1000.0,
         total_latency_ms: report.elapsed.as_secs_f64() * 1000.0,
+        compute_latency_ms: report.total_compute_ms,
+        network_latency_ms: report.total_network_ms,
         tokens_per_second: report.tokens_per_sec(),
         acceptance_rate: report.acceptance_rate(),
         stage_hops: report.stages,
+        cross_host_hops: report.cross_host_hops,
+        wire_quant,
+        wire_bytes: report.activation_bytes_wire,
+        stages,
         kv_quant_mode: state.client_cfg.kv_quant.as_str(),
         kv_compression_ratio: kv_stats.compression_ratio(),
         early_exit_layer: report.last_early_exit_layer,

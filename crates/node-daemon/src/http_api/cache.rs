@@ -38,6 +38,20 @@ impl CacheHitKind {
     }
 }
 
+/// Per-stage compute, network transit, and wire quantization summary included in `swarm_telemetry.stages`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StageTelemetrySummary {
+    pub peer_id: String,
+    pub layer_range: String,
+    pub compute_ms: f64,
+    pub network_rtt_ms: f64,
+    pub forwards: u64,
+    pub wire_dtype: Option<String>,
+    pub wire_bytes: u64,
+    pub compute_class: String,
+    pub host_ip: Option<String>,
+}
+
 /// Cached completion payload shared across exact, semantic, and singleflight tiers.
 #[derive(Debug, Clone)]
 pub struct CachedCompletion {
@@ -46,9 +60,15 @@ pub struct CachedCompletion {
     pub tokens_generated: usize,
     pub ttft_ms: f64,
     pub total_latency_ms: f64,
+    pub compute_latency_ms: f64,
+    pub network_latency_ms: f64,
     pub tokens_per_second: f64,
     pub acceptance_rate: f64,
     pub stage_hops: usize,
+    pub cross_host_hops: usize,
+    pub wire_quant: &'static str,
+    pub wire_bytes: u64,
+    pub stages: Vec<StageTelemetrySummary>,
     pub kv_quant_mode: &'static str,
     pub kv_compression_ratio: f64,
     pub early_exit_layer: Option<u16>,
@@ -65,17 +85,22 @@ pub struct SingleflightError {
 }
 
 /// Deterministic BLAKE3 request key over model, adapter, vocab, sampling params, turns, and format/tools.
+#[allow(clippy::too_many_arguments)]
 pub fn canonical_request_hash(
     model: &str,
     adapter: Option<&str>,
     vocab_fingerprint: u64,
     max_tokens: u32,
     repetition_penalty: f32,
+    temperature: Option<f32>,
+    seed: Option<u64>,
+    user: Option<&str>,
+    cache_nonce: Option<&str>,
     turns: &[(String, String)],
     format_key: Option<&str>,
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    h.update(b"harmony-req-v2");
+    h.update(b"harmony-req-v3");
     h.update(&(model.len() as u64).to_le_bytes());
     h.update(model.as_bytes());
     match adapter {
@@ -96,6 +121,37 @@ pub fn canonical_request_hash(
         repetition_penalty
     };
     h.update(&norm_pen.to_bits().to_le_bytes());
+    match temperature {
+        Some(t) => {
+            let norm_t = if t == 0.0 { 0.0f32 } else { t };
+            h.update(&[1]);
+            h.update(&norm_t.to_bits().to_le_bytes());
+        }
+        None => {
+            h.update(&[0]);
+        }
+    }
+    match seed {
+        Some(s) => {
+            h.update(&[1]);
+            h.update(&s.to_le_bytes());
+        }
+        None => {
+            h.update(&[0]);
+        }
+    }
+    for opt_str in [user, cache_nonce] {
+        match opt_str {
+            Some(s) => {
+                h.update(&[1]);
+                h.update(&(s.len() as u64).to_le_bytes());
+                h.update(s.as_bytes());
+            }
+            None => {
+                h.update(&[0]);
+            }
+        }
+    }
     h.update(&(turns.len() as u64).to_le_bytes());
     for (role, content) in turns {
         h.update(&(role.len() as u64).to_le_bytes());
@@ -114,24 +170,33 @@ pub fn canonical_request_hash(
 }
 
 /// Scope hash for semantic caching: matches model, adapter, vocab, sampling params, format/tools, and prior turns.
+#[allow(clippy::too_many_arguments)]
 pub fn semantic_scope_hash(
     model: &str,
     adapter: Option<&str>,
     vocab_fingerprint: u64,
     max_tokens: u32,
     repetition_penalty: f32,
+    temperature: Option<f32>,
+    seed: Option<u64>,
+    user: Option<&str>,
+    cache_nonce: Option<&str>,
     turns: &[(String, String)],
     format_key: Option<&str>,
 ) -> [u8; 32] {
     let prior_len = turns.len().saturating_sub(1);
     let mut h = blake3::Hasher::new();
-    h.update(b"harmony-sem-scope-v2");
+    h.update(b"harmony-sem-scope-v3");
     h.update(&canonical_request_hash(
         model,
         adapter,
         vocab_fingerprint,
         max_tokens,
         repetition_penalty,
+        temperature,
+        seed,
+        user,
+        cache_nonce,
         &turns[..prior_len],
         format_key,
     ));
@@ -300,7 +365,7 @@ pub struct InFlightCall {
 }
 
 impl InFlightCall {
-    fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         let (delta_tx, _) = broadcast::channel(1024);
         let (result_tx, result_rx) = watch::channel(None);
         Arc::new(Self {
@@ -450,6 +515,52 @@ pub(super) struct StreamChunkContext {
     pub(super) queue_tier: QueueTier,
 }
 
+pub(super) fn attach_harmony_headers(
+    resp: &mut Response,
+    cache_hit: CacheHitKind,
+    stage_hops: Option<usize>,
+    cross_host_hops: Option<usize>,
+    wire_quant: &str,
+    is_sse: bool,
+) {
+    let headers = resp.headers_mut();
+    let cache_val = if cache_hit == CacheHitKind::None {
+        axum::http::HeaderValue::from_static("MISS")
+    } else {
+        axum::http::HeaderValue::from_static("HIT")
+    };
+    headers.insert("x-harmony-cache", cache_val);
+    headers.insert(
+        "x-harmony-cache-tier",
+        axum::http::HeaderValue::from_static(cache_hit.as_str()),
+    );
+    if !wire_quant.is_empty() {
+        if let Ok(v) = axum::http::HeaderValue::from_str(wire_quant) {
+            headers.insert("x-harmony-wire-quant", v);
+        }
+    }
+    if let Some(hops) = stage_hops {
+        if let Ok(v) = axum::http::HeaderValue::from_str(&hops.to_string()) {
+            headers.insert("x-harmony-stage-hops", v);
+        }
+    }
+    if let Some(cross) = cross_host_hops {
+        if let Ok(v) = axum::http::HeaderValue::from_str(&cross.to_string()) {
+            headers.insert("x-harmony-cross-host-hops", v);
+        }
+    }
+    if is_sse {
+        headers.insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-cache, no-transform"),
+        );
+        headers.insert(
+            "x-accel-buffering",
+            axum::http::HeaderValue::from_static("no"),
+        );
+    }
+}
+
 pub(super) fn telemetry_json(
     c: &CachedCompletion,
     cache_hit: CacheHitKind,
@@ -458,9 +569,15 @@ pub(super) fn telemetry_json(
     json!({
         "ttft_ms": c.ttft_ms,
         "total_latency_ms": c.total_latency_ms,
+        "compute_latency_ms": c.compute_latency_ms,
+        "network_latency_ms": c.network_latency_ms,
         "tokens_per_second": c.tokens_per_second,
         "acceptance_rate": c.acceptance_rate,
         "stage_hops": c.stage_hops,
+        "cross_host_hops": c.cross_host_hops,
+        "wire_quant": c.wire_quant,
+        "wire_bytes": c.wire_bytes,
+        "stages": c.stages,
         "kv_quant_mode": c.kv_quant_mode,
         "kv_compression_ratio": c.kv_compression_ratio,
         "cache_hit": cache_hit.as_str(),
@@ -497,7 +614,7 @@ pub(super) fn json_completion_response(
             "stop",
         )
     };
-    Json(json!({
+    let mut resp = Json(json!({
         "id": id,
         "object": "chat.completion",
         "created": created,
@@ -510,7 +627,16 @@ pub(super) fn json_completion_response(
         },
         "swarm_telemetry": telemetry_json(c, cache_hit, queue_tier),
     }))
-    .into_response()
+    .into_response();
+    attach_harmony_headers(
+        &mut resp,
+        cache_hit,
+        Some(c.stage_hops),
+        Some(c.cross_host_hops),
+        c.wire_quant,
+        false,
+    );
+    resp
 }
 
 fn push_tool_call_sse_events(
@@ -605,18 +731,32 @@ pub(super) fn cached_sse_response(
             "created": created,
             "model": model,
             "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+            "usage": {
+                "prompt_tokens": c.prompt_tokens,
+                "completion_tokens": c.tokens_generated,
+                "total_tokens": c.prompt_tokens + c.tokens_generated,
+            },
             "swarm_telemetry": telemetry_json(&c, cache_hit, queue_tier),
         })
         .to_string(),
     )));
     events.push(Ok(Event::default().data("[DONE]")));
-    Sse::new(tokio_stream::iter(events))
+    let mut resp = Sse::new(tokio_stream::iter(events))
         .keep_alive(
             KeepAlive::new()
                 .interval(Duration::from_secs(15))
                 .text("keep-alive"),
         )
-        .into_response()
+        .into_response();
+    attach_harmony_headers(
+        &mut resp,
+        cache_hit,
+        Some(c.stage_hops),
+        Some(c.cross_host_hops),
+        c.wire_quant,
+        true,
+    );
+    resp
 }
 
 pub(super) async fn await_call_result(
@@ -729,6 +869,11 @@ pub(super) fn spawn_sse_follower(
                         "created": ctx.created,
                         "model": ctx.model,
                         "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                        "usage": {
+                            "prompt_tokens": c.prompt_tokens,
+                            "completion_tokens": c.tokens_generated,
+                            "total_tokens": c.prompt_tokens + c.tokens_generated,
+                        },
                         "swarm_telemetry": telemetry_json(&c, CacheHitKind::None, ctx.queue_tier),
                     })
                     .to_string(),

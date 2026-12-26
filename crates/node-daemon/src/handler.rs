@@ -287,11 +287,12 @@ impl NodeHandler {
         };
         let target_cap = net.registry().capability_of(target_peer);
         let local_addr = net.local_addr().ok();
-        let is_same_host = net.transport().is_peer_loopback(target_peer)
-            || target_cap
-                .as_ref()
-                .is_some_and(|cap| same_host_ip(local_addr, &cap.listen_addr));
         let wan_rtt = net.effective_wan_rtt_ms(target_peer);
+        let is_same_host = wan_rtt <= 0.0
+            && (net.transport().is_peer_loopback(target_peer)
+                || target_cap
+                    .as_ref()
+                    .is_some_and(|cap| same_host_ip(local_addr, &cap.listen_addr)));
         let peer_rtt_ms = if wan_rtt > 0.0 {
             Some(wan_rtt)
         } else {
@@ -930,7 +931,7 @@ impl NodeHandler {
             DataType::Fp32 => Some(WireDType::F32),
             DataType::Fp16 => Some(WireDType::F16),
             DataType::Bf16 => Some(WireDType::Bf16),
-            DataType::Int8PerToken => Some(WireDType::Int8PerToken),
+            DataType::Int8 { .. } | DataType::Int8PerToken => Some(WireDType::Int8PerToken),
             _ => None,
         };
         if remaining_hops.is_empty() {

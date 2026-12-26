@@ -398,6 +398,10 @@ async fn chat_completion_increments_request_and_verified_token_counters() {
         stream: Some(false),
         max_tokens: Some(8),
         repetition_penalty: None,
+        temperature: None,
+        seed: None,
+        user: None,
+        cache_nonce: None,
         tools: None,
         tool_choice: None,
         response_format: None,
@@ -606,6 +610,10 @@ async fn models_and_chat_completions_merge_peer_advertised_models() {
         stream: Some(false),
         max_tokens: Some(4),
         repetition_penalty: None,
+        temperature: None,
+        seed: None,
+        user: None,
+        cache_nonce: None,
         tools: None,
         tool_choice: None,
         response_format: None,
@@ -758,6 +766,10 @@ async fn test_chatml_im_end_halts_and_default_repetition_penalty_is_1_1() {
         stream: Some(false),
         max_tokens: Some(8),
         repetition_penalty: None,
+        temperature: None,
+        seed: None,
+        user: None,
+        cache_nonce: None,
         tools: None,
         tool_choice: None,
         response_format: None,
@@ -1897,6 +1909,56 @@ fn extract_host_ip_normalizes_wildcard_and_loopback_addresses() {
     assert_eq!(extract_host_ip("10.0.0.10:7777"), "10.0.0.10");
     assert_eq!(extract_host_ip("[2001:db8::1]:7777"), "2001:db8::1");
     assert_eq!(extract_host_ip(""), "unknown");
+}
+
+#[tokio::test]
+async fn prometheus_metrics_expose_stage_compute_network_cross_host_hops_and_aswt_fallbacks() {
+    use axum::body::to_bytes;
+    use axum::extract::State;
+
+    let forwards = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let state =
+        test_state_with_counting_engine(forwards, Duration::from_millis(5), 256, None).await;
+    state.net.transport().record_aswt_fp16_fallback();
+
+    let req = ChatCompletionRequest {
+        model: Some("swarm-auto".to_string()),
+        messages: vec![ChatMessage::text("user", "prometheus stage metrics")],
+        stream: Some(false),
+        max_tokens: Some(4),
+        repetition_penalty: None,
+        temperature: None,
+        seed: None,
+        user: None,
+        cache_nonce: None,
+        tools: None,
+        tool_choice: None,
+        response_format: None,
+    };
+    let chat_resp = chat_completions(State(state.clone()), None, HeaderMap::new(), Json(req)).await;
+    assert_eq!(chat_resp.status(), StatusCode::OK);
+
+    let m_uri: axum::http::Uri = "/metrics?format=prom".parse().unwrap();
+    let m_resp = metrics(State(state.clone()), None, m_uri, HeaderMap::new()).await;
+    assert_eq!(m_resp.status(), StatusCode::OK);
+    let prom_bytes = to_bytes(m_resp.into_body(), 1024 * 1024).await.unwrap();
+    let prom = String::from_utf8_lossy(&prom_bytes);
+
+    assert!(
+        prom.contains("harmony_stage_compute_seconds_total"),
+        "{prom}"
+    );
+    assert!(
+        prom.contains("harmony_stage_network_rtt_seconds_total"),
+        "{prom}"
+    );
+    assert!(prom.contains("harmony_pipeline_cross_host_hops"), "{prom}");
+    assert!(
+        prom.contains("harmony_aswt_fp16_fallbacks_total 1"),
+        "{prom}"
+    );
+
+    state.net.shutdown().await;
 }
 
 #[tokio::test]

@@ -876,6 +876,58 @@ pub(super) async fn metrics(
         "harmony_aswt_frames_fp16_total {}\n",
         wire_snap.frames_fp16
     ));
+    out.push_str(
+        "# HELP harmony_aswt_fp16_fallbacks_total Outbound ASWT hops that fell back to Fp16 due to peer capability downgrade.\n",
+    );
+    out.push_str("# TYPE harmony_aswt_fp16_fallbacks_total counter\n");
+    out.push_str(&format!(
+        "harmony_aswt_fp16_fallbacks_total {}\n",
+        wire_snap.fp16_fallbacks
+    ));
+
+    let mut stage_totals: std::collections::BTreeMap<(String, String), (f64, f64)> = state
+        .stage_telemetry_totals
+        .lock()
+        .map(|g| g.iter().map(|(k, v)| (k.clone(), *v)).collect())
+        .unwrap_or_default();
+    for stage in &stages {
+        let lr = format!("[{}..{})", stage.layer_range.start, stage.layer_range.end);
+        stage_totals
+            .entry((stage.peer_id.clone(), lr))
+            .or_insert((0.0, 0.0));
+    }
+    out.push_str(
+        "# HELP harmony_stage_compute_seconds_total Cumulative stage compute latency in seconds.\n",
+    );
+    out.push_str("# TYPE harmony_stage_compute_seconds_total counter\n");
+    for ((peer_id, lr), (compute_secs, _)) in &stage_totals {
+        out.push_str(&format!(
+            "harmony_stage_compute_seconds_total{{peer_id=\"{}\",layer_range=\"{}\"}} {:.6}\n",
+            prometheus_escape(peer_id),
+            prometheus_escape(lr),
+            compute_secs
+        ));
+    }
+    out.push_str(
+        "# HELP harmony_stage_network_rtt_seconds_total Cumulative stage network transit RTT in seconds.\n",
+    );
+    out.push_str("# TYPE harmony_stage_network_rtt_seconds_total counter\n");
+    for ((peer_id, lr), (_, net_secs)) in &stage_totals {
+        out.push_str(&format!(
+            "harmony_stage_network_rtt_seconds_total{{peer_id=\"{}\",layer_range=\"{}\"}} {:.6}\n",
+            prometheus_escape(peer_id),
+            prometheus_escape(lr),
+            net_secs
+        ));
+    }
+    let cross_host_hops = state.last_cross_host_hops.load(Ordering::Relaxed);
+    out.push_str(
+        "# HELP harmony_pipeline_cross_host_hops Cross-host worker transitions in the latest completed pipeline run.\n",
+    );
+    out.push_str("# TYPE harmony_pipeline_cross_host_hops gauge\n");
+    out.push_str(&format!(
+        "harmony_pipeline_cross_host_hops {cross_host_hops}\n"
+    ));
 
     (
         [(

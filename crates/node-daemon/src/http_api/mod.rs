@@ -58,6 +58,8 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use zeroize::Zeroizing;
 
+type StageTelemetryTotals = std::collections::HashMap<(String, String), (f64, f64)>;
+
 /// Shared gateway runtime state backing the Axum router.
 #[derive(Clone)]
 pub struct HttpApiState {
@@ -109,6 +111,8 @@ pub struct HttpApiState {
     last_rag_route_peers: Arc<std::sync::Mutex<Vec<String>>>,
     last_cache_hit: Arc<std::sync::Mutex<CacheHitKind>>,
     last_queue_tier: Arc<std::sync::Mutex<QueueTier>>,
+    stage_telemetry_totals: Arc<std::sync::Mutex<StageTelemetryTotals>>,
+    last_cross_host_hops: Arc<AtomicU64>,
     queue_requests_contributor: Arc<AtomicU64>,
     queue_requests_consumer: Arc<AtomicU64>,
     next_draft_id: Arc<AtomicU64>,
@@ -302,6 +306,10 @@ impl HttpApiState {
             last_rag_route_peers: Arc::new(std::sync::Mutex::new(Vec::new())),
             last_cache_hit: Arc::new(std::sync::Mutex::new(CacheHitKind::None)),
             last_queue_tier: Arc::new(std::sync::Mutex::new(QueueTier::Consumer)),
+            stage_telemetry_totals: Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            last_cross_host_hops: Arc::new(AtomicU64::new(0)),
             queue_requests_contributor: Arc::new(AtomicU64::new(0)),
             queue_requests_consumer: Arc::new(AtomicU64::new(0)),
             next_draft_id: Arc::new(AtomicU64::new(1)),
@@ -568,6 +576,20 @@ impl HttpApiState {
         }
         if let Ok(mut slot) = self.last_queue_tier.lock() {
             *slot = tier;
+        }
+    }
+
+    pub(super) fn record_generation_telemetry(&self, completion: &cache::CachedCompletion) {
+        self.last_cross_host_hops
+            .store(completion.cross_host_hops as u64, Ordering::Relaxed);
+        if let Ok(mut totals) = self.stage_telemetry_totals.lock() {
+            for stage in &completion.stages {
+                let entry = totals
+                    .entry((stage.peer_id.clone(), stage.layer_range.clone()))
+                    .or_insert((0.0, 0.0));
+                entry.0 += (stage.compute_ms / 1000.0).max(0.0);
+                entry.1 += (stage.network_rtt_ms / 1000.0).max(0.0);
+            }
         }
     }
 
