@@ -17,7 +17,8 @@ pub mod speculative;
 pub use audit::{compare_activations, AuditComparison, DEFAULT_COSINE_TOLERANCE};
 pub use kv_compass::{select_stage_zero_replica, KvCompassSelection, StageZeroReplica};
 pub use path_solver::{
-    queue_aware_replica_score_ms, solve_min_latency_pipeline, CandidateStageNode, JitterEstimator,
+    queue_aware_replica_score_ms, solve_min_latency_pipeline,
+    solve_min_latency_pipeline_with_policy, CandidateStageNode, JitterEstimator, PathSolverPolicy,
     SolvedRoute, DEFAULT_MS_PER_TOKEN,
 };
 pub use pd_scheduler::{plan_pd_disaggregation, PdCandidatePeer, PdDisaggPlan};

@@ -137,6 +137,16 @@ pub fn build_child_command_spec(
     let gpu_idx = assignment.gpu.pci_ordinal;
     let data_dir = base_data_dir.join(format!("gpu-{gpu_idx}"));
 
+    let child_max_slice = if config.max_slice_layers_explicit {
+        config.max_slice_layers
+    } else {
+        assignment
+            .assigned_layers
+            .map_or(config.max_slice_layers, |r| {
+                (r.end - r.start).max(config.max_slice_layers)
+            })
+    };
+
     let mut args = vec![
         "--supervisor-child".to_string(),
         "--data-dir".to_string(),
@@ -148,10 +158,29 @@ pub fn build_child_command_spec(
         "--mtu-upper-bound".to_string(),
         config.mtu_upper_bound.to_string(),
         "--max-slice-layers".to_string(),
-        config.max_slice_layers.to_string(),
+        child_max_slice.to_string(),
         "--layer-mem-mb".to_string(),
         config.layer_mem_mb.to_string(),
+        "--kv-quant".to_string(),
+        config.kv_quant.as_str().to_string(),
     ];
+
+    if config.wire_quant_explicit {
+        args.push("--wire-quant".to_string());
+        args.push(config.wire_quant_mode.canonical_wire_label().to_string());
+    }
+    if config.wire_dtype_explicit {
+        args.push("--wire-dtype".to_string());
+        args.push(config.wire_dtype.as_str().to_string());
+    }
+    for seed in &config.dns_seed {
+        args.push("--dns-seed".to_string());
+        args.push(seed.clone());
+    }
+    if let Some(path) = &config.allowed_peers_file {
+        args.push("--allowed-peers-file".to_string());
+        args.push(path.display().to_string());
+    }
 
     if let Some(range) = assignment.assigned_layers {
         args.push("--layers".to_string());

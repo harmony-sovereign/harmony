@@ -157,6 +157,27 @@ impl CandleConfig {
     pub fn estimated_layer_mb(&self) -> u32 {
         (self.layer_params() * 4).div_ceil(1024 * 1024) as u32
     }
+
+    /// Memory one layer needs in FP16 plus default KV-cache headroom (2048 tokens),
+    /// in MB (rounded up), for multi-GPU VRAM-weighted layer partitioning.
+    pub fn estimated_fp16_layer_mb(&self) -> u32 {
+        let weight_bytes = self.layer_params().saturating_mul(2);
+        let kv_tokens = self.max_positions.min(2048);
+        let kv_bytes = kv_tokens
+            .saturating_mul(2)
+            .saturating_mul(self.n_kv_heads)
+            .saturating_mul(self.head_dim)
+            .saturating_mul(2);
+        weight_bytes.saturating_add(kv_bytes).div_ceil(1024 * 1024) as u32
+    }
+
+    /// Extra FP16 memory reserved on Stage 0 for `embed_tokens` / `lm_head`, in MB.
+    pub fn estimated_stage0_extra_fp16_mb(&self) -> u32 {
+        self.vocab_size
+            .saturating_mul(self.hidden_size)
+            .saturating_mul(2)
+            .div_ceil(1024 * 1024) as u32
+    }
     /// Parse a HuggingFace `config.json` (`llama`, `mistral` or `qwen2`).
     pub fn from_hf_json(text: &str) -> CResult<Self> {
         let v: serde_json::Value = serde_json::from_str(text)

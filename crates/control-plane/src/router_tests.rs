@@ -224,3 +224,143 @@ fn test_pipeline_router_incomplete_coverage() {
 
     assert!(result.is_err(), "should fail with incomplete coverage");
 }
+
+#[test]
+fn gpu_preferred_retains_cpu_worker_in_stage_backups_and_promotes_on_gpu_failure() {
+    let mut cpu_standby = peer("harmony-worker-0", 0, 12);
+    cpu_standby.available_vram_mb = 0;
+    cpu_standby.rtt_bucket_ms = 1;
+    cpu_standby.listen_addr = "192.168.0.50:7777".into();
+
+    let mut gpu0 = peer("gpu-1660", 0, 12);
+    gpu0.available_vram_mb = 6144;
+    gpu0.rtt_bucket_ms = 3;
+    gpu0.listen_addr = "192.168.0.179:7777".into();
+
+    let mut gpu1 = peer("gpu-1070", 12, 28);
+    gpu1.available_vram_mb = 8192;
+    gpu1.rtt_bucket_ms = 3;
+    gpu1.listen_addr = "192.168.0.179:7778".into();
+
+    let router = PipelineRouter::new(vec![cpu_standby.clone(), gpu0, gpu1.clone()]);
+    let stages = router
+        .select_pipeline_with_backups_and_policy(28, protocol::SpilloverPolicy::GpuPreferred)
+        .expect("GPU hot path with CPU standby");
+
+    assert_eq!(stages.len(), 2);
+    assert_eq!(stages[0].primary.peer_id, "gpu-1660");
+    assert_eq!(stages[1].primary.peer_id, "gpu-1070");
+    assert_eq!(
+        stages[0]
+            .backups
+            .iter()
+            .map(|p| p.peer_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["harmony-worker-0"]
+    );
+
+    // Simulate gpu-1660 failure: CPU standby is promoted automatically.
+    let failover_router = PipelineRouter::new(vec![cpu_standby, gpu1]);
+    let failover = failover_router
+        .select_pipeline_with_policy(28, protocol::SpilloverPolicy::GpuPreferred)
+        .expect("CPU standby should promote when GPU fails");
+    assert_eq!(failover[0].peer_id, "harmony-worker-0");
+    assert_eq!(failover[1].peer_id, "gpu-1070");
+}
+
+#[test]
+fn router_gpu_only_rejects_cpu_spillover_and_colocated_gpus_beat_cross_host() {
+    let mut gpu0 = peer("gpu-host-a-0", 0, 12);
+    gpu0.available_vram_mb = 6144;
+    gpu0.rtt_bucket_ms = 2;
+    gpu0.listen_addr = "192.168.0.179:7777".into();
+
+    let mut gpu1_same_host = peer("gpu-host-a-1", 12, 28);
+    gpu1_same_host.available_vram_mb = 8192;
+    gpu1_same_host.rtt_bucket_ms = 4;
+    gpu1_same_host.listen_addr = "192.168.0.179:7778".into();
+
+    let mut gpu1_other_host = peer("gpu-host-b-1", 12, 28);
+    gpu1_other_host.available_vram_mb = 8192;
+    gpu1_other_host.rtt_bucket_ms = 1;
+    gpu1_other_host.listen_addr = "192.168.0.180:7778".into();
+
+    let router = PipelineRouter::new(vec![gpu0.clone(), gpu1_same_host, gpu1_other_host]);
+    let route = router
+        .select_pipeline_with_policy(28, protocol::SpilloverPolicy::GpuOnly)
+        .expect("GPU-only co-located route");
+    assert_eq!(
+        route.iter().map(|p| p.peer_id.as_str()).collect::<Vec<_>>(),
+        vec!["gpu-host-a-0", "gpu-host-a-1"]
+    );
+
+    let cpu_tail = peer("cpu-tail", 12, 28);
+    let partial_router = PipelineRouter::new(vec![gpu0, cpu_tail]);
+    assert!(partial_router
+        .select_pipeline_with_policy(28, protocol::SpilloverPolicy::GpuOnly)
+        .is_err());
+}
+
+#[test]
+fn router_covers_greedy_overlap_allow_cpu_ipv6_and_zero_layers() {
+    // total_layers == 0 returns error
+    let empty_router = PipelineRouter::new(vec![]);
+    assert!(empty_router.select_pipeline(0).is_err());
+
+    // Non-aligned overlapping slices trigger greedy fallback
+    let mut g0 = peer("overlap-gpu0", 0, 16);
+    g0.available_vram_mb = 6144;
+    g0.listen_addr = "bad-addr".into();
+    let mut g1 = peer("overlap-gpu1", 8, 28);
+    g1.available_vram_mb = 8192;
+    g1.listen_addr = "10.0.0.1:7777".into();
+
+    let overlap_router = PipelineRouter::new(vec![g0.clone(), g1]);
+    let greedy = overlap_router
+        .select_pipeline_with_policy(28, protocol::SpilloverPolicy::AllowCpuHotPath)
+        .expect("greedy overlap fallback");
+    assert_eq!(greedy.len(), 2);
+
+    // IPv6 same-host and cross-subnet + AllowCpuHotPath + add_standby_for_layer
+    let mut v6_0 = peer("v6-0", 0, 14);
+    v6_0.available_vram_mb = 4096;
+    v6_0.listen_addr = "[2001:db8::1]:7777".into();
+    let mut v6_1_same = peer("v6-1-same", 14, 28);
+    v6_1_same.available_vram_mb = 4096;
+    v6_1_same.listen_addr = "[2001:db8::1]:7778".into();
+    let mut v6_1_wan = peer("v6-1-wan", 14, 28);
+    v6_1_wan.available_vram_mb = 4096;
+    v6_1_wan.listen_addr = "10.99.0.1:7777".into();
+    let mut gpu_bkp1 = peer("gpu-bkp-1", 14, 28);
+    gpu_bkp1.available_vram_mb = 4096;
+    gpu_bkp1.rtt_bucket_ms = 20;
+    let mut cpu_backup = peer("cpu-bkp", 14, 28);
+    cpu_backup.available_vram_mb = 0;
+
+    let v6_router = PipelineRouter::new(vec![v6_0, v6_1_same, v6_1_wan, gpu_bkp1, cpu_backup]);
+    let stages = v6_router
+        .select_pipeline_with_backups_and_policy(28, protocol::SpilloverPolicy::GpuOnly)
+        .expect("GpuOnly IPv6 route");
+    assert_eq!(stages[1].primary.peer_id, "v6-1-same");
+    // Under GpuOnly, CPU backup is excluded from StageAssignment::backups
+    assert!(stages[1]
+        .backups
+        .iter()
+        .all(|b| b.compute_class() == protocol::ComputeClass::Gpu));
+    assert!(!format!("{:?}", stages[1].clone()).is_empty());
+    assert!(v6_router.add_standby_for_layer(5).is_some());
+
+    // IPv4 cross-subnet hop + invalid second listen_addr
+    let mut v4_a = peer("v4-a", 0, 14);
+    v4_a.available_vram_mb = 4096;
+    v4_a.listen_addr = "10.1.0.1:7777".into();
+    let mut v4_b = peer("v4-b", 14, 28);
+    v4_b.available_vram_mb = 4096;
+    v4_b.listen_addr = "10.2.0.1:7777".into();
+    let mut v4_bad = peer("v4-bad", 14, 28);
+    v4_bad.available_vram_mb = 4096;
+    v4_bad.rtt_bucket_ms = 50;
+    v4_bad.listen_addr = "not-an-addr".into();
+    let v4_router = PipelineRouter::new(vec![v4_a, v4_b, v4_bad]);
+    assert_eq!(v4_router.select_pipeline(28).unwrap().len(), 2);
+}

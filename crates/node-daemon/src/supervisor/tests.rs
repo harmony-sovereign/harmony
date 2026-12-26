@@ -163,6 +163,7 @@ fn test_partition_explicit_span_8_to_28_across_6gb_1660_and_8gb_1070_with_wddm_h
         requested_range: Some(LayerRange { start: 8, end: 28 }),
         layer_mem_mb: Some(128),
         max_slice_layers: None,
+        ..MultiGpuPartitionInput::default()
     })
     .expect("8..28 fits");
     assert_eq!(assignments.len(), 2);
@@ -186,6 +187,7 @@ fn test_partition_respects_max_slice_layers_cap() {
         requested_range: Some(LayerRange { start: 0, end: 20 }),
         layer_mem_mb: None,
         max_slice_layers: Some(10),
+        ..MultiGpuPartitionInput::default()
     })
     .expect("0..20 fits with max_slice_layers=10");
     assert_eq!(assignments.len(), 2);
@@ -215,6 +217,7 @@ fn test_partition_drops_gpu_with_insufficient_usable_vram_for_one_layer() {
         requested_range: Some(LayerRange { start: 0, end: 10 }),
         layer_mem_mb: Some(128),
         max_slice_layers: None,
+        ..MultiGpuPartitionInput::default()
     })
     .expect("0..10 fits on gpu 1");
     assert_eq!(assignments.len(), 1);
@@ -236,6 +239,7 @@ fn test_partition_auto_layers_computes_per_gpu_vram_pledge_and_sequential_stagge
         requested_range: None,
         layer_mem_mb: None,
         max_slice_layers: None,
+        ..MultiGpuPartitionInput::default()
     })
     .expect("auto layers always succeeds when >= 1 gpu has usable VRAM");
     assert_eq!(assignments.len(), 2);
@@ -316,6 +320,7 @@ fn test_build_child_command_isolates_data_dir_shares_hf_cache_and_sets_pci_bus_i
         requested_range: Some(LayerRange { start: 8, end: 28 }),
         layer_mem_mb: Some(128),
         max_slice_layers: None,
+        ..MultiGpuPartitionInput::default()
     })
     .expect("8..28 fits");
     let cfg = Config {
@@ -579,6 +584,7 @@ fn test_build_child_command_passes_cluster_secret_via_env_not_argv() {
         requested_range: Some(LayerRange { start: 8, end: 28 }),
         layer_mem_mb: Some(128),
         max_slice_layers: None,
+        ..MultiGpuPartitionInput::default()
     })
     .unwrap();
     let cfg = Config {
@@ -643,6 +649,7 @@ fn test_partition_explicit_span_errors_loudly_when_max_slice_layers_insufficient
         requested_range: Some(LayerRange { start: 8, end: 28 }),
         layer_mem_mb: Some(512),
         max_slice_layers: Some(8),
+        ..MultiGpuPartitionInput::default()
     })
     .expect_err("must reject 8..28 when max_slice_layers=8 only allows 15 layers");
     let msg = err.to_string();
@@ -658,6 +665,7 @@ fn test_partition_explicit_span_errors_loudly_when_max_slice_layers_insufficient
             requested_range: Some(LayerRange { start: 8, end: 28 }),
             layer_mem_mb: Some(512),
             max_slice_layers: Some(cap),
+            ..MultiGpuPartitionInput::default()
         })
         .expect("full 8..28 must fit with cap >= 13");
         assert_eq!(assignments.len(), 2);
@@ -703,6 +711,7 @@ fn test_partition_redistributes_remaining_layers_when_one_gpu_hits_cap() {
         requested_range: Some(LayerRange { start: 0, end: 19 }),
         layer_mem_mb: Some(512),
         max_slice_layers: Some(12),
+        ..MultiGpuPartitionInput::default()
     })
     .expect("0..19 should redistribute remaining layers across both GPUs");
     assert_eq!(assignments.len(), 2);
@@ -713,5 +722,354 @@ fn test_partition_redistributes_remaining_layers_when_one_gpu_hits_cap() {
     assert_eq!(
         assignments[1].assigned_layers,
         Some(LayerRange { start: 7, end: 19 })
+    );
+}
+
+#[test]
+fn auto_multi_gpu_partition_does_not_fail_on_default_8_max_slice_layers_when_not_explicit() {
+    use super::partitioner::{plan_multi_gpu_slices, MultiGpuPartitionInput};
+    use super::process::build_child_command_spec;
+    use crate::cli::{Config, NodeMode};
+    use std::path::PathBuf;
+
+    let gpus = parse_extended_nvidia_smi(sample_dual_gpus_stdout());
+    let cfg = Config {
+        mode: NodeMode::SwarmNode,
+        max_slice_layers: 8,
+        max_slice_layers_explicit: false,
+        ..Config::default()
+    };
+    let max_slice = cfg
+        .max_slice_layers_explicit
+        .then_some(cfg.max_slice_layers);
+    let assignments = plan_multi_gpu_slices(&MultiGpuPartitionInput {
+        gpus,
+        headroom_mb: 768,
+        requested_range: None,
+        layer_mem_mb: Some(92),
+        max_slice_layers: max_slice,
+        inferred_total_layers: Some(28),
+        stage0_overhead_mb: 446,
+        standalone_or_full_model_fit: true,
+    })
+    .expect("default max_slice_layers=8 must not block 28-layer 2-GPU partition");
+
+    assert_eq!(assignments.len(), 2);
+    let l0 = assignments[0].assigned_layers.expect("gpu 0 layers");
+    let l1 = assignments[1].assigned_layers.expect("gpu 1 layers");
+    assert_eq!(l0.start, 0);
+    assert_eq!(l0.end, l1.start);
+    assert_eq!(l1.end, 28);
+    assert!(l1.end - l1.start > 8);
+
+    let spec1 = build_child_command_spec(
+        &cfg,
+        &assignments[1],
+        "0.0.0.0:7778".parse().unwrap(),
+        PathBuf::from("/tmp/harmony-state").as_path(),
+        true,
+    );
+    let max_slice_idx = spec1
+        .args
+        .iter()
+        .position(|a| a == "--max-slice-layers")
+        .expect("--max-slice-layers present");
+    let child_cap: u16 = spec1.args[max_slice_idx + 1].parse().unwrap();
+    assert!(
+        child_cap >= l1.end - l1.start,
+        "child --max-slice-layers ({child_cap}) must be >= assigned slice len ({})",
+        l1.end - l1.start
+    );
+}
+
+#[test]
+fn build_child_command_spec_forwards_wire_quant_aswt_int8_and_allowed_peers_file() {
+    use super::partitioner::{plan_multi_gpu_slices, MultiGpuPartitionInput};
+    use super::process::build_child_command_spec;
+    use crate::cli::{Config, NodeMode};
+    use protocol::{KvQuantMode, LayerRange, WireDType, WireQuantMode};
+    use std::path::PathBuf;
+
+    let gpus = parse_extended_nvidia_smi(sample_dual_gpus_stdout());
+    let assignments = plan_multi_gpu_slices(&MultiGpuPartitionInput {
+        gpus,
+        headroom_mb: 768,
+        requested_range: Some(LayerRange { start: 0, end: 28 }),
+        layer_mem_mb: Some(92),
+        max_slice_layers: None,
+        inferred_total_layers: Some(28),
+        stage0_overhead_mb: 0,
+        standalone_or_full_model_fit: true,
+    })
+    .unwrap();
+
+    let cfg = Config {
+        mode: NodeMode::SwarmNode,
+        wire_quant_mode: WireQuantMode::Int8,
+        wire_quant_explicit: true,
+        wire_dtype: WireDType::Int8PerToken,
+        wire_dtype_explicit: true,
+        kv_quant: KvQuantMode::TurboQuant,
+        dns_seed: vec!["_harmony._udp.lan".into()],
+        allowed_peers_file: Some(PathBuf::from("/etc/harmony/allowed-peers.txt")),
+        max_slice_layers: 10,
+        max_slice_layers_explicit: true,
+        ..Config::default()
+    };
+
+    let spec = build_child_command_spec(
+        &cfg,
+        &assignments[0],
+        "0.0.0.0:7777".parse().unwrap(),
+        PathBuf::from("/tmp/harmony-state").as_path(),
+        false,
+    );
+
+    assert!(spec
+        .args
+        .windows(2)
+        .any(|w| w == ["--wire-quant", "aswt-int8"]));
+    assert!(spec.args.windows(2).any(|w| w == ["--wire-dtype", "int8"]));
+    assert!(spec
+        .args
+        .windows(2)
+        .any(|w| w == ["--kv-quant", "turboquant"]));
+    assert!(spec
+        .args
+        .windows(2)
+        .any(|w| w == ["--dns-seed", "_harmony._udp.lan"]));
+    assert!(spec
+        .args
+        .windows(2)
+        .any(|w| w == ["--allowed-peers-file", "/etc/harmony/allowed-peers.txt"]));
+}
+
+#[test]
+fn qwen_1_5b_28_layers_partitions_across_gtx_1660_6gb_and_gtx_1070_8gb_into_0_12_and_12_28() {
+    use super::partitioner::{plan_multi_gpu_slices, MultiGpuPartitionInput};
+    use protocol::LayerRange;
+
+    let gpus = vec![
+        DiscoveredGpu {
+            pci_ordinal: 0,
+            nvidia_smi_index: 0,
+            pci_bus_id: "00000000:01:00.0".into(),
+            uuid: "GPU-1660".into(),
+            name: "NVIDIA GeForce GTX 1660".into(),
+            vram_total_mb: 6144,
+            vram_free_mb: 6144, // 6144 - 768 = 5376 MB usable
+            compute_cap: 75,
+        },
+        DiscoveredGpu {
+            pci_ordinal: 1,
+            nvidia_smi_index: 1,
+            pci_bus_id: "00000000:02:00.0".into(),
+            uuid: "GPU-1070".into(),
+            name: "NVIDIA GeForce GTX 1070".into(),
+            vram_total_mb: 8192,
+            vram_free_mb: 8192, // 8192 - 768 = 7424 MB usable
+            compute_cap: 61,
+        },
+    ];
+
+    let assignments = plan_multi_gpu_slices(&MultiGpuPartitionInput {
+        gpus,
+        headroom_mb: 768,
+        requested_range: None,
+        layer_mem_mb: Some(92),
+        max_slice_layers: None,
+        inferred_total_layers: Some(28),
+        stage0_overhead_mb: 0,
+        standalone_or_full_model_fit: true,
+    })
+    .expect("28-layer Qwen2.5-Coder-1.5B must auto-partition across 2 GPUs");
+
+    assert_eq!(assignments.len(), 2);
+    assert_eq!(
+        assignments[0].assigned_layers,
+        Some(LayerRange { start: 0, end: 12 })
+    );
+    assert_eq!(
+        assignments[1].assigned_layers,
+        Some(LayerRange { start: 12, end: 28 })
+    );
+    assert!(!assignments[0].sequential_stagger);
+    assert!(!assignments[1].sequential_stagger);
+}
+
+#[test]
+fn partitioner_handles_full_model_overflow_fallback_and_vram_errors() {
+    use super::partitioner::{plan_multi_gpu_slices, MultiGpuPartitionInput};
+    use protocol::LayerRange;
+
+    let gpus = parse_extended_nvidia_smi(sample_dual_gpus_stdout());
+
+    // 1. 80-layer model exceeds 2x GPU VRAM -> falls back to swarm auto-assignment (None, stagger=true).
+    let overflow = plan_multi_gpu_slices(&MultiGpuPartitionInput {
+        gpus: gpus.clone(),
+        headroom_mb: 768,
+        requested_range: None,
+        layer_mem_mb: Some(256),
+        max_slice_layers: None,
+        inferred_total_layers: Some(80),
+        stage0_overhead_mb: 446,
+        standalone_or_full_model_fit: true,
+    })
+    .expect("overflow in auto mode should fall back to swarm assignment");
+    assert_eq!(overflow.len(), 2);
+    assert!(overflow.iter().all(|a| a.assigned_layers.is_none()));
+    assert!(overflow.iter().all(|a| a.sequential_stagger));
+
+    // 2. Explicit range exceeding VRAM returns actionable error.
+    let err = plan_multi_gpu_slices(&MultiGpuPartitionInput {
+        gpus: gpus.clone(),
+        headroom_mb: 768,
+        requested_range: Some(LayerRange { start: 0, end: 80 }),
+        layer_mem_mb: Some(256),
+        max_slice_layers: None,
+        ..MultiGpuPartitionInput::default()
+    })
+    .expect_err("explicit range exceeding VRAM must error");
+    assert!(err
+        .to_string()
+        .contains("exceeds multi-GPU assignable capacity"));
+
+    // 3. No eligible GPUs after headroom -> empty for auto, error for explicit range.
+    let tiny_gpus = vec![DiscoveredGpu {
+        vram_free_mb: 500,
+        ..gpus[0].clone()
+    }];
+    assert!(plan_multi_gpu_slices(&MultiGpuPartitionInput {
+        gpus: tiny_gpus.clone(),
+        headroom_mb: 768,
+        ..MultiGpuPartitionInput::default()
+    })
+    .unwrap()
+    .is_empty());
+    assert!(plan_multi_gpu_slices(&MultiGpuPartitionInput {
+        gpus: tiny_gpus,
+        headroom_mb: 768,
+        requested_range: Some(LayerRange { start: 0, end: 4 }),
+        ..MultiGpuPartitionInput::default()
+    })
+    .is_err());
+
+    // 4. default_vram_headroom_mb and 1-layer span across 2 GPUs (skips 0-layer GPU cleanly).
+    assert!(super::partitioner::default_vram_headroom_mb() >= 512);
+    let single_layer = plan_multi_gpu_slices(&MultiGpuPartitionInput {
+        gpus,
+        headroom_mb: 768,
+        requested_range: Some(LayerRange { start: 0, end: 1 }),
+        layer_mem_mb: Some(92),
+        max_slice_layers: None,
+        ..MultiGpuPartitionInput::default()
+    })
+    .unwrap();
+    assert_eq!(single_layer.len(), 1);
+    assert_eq!(
+        single_layer[0].assigned_layers,
+        Some(LayerRange { start: 0, end: 1 })
+    );
+}
+
+#[tokio::test]
+async fn resolve_supervisor_model_geometry_reads_candle_config_json_and_total_layers_fallback() {
+    use super::resolve_supervisor_model_geometry;
+    use crate::cli::Config;
+
+    let dir = std::env::temp_dir().join(format!("harmony-sup-geom-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_json = r#"{
+        "model_type": "qwen2",
+        "vocab_size": 151936,
+        "hidden_size": 1536,
+        "intermediate_size": 8960,
+        "num_hidden_layers": 28,
+        "num_attention_heads": 12,
+        "num_key_value_heads": 2
+    }"#;
+    std::fs::write(dir.join("config.json"), cfg_json).unwrap();
+
+    // Directory path
+    let cfg_dir = Config {
+        candle_model: Some(dir.clone()),
+        ..Config::default()
+    };
+    let geom = resolve_supervisor_model_geometry(&cfg_dir).await;
+    assert_eq!(geom.total_layers, Some(28));
+    assert!(geom.layer_mem_mb.is_some_and(|m| (90..=110).contains(&m)));
+    assert!((440..=460).contains(&geom.stage0_overhead_mb));
+
+    // File path inside model directory
+    let model_file = dir.join("model.safetensors");
+    std::fs::write(&model_file, b"").unwrap();
+    let cfg_file = Config {
+        candle_model: Some(model_file),
+        ..Config::default()
+    };
+    let geom_file = resolve_supervisor_model_geometry(&cfg_file).await;
+    assert_eq!(geom_file.total_layers, Some(28));
+
+    // Fallback to Config::total_layers when no model path is set
+    let cfg_fallback = Config {
+        total_layers: Some(32),
+        ..Config::default()
+    };
+    let geom_fb = resolve_supervisor_model_geometry(&cfg_fallback).await;
+    assert_eq!(geom_fb.total_layers, Some(32));
+    assert_eq!(geom_fb.layer_mem_mb, None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn qwen_1_5b_28_layers_with_higher_gpu0_free_ratio_partitions_into_0_13_and_13_28_half_open() {
+    use super::partitioner::{plan_multi_gpu_slices, MultiGpuPartitionInput};
+    use protocol::LayerRange;
+
+    let gpus = vec![
+        DiscoveredGpu {
+            pci_ordinal: 0,
+            nvidia_smi_index: 0,
+            pci_bus_id: "00000000:01:00.0".into(),
+            uuid: "GPU-1660".into(),
+            name: "NVIDIA GeForce GTX 1660".into(),
+            vram_total_mb: 6144,
+            vram_free_mb: 6144, // 6144 - 512 = 5632 MB (~45.5% of 12362)
+            compute_cap: 75,
+        },
+        DiscoveredGpu {
+            pci_ordinal: 1,
+            nvidia_smi_index: 1,
+            pci_bus_id: "00000000:02:00.0".into(),
+            uuid: "GPU-1070".into(),
+            name: "NVIDIA GeForce GTX 1070".into(),
+            vram_total_mb: 8192,
+            vram_free_mb: 7242, // 7242 - 512 = 6730 MB (~54.5% of 12362)
+            compute_cap: 61,
+        },
+    ];
+
+    let assignments = plan_multi_gpu_slices(&MultiGpuPartitionInput {
+        gpus,
+        headroom_mb: 512,
+        requested_range: None,
+        layer_mem_mb: Some(92),
+        max_slice_layers: None,
+        inferred_total_layers: Some(28),
+        stage0_overhead_mb: 0,
+        standalone_or_full_model_fit: true,
+    })
+    .expect("28-layer model must auto-partition cleanly");
+
+    assert_eq!(assignments.len(), 2);
+    assert_eq!(
+        assignments[0].assigned_layers,
+        Some(LayerRange { start: 0, end: 13 })
+    );
+    assert_eq!(
+        assignments[1].assigned_layers,
+        Some(LayerRange { start: 13, end: 28 })
     );
 }

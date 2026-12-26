@@ -3,7 +3,7 @@
 //! bonuses, greedy overlap fallback, and gap-filling layer allocation.
 
 use crate::discovery::Result;
-use protocol::{ExecutionMode, LayerRange, PeerCapability};
+use protocol::{ComputeClass, ExecutionMode, LayerRange, PeerCapability, SpilloverPolicy};
 
 /// One pipeline stage: the preferred peer plus warm standbys hosting exactly
 /// the same layer range, best (lowest RTT) first.
@@ -34,15 +34,15 @@ fn subnet_hop_bonus_ms(prev_addr: &str, next_addr: &str) -> f64 {
                 // Co-located loopback/host stages avoid NIC serialization.
                 0.2
             } else if va.octets()[..3] == vb.octets()[..3] {
-                // Same /24 IPv4 LAN subnet receives a sub-millisecond switch cost
-                // compared to the 8 ms cross-subnet / WAN penalty.
-                0.8
+                // Same /24 IPv4 LAN subnet: 0.8 ms switch + 6.0 ms cross-host penalty
+                // so co-located multi-GPU stages stay pinned together across ping jitter.
+                6.8
             } else {
-                8.0
+                26.0
             }
         }
         (std::net::IpAddr::V6(va), std::net::IpAddr::V6(vb)) if va == vb => 0.2,
-        _ => 8.0,
+        _ => 26.0,
     }
 }
 
@@ -51,11 +51,49 @@ impl PipelineRouter {
         Self { peers }
     }
 
-    /// Minimum-latency DP routing over `TensorSlice` peers covering `[0..total_layers)`,
-    /// preferring co-located / low-RTT stage sequences and falling back to greedy overlap cover
-    /// when slices are non-aligned. Whole-model token peers never appear here.
+    /// Minimum-latency DP routing over `TensorSlice` peers covering `[0..total_layers)`
+    /// using [`SpilloverPolicy::GpuPreferred`] by default.
     pub fn select_pipeline(&self, total_layers: u16) -> Result<Vec<PeerCapability>> {
-        if let Some(dp_route) = self.select_contiguous_dp(total_layers) {
+        self.select_pipeline_with_policy(total_layers, SpilloverPolicy::GpuPreferred)
+    }
+
+    /// Minimum-latency DP routing over `TensorSlice` peers covering `[0..total_layers)`
+    /// under an explicit [`SpilloverPolicy`].
+    pub fn select_pipeline_with_policy(
+        &self,
+        total_layers: u16,
+        policy: SpilloverPolicy,
+    ) -> Result<Vec<PeerCapability>> {
+        match policy {
+            SpilloverPolicy::GpuPreferred => {
+                if let Ok(gpu_route) = self.select_pipeline_filtered(total_layers, true) {
+                    return Ok(gpu_route);
+                }
+                self.select_pipeline_filtered(total_layers, false)
+            }
+            SpilloverPolicy::GpuOnly => {
+                self.select_pipeline_filtered(total_layers, true)
+                    .map_err(|err| {
+                        crate::discovery::DiscoveryError::DhtError(format!(
+                            "GpuOnly policy rejected CPU spillover: {err}"
+                        ))
+                    })
+            }
+            SpilloverPolicy::AllowCpuHotPath => self.select_pipeline_filtered(total_layers, false),
+        }
+    }
+
+    fn select_pipeline_filtered(
+        &self,
+        total_layers: u16,
+        gpu_only: bool,
+    ) -> Result<Vec<PeerCapability>> {
+        if total_layers == 0 {
+            return Err(crate::discovery::DiscoveryError::DhtError(
+                "total_layers must be greater than 0".into(),
+            ));
+        }
+        if let Some(dp_route) = self.select_contiguous_dp(total_layers, gpu_only) {
             return Ok(dp_route);
         }
 
@@ -67,10 +105,14 @@ impl PipelineRouter {
                 .peers
                 .iter()
                 .filter(|p| p.execution_mode == ExecutionMode::TensorSlice)
+                .filter(|p| !gpu_only || p.compute_class() == ComputeClass::Gpu)
                 .filter(|p| {
                     p.layer_range.start <= covered_until && p.layer_range.end > covered_until
                 })
-                .min_by_key(|p| p.rtt_bucket_ms);
+                .min_by_key(|p| {
+                    let class_rank = u8::from(p.compute_class() != ComputeClass::Gpu);
+                    (class_rank, p.rtt_bucket_ms)
+                });
 
             match best {
                 Some(peer) => {
@@ -89,7 +131,11 @@ impl PipelineRouter {
         Ok(route)
     }
 
-    fn select_contiguous_dp(&self, total_layers: u16) -> Option<Vec<PeerCapability>> {
+    fn select_contiguous_dp(
+        &self,
+        total_layers: u16,
+        gpu_only: bool,
+    ) -> Option<Vec<PeerCapability>> {
         if total_layers == 0 {
             return None;
         }
@@ -98,6 +144,7 @@ impl PipelineRouter {
             .iter()
             .filter(|p| {
                 p.execution_mode == ExecutionMode::TensorSlice
+                    && (!gpu_only || p.compute_class() == ComputeClass::Gpu)
                     && p.layer_range.is_valid()
                     && p.layer_range.start < total_layers
             })
@@ -110,10 +157,19 @@ impl PipelineRouter {
         type DpCell = Option<(f64, Option<(usize, usize)>)>;
         let mut dp: Vec<Vec<DpCell>> = vec![vec![None; n]; max_l + 1];
 
+        let peer_compute_penalty = |p: &PeerCapability| -> f64 {
+            if p.compute_class() == ComputeClass::Cpu {
+                8.5 * f64::from(p.layer_range.layer_count().max(1))
+            } else {
+                0.6 * f64::from(p.layer_range.layer_count().max(1))
+            }
+        };
+
         for (idx, p) in slices.iter().enumerate() {
             if p.layer_range.start == 0 {
                 let end = p.layer_range.end.min(total_layers) as usize;
-                let cost = f64::from(p.rtt_bucket_ms) + (idx as f64) * 1e-4;
+                let cost =
+                    f64::from(p.rtt_bucket_ms) + peer_compute_penalty(p) + (idx as f64) * 1e-4;
                 dp[end][idx] = Some((cost, None));
             }
         }
@@ -133,8 +189,11 @@ impl PipelineRouter {
                         continue;
                     }
                     let hop = subnet_hop_bonus_ms(&prev_p.listen_addr, &next_p.listen_addr);
-                    let total =
-                        prev_cost + hop + f64::from(next_p.rtt_bucket_ms) + (next_i as f64) * 1e-4;
+                    let total = prev_cost
+                        + hop
+                        + f64::from(next_p.rtt_bucket_ms)
+                        + peer_compute_penalty(next_p)
+                        + (next_i as f64) * 1e-4;
                     if dp[next_end][next_i].is_none_or(|(c, _)| total < c) {
                         dp[next_end][next_i] = Some((total, Some((cur, prev_i))));
                     }
@@ -164,8 +223,18 @@ impl PipelineRouter {
     /// Like [`select_pipeline`](Self::select_pipeline) but also lists, for each
     /// stage, the other `TensorSlice` peers serving the identical layer range.
     pub fn select_pipeline_with_backups(&self, total_layers: u16) -> Result<Vec<StageAssignment>> {
+        self.select_pipeline_with_backups_and_policy(total_layers, SpilloverPolicy::GpuPreferred)
+    }
+
+    /// Like [`select_pipeline_with_backups`](Self::select_pipeline_with_backups)
+    /// under an explicit [`SpilloverPolicy`].
+    pub fn select_pipeline_with_backups_and_policy(
+        &self,
+        total_layers: u16,
+        policy: SpilloverPolicy,
+    ) -> Result<Vec<StageAssignment>> {
         Ok(self
-            .select_pipeline(total_layers)?
+            .select_pipeline_with_policy(total_layers, policy)?
             .into_iter()
             .map(|primary| {
                 let mut backups: Vec<PeerCapability> = self
@@ -175,11 +244,19 @@ impl PipelineRouter {
                         p.execution_mode == ExecutionMode::TensorSlice
                             && p.layer_range == primary.layer_range
                             && p.peer_id != primary.peer_id
+                            && (policy != SpilloverPolicy::GpuOnly
+                                || p.compute_class() == ComputeClass::Gpu)
                     })
                     .cloned()
                     .collect();
                 backups.sort_by(|a, b| {
-                    (a.rtt_bucket_ms, &a.peer_id).cmp(&(b.rtt_bucket_ms, &b.peer_id))
+                    let a_rank = u8::from(a.compute_class() != ComputeClass::Gpu);
+                    let b_rank = u8::from(b.compute_class() != ComputeClass::Gpu);
+                    (a_rank, a.rtt_bucket_ms, &a.peer_id).cmp(&(
+                        b_rank,
+                        b.rtt_bucket_ms,
+                        &b.peer_id,
+                    ))
                 });
                 StageAssignment { primary, backups }
             })

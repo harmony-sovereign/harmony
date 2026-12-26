@@ -47,6 +47,8 @@ pub struct Config {
     pub lan_discovery: bool,
     pub layer_mem_mb: u32,
     pub max_slice_layers: u16,
+    /// True when `--max-slice-layers` was explicitly supplied on the CLI.
+    pub max_slice_layers_explicit: bool,
     pub ping_interval_ms: u64,
     pub session_ttl_secs: u64,
     pub generate_tokens: u32,
@@ -289,6 +291,7 @@ impl Default for Config {
             lan_discovery: false,
             layer_mem_mb: 512,
             max_slice_layers: 8,
+            max_slice_layers_explicit: false,
             ping_interval_ms: 2000,
             session_ttl_secs: 600,
             generate_tokens: 32,
@@ -445,6 +448,10 @@ impl From<CliArgs> for Config {
             sanitize_air_gapped_providers(&a.trusted_providers)
         } else {
             a.trusted_providers
+        };
+        let (max_slice_layers, max_slice_layers_explicit) = match a.max_slice_layers {
+            Some(v) => (v, true),
+            None => (8, false),
         };
         let (rag_max_context_tokens, rag_max_context_tokens_explicit) =
             match a.rag_max_context_tokens {
@@ -643,7 +650,8 @@ impl From<CliArgs> for Config {
             total_layers: a.total_layers,
             lan_discovery,
             layer_mem_mb: a.layer_mem_mb,
-            max_slice_layers: a.max_slice_layers,
+            max_slice_layers,
+            max_slice_layers_explicit,
             ping_interval_ms: a.ping_interval_ms,
             session_ttl_secs: a.session_ttl_secs,
             generate_tokens: a.generate_tokens,

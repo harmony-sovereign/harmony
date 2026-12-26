@@ -784,6 +784,9 @@ impl SwarmClient {
                         .registry()
                         .effective_queue_depth(&info.capability.peer_id),
                     rolling_tok_per_sec: info.load.rolling_tok_per_sec,
+                    available_vram_mb: info.capability.available_vram_mb,
+                    available_ram_mb: info.capability.available_ram_mb,
+                    compute_score: info.capability.compute_score,
                 }
             })
             .collect();

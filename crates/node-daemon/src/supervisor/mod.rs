@@ -11,8 +11,10 @@ pub mod process;
 mod tests;
 
 use crate::cli::Config;
+use crate::hf_fetch::{prepare_model_metadata_with_options, HfFetchOptions};
 use crate::orchestrator::scanner::resolve_data_dir;
 use anyhow::Result;
+use compute_plane::CandleConfig;
 use gpu_discovery::{
     ensure_explicit_gpus_supported, filter_visible_gpus, partition_supported_gpus,
     GpuDiscoveryProvider, NvidiaSmiDiscoveryProvider,
@@ -67,12 +69,19 @@ pub async fn maybe_run_multi_gpu_supervisor(config: &Config) -> Result<bool> {
         .vram_headroom_mb
         .unwrap_or_else(default_vram_headroom_mb);
     let requested_range = config.layers.map(|(start, end)| LayerRange { start, end });
+    let geometry = resolve_supervisor_model_geometry(config).await;
+    let max_slice_layers = config
+        .max_slice_layers_explicit
+        .then_some(config.max_slice_layers);
     let assignments = plan_multi_gpu_slices(&MultiGpuPartitionInput {
         gpus: supported,
         headroom_mb,
         requested_range,
-        layer_mem_mb: Some(config.layer_mem_mb),
-        max_slice_layers: Some(config.max_slice_layers),
+        layer_mem_mb: geometry.layer_mem_mb.or(Some(config.layer_mem_mb)),
+        max_slice_layers,
+        inferred_total_layers: geometry.total_layers,
+        stage0_overhead_mb: geometry.stage0_overhead_mb,
+        standalone_or_full_model_fit: geometry.total_layers.is_some(),
     })?;
 
     if assignments.len() < 2 {
@@ -121,4 +130,62 @@ pub async fn maybe_run_multi_gpu_supervisor(config: &Config) -> Result<bool> {
 
     run_supervised_workers(specs, spawner, shutdown_rx).await?;
     Ok(true)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SupervisorModelGeometry {
+    pub total_layers: Option<u16>,
+    pub layer_mem_mb: Option<u32>,
+    pub stage0_overhead_mb: u32,
+}
+
+pub(crate) async fn resolve_supervisor_model_geometry(config: &Config) -> SupervisorModelGeometry {
+    let mut geometry = SupervisorModelGeometry {
+        total_layers: config.total_layers,
+        layer_mem_mb: None,
+        stage0_overhead_mb: 0,
+    };
+
+    if let Some(candle_path) = &config.candle_model {
+        let cfg_path = if candle_path.is_dir() {
+            Some(candle_path.join("config.json"))
+        } else {
+            candle_path.parent().map(|p| p.join("config.json"))
+        };
+        if let Some(path) = cfg_path {
+            if let Ok(raw) = tokio::fs::read_to_string(&path).await {
+                if let Ok(cc) = CandleConfig::from_hf_json(&raw) {
+                    geometry.total_layers = geometry.total_layers.or(Some(cc.n_layers));
+                    geometry.layer_mem_mb = Some(cc.estimated_fp16_layer_mb());
+                    geometry.stage0_overhead_mb = cc.estimated_stage0_extra_fp16_mb();
+                    return geometry;
+                }
+            }
+        }
+    }
+
+    if let Some(repo) = &config.hf_model {
+        let opts = HfFetchOptions {
+            revision: config.hf_revision.as_deref(),
+            allow_symlinks: config.allow_model_symlinks,
+            require_checksums: config.require_model_checksums,
+            air_gapped: config.air_gapped,
+        };
+        if let Ok(meta) =
+            prepare_model_metadata_with_options(repo, config.hf_cache_dir.as_deref(), opts).await
+        {
+            geometry.total_layers = geometry.total_layers.or(Some(meta.total_layers));
+            let cfg_path = meta.cache_dir.join("config.json");
+            if let Ok(raw) = tokio::fs::read_to_string(&cfg_path).await {
+                if let Ok(cc) = CandleConfig::from_hf_json(&raw) {
+                    geometry.layer_mem_mb = Some(cc.estimated_fp16_layer_mb());
+                    geometry.stage0_overhead_mb = cc.estimated_stage0_extra_fp16_mb();
+                    return geometry;
+                }
+            }
+            geometry.layer_mem_mb = Some(meta.layer_mem_mb);
+        }
+    }
+
+    geometry
 }

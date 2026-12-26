@@ -432,9 +432,9 @@ pub struct CliArgs {
     #[arg(long, default_value_t = 512)]
     pub layer_mem_mb: u32,
 
-    /// Largest slice of layers a single node is asked to host.
-    #[arg(long, default_value_t = 8)]
-    pub max_slice_layers: u16,
+    /// Largest slice of layers a single node is asked to host (default: 8 when omitted).
+    #[arg(long)]
+    pub max_slice_layers: Option<u16>,
 
     /// RTT ping / heartbeat interval in milliseconds.
     #[arg(long, default_value_t = 2000)]

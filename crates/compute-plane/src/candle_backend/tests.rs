@@ -1123,3 +1123,34 @@ fn cuda_ordinal_device_preference_respects_vram_budget() {
     };
     let _ = select_device(ok_pref, 64);
 }
+
+#[test]
+fn candle_config_estimated_fp16_layer_mb_matches_qwen2_5_1_5b_geometry() {
+    let qwen_json = r#"{
+        "model_type": "qwen2",
+        "vocab_size": 151936,
+        "hidden_size": 1536,
+        "intermediate_size": 8960,
+        "num_hidden_layers": 28,
+        "num_attention_heads": 12,
+        "num_key_value_heads": 2,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 1000000.0,
+        "max_position_embeddings": 32768
+    }"#;
+    let cfg = CandleConfig::from_hf_json(qwen_json).expect("valid Qwen2.5-1.5B config");
+    let fp16_layer_mb = cfg.estimated_fp16_layer_mb();
+    let stage0_extra_mb = cfg.estimated_stage0_extra_fp16_mb();
+
+    // 46.8M params/layer * 2 bytes ≈ 90 MB + KV headroom (<= 110 MB/layer, < f32 estimated_layer_mb).
+    assert!(
+        (90..=110).contains(&fp16_layer_mb),
+        "expected ~90-110 MB/layer FP16+KV for Qwen2.5-1.5B, got {fp16_layer_mb}"
+    );
+    assert!(fp16_layer_mb < cfg.estimated_layer_mb());
+    // 151936 * 1536 * 2 bytes ≈ 445-446 MB for embed_tokens / lm_head.
+    assert!(
+        (440..=460).contains(&stage0_extra_mb),
+        "expected ~446 MB Stage-0 embedding reserve, got {stage0_extra_mb}"
+    );
+}
