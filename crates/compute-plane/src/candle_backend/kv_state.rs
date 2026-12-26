@@ -3,7 +3,7 @@
 //! reuse, eviction/rollback, and snapshot migration.
 
 use super::config::CandleConfig;
-use super::model::Slice;
+use super::model::{Layer, Slice};
 use super::weights::WeightSource;
 use super::{
     engine_err, invalid_activation, select_device, CResult, CandleDevicePreference, MAX_LOGIT_ROWS,
@@ -12,6 +12,10 @@ use super::{
 use crate::cache::PrefixKvCache;
 use crate::early_exit::{EarlyExitGate, SoftmaxMarginEarlyExitGate};
 use crate::lora::LoraAdapterRegistry;
+use crate::offload::{
+    compute_layer_offload_plan, LayerOffloadPlan, OffloadBufferPool, OffloadTelemetry,
+    DEFAULT_WORKSPACE_RESERVE_BYTES,
+};
 use crate::turboquant::{
     append_batch, dequantize_contiguous, quantize_contiguous, truncate_batch, TurboQuantBatch,
     TurboQuantCodec,
@@ -129,6 +133,15 @@ pub(super) struct Inner {
     pub(super) wire_dtype: WireDType,
     pub(super) max_context_len: usize,
     pub(super) max_kv_cache_bytes: u64,
+    pub(super) max_ram_offload_bytes: u64,
+    pub(super) max_kv_ram_spill_bytes: u64,
+    pub(super) usable_vram_bytes: Option<u64>,
+    pub(super) safety_margin_bytes: u64,
+    pub(super) spilled_sessions: HashMap<u64, SessionCache>,
+    pub(super) offload_plan: Option<LayerOffloadPlan>,
+    pub(super) offload_pool: Option<OffloadBufferPool<Layer>>,
+    pub(super) ram_staged_indices: Vec<u16>,
+    pub(super) offload_telemetry: OffloadTelemetry,
 }
 impl Inner {
     pub(super) fn new(
@@ -162,6 +175,15 @@ impl Inner {
             wire_dtype: WireDType::F32,
             max_context_len,
             max_kv_cache_bytes: crate::cache::DEFAULT_MAX_KV_CACHE_BYTES,
+            max_ram_offload_bytes: 0,
+            max_kv_ram_spill_bytes: 0,
+            usable_vram_bytes: None,
+            safety_margin_bytes: DEFAULT_WORKSPACE_RESERVE_BYTES,
+            spilled_sessions: HashMap::new(),
+            offload_plan: None,
+            offload_pool: None,
+            ram_staged_indices: Vec::new(),
+            offload_telemetry: OffloadTelemetry::default(),
         }
     }
 
@@ -199,6 +221,101 @@ impl Inner {
             .fold(0u64, u64::saturating_add)
     }
 
+    pub(super) fn spilled_kv_bytes(&self) -> u64 {
+        self.spilled_sessions
+            .values()
+            .map(|c| {
+                Self::session_layers_bytes(&c.layers, c.len, self.cfg.n_kv_heads, self.cfg.head_dim)
+            })
+            .fold(0u64, u64::saturating_add)
+    }
+
+    fn promote_spilled_session(&mut self, session: u64) {
+        if !self.sessions.contains_key(&session) {
+            if let Some(mut spilled) = self.spilled_sessions.remove(&session) {
+                spilled.last_touched = Instant::now();
+                self.sessions.insert(session, spilled);
+            }
+        }
+    }
+
+    fn try_spill_session_to_ram(&mut self, victim_id: u64, removed: SessionCache) {
+        if self.max_kv_ram_spill_bytes == 0 {
+            return;
+        }
+        let n_kv_heads = self.cfg.n_kv_heads;
+        let head_dim = self.cfg.head_dim;
+        let mut tq_layers = Vec::with_capacity(removed.layers.len());
+        for (l_idx, slot) in removed.layers.into_iter().enumerate() {
+            match slot {
+                None => tq_layers.push(None),
+                Some(SessionLayerKv::TurboQuant(kv)) => {
+                    tq_layers.push(Some(SessionLayerKv::TurboQuant(kv)));
+                }
+                Some(SessionLayerKv::Dense(k, v)) => {
+                    let (k_nb, v_nb) = if let Some(slice) = self.slice.as_ref() {
+                        if let Some(layer) = slice.layers.get(l_idx) {
+                            let kn = layer
+                                .rotated_k_bias(&self.cfg, &slice.rope, 0, removed.len)
+                                .ok()
+                                .flatten()
+                                .and_then(|kb| k.sub(&kb).ok())
+                                .unwrap_or_else(|| k.clone());
+                            let vn = layer
+                                .expanded_v_bias(&self.cfg, removed.len)
+                                .ok()
+                                .flatten()
+                                .and_then(|vb| v.sub(&vb).ok())
+                                .unwrap_or_else(|| v.clone());
+                            (kn, vn)
+                        } else {
+                            (k, v)
+                        }
+                    } else {
+                        (k, v)
+                    };
+                    if let Ok((ktq, vtq)) =
+                        tensor_kv_to_tq(&self.tq_codec, &k_nb, &v_nb, n_kv_heads, head_dim)
+                    {
+                        tq_layers.push(Some(SessionLayerKv::TurboQuant(Box::new((ktq, vtq)))));
+                    } else {
+                        return;
+                    }
+                }
+            }
+        }
+        let spill_bytes = Self::session_layers_bytes(&tq_layers, removed.len, n_kv_heads, head_dim);
+        if spill_bytes > self.max_kv_ram_spill_bytes {
+            return;
+        }
+        let mut current_spilled = self.spilled_kv_bytes();
+        while current_spilled.saturating_add(spill_bytes) > self.max_kv_ram_spill_bytes {
+            let Some(oldest) = self
+                .spilled_sessions
+                .iter()
+                .min_by_key(|(&id, c)| (c.last_touched, id))
+                .map(|(&id, _)| id)
+            else {
+                break;
+            };
+            if let Some(dropped) = self.spilled_sessions.remove(&oldest) {
+                let db =
+                    Self::session_layers_bytes(&dropped.layers, dropped.len, n_kv_heads, head_dim);
+                current_spilled = current_spilled.saturating_sub(db);
+            }
+        }
+        if current_spilled.saturating_add(spill_bytes) <= self.max_kv_ram_spill_bytes {
+            self.spilled_sessions.insert(
+                victim_id,
+                SessionCache {
+                    len: removed.len,
+                    layers: tq_layers,
+                    last_touched: removed.last_touched,
+                },
+            );
+        }
+    }
+
     fn evict_lru_sessions_for_budget(
         &mut self,
         protected: u64,
@@ -229,6 +346,7 @@ impl Inner {
                 let b =
                     Self::session_layers_bytes(&removed.layers, removed.len, n_kv_heads, head_dim);
                 other_bytes = other_bytes.saturating_sub(b);
+                self.try_spill_session_to_ram(victim, removed);
             }
         }
 
@@ -275,17 +393,67 @@ impl Inner {
         }
         let mut loaded = Vec::new();
         let profile = self.source.memory_profile(&self.cfg);
-        let estimated_slice_mb = profile.estimated_slice_mb(
-            start,
-            end,
-            self.cfg.n_layers,
-            self.max_context_len.min(2048),
-        );
-        self.device = select_device(self.device_preference, estimated_slice_mb);
-        let slice = Slice::load(
+        let kv_window = self.max_context_len.min(2048);
+        let estimated_slice_mb =
+            profile.estimated_slice_mb(start, end, self.cfg.n_layers, kv_window);
+
+        let derived_usable_vram = self
+            .usable_vram_bytes
+            .or_else(|| match self.device_preference {
+                CandleDevicePreference::Cpu => Some(0),
+                CandleDevicePreference::Auto { max_vram_mb }
+                | CandleDevicePreference::CudaOrdinal { max_vram_mb, .. } => {
+                    if max_vram_mb == u32::MAX {
+                        None
+                    } else {
+                        Some(u64::from(max_vram_mb).saturating_mul(1024 * 1024))
+                    }
+                }
+            });
+
+        let (gpu_cutoff, offload_plan, offload_pool, ram_staged_indices, device_req_mb) =
+            if let Some(usable_vram) = derived_usable_vram
+                .filter(|_| self.max_ram_offload_bytes > 0 || self.usable_vram_bytes.is_some())
+            {
+                let plan = compute_layer_offload_plan(
+                    &profile,
+                    range,
+                    usable_vram,
+                    self.max_ram_offload_bytes,
+                    kv_window,
+                    self.safety_margin_bytes,
+                )?;
+                let ram_indices: Vec<u16> =
+                    (plan.ram_staged_layers.start..plan.ram_staged_layers.end).collect();
+                let pool = if !ram_indices.is_empty() {
+                    let slot_cap = usize::try_from(profile.per_layer_weight_bytes.max(1))
+                        .map_err(|_| engine_err("per-layer weight bytes exceeds usize"))?;
+                    let max_staging = slot_cap
+                        .checked_mul(crate::offload::DEFAULT_STAGING_RING_SLOTS)
+                        .ok_or_else(|| engine_err("staging pool size overflows usize"))?;
+                    Some(OffloadBufferPool::new(slot_cap, max_staging)?)
+                } else {
+                    None
+                };
+                let cutoff = plan.gpu_resident_layers.end;
+                self.max_kv_ram_spill_bytes =
+                    plan.kv_ram_spill_bytes.min(self.max_ram_offload_bytes);
+                let req_mb = if usable_vram > 0 {
+                    profile.estimated_slice_mb(start, cutoff, self.cfg.n_layers, 0)
+                } else {
+                    estimated_slice_mb
+                };
+                (cutoff, Some(plan), pool, ram_indices, req_mb)
+            } else {
+                (end, None, None, Vec::new(), estimated_slice_mb)
+            };
+
+        self.device = select_device(self.device_preference, device_req_mb);
+        let slice = Slice::load_with_gpu_cutoff(
             &self.cfg,
             self.source.as_ref(),
             range,
+            gpu_cutoff,
             &self.device,
             &mut loaded,
             self.early_exit_enabled,
@@ -294,8 +462,18 @@ impl Inner {
         self.slice = Some(slice);
         self.range = Some(range);
         self.loaded = loaded;
+        self.offload_telemetry = OffloadTelemetry {
+            ram_offloaded_layers: ram_staged_indices.len() as u16,
+            last_step_h2d_ms: 0.0,
+            total_h2d_transfers: 0,
+            pool_allocations: offload_pool.as_ref().map_or(0, |p| p.allocations_count()),
+        };
+        self.offload_plan = offload_plan;
+        self.offload_pool = offload_pool;
+        self.ram_staged_indices = ram_staged_indices;
         // The old slice's caches mean nothing for the new layers.
         self.sessions.clear();
+        self.spilled_sessions.clear();
         self.prefix_cache = PrefixKvCache::new(16, 64 * 1024 * 1024);
         Ok(())
     }
@@ -322,6 +500,9 @@ impl Inner {
         let Some(slice) = self.slice.as_mut() else {
             return self.load_slice(start, end);
         };
+        if !self.ram_staged_indices.is_empty() {
+            return self.load_slice(start, end);
+        }
 
         let rel_start = (new_range.start - old_range.start) as usize;
         let rel_end = (new_range.end - old_range.start) as usize;
@@ -414,7 +595,8 @@ impl Inner {
             .as_ref()
             .ok_or_else(|| engine_err("no layer slice loaded"))?
             .layers
-            .len();
+            .len()
+            + self.ram_staged_indices.len();
         let mut offset = payload.sequence_offset as usize;
         if payload.shape.first() != Some(&1) || payload.shape.len() < 2 {
             return Err(invalid_activation(format!(
@@ -435,6 +617,7 @@ impl Inner {
                 "positions {offset}..{end_pos} exceed the context window of {max_ctx}"
             )));
         }
+        self.promote_spilled_session(session);
         let cached = self.sessions.get(&session).map_or(0, |c| c.len);
         if let Some(existing) = self.sessions.get_mut(&session) {
             existing.last_touched = Instant::now();
@@ -569,15 +752,21 @@ impl Inner {
         };
 
         let previous = self.sessions.get(&session);
-        let mut new_layers = Vec::with_capacity(slice.layers.len());
+        let mut new_layers = Vec::with_capacity(num_layers);
         let mut full_tq_for_prefix: Vec<(TurboQuantBatch, TurboQuantBatch)> = Vec::new();
         let store_prefix = raw_token_ids
             .as_ref()
             .is_some_and(|toks| toks.len() >= self.prefix_cache.block_tokens());
 
-        for (i, layer) in slice.layers.iter().enumerate() {
+        let run_one_layer = |local_idx: usize,
+                             global_layer_idx: u16,
+                             layer: &Layer,
+                             x: &mut Tensor,
+                             new_layers: &mut Vec<Option<SessionLayerKv>>,
+                             full_tq_for_prefix: &mut Vec<(TurboQuantBatch, TurboQuantBatch)>|
+         -> CResult<()> {
             let existing = previous
-                .and_then(|c| c.layers.get(i))
+                .and_then(|c| c.layers.get(local_idx))
                 .and_then(Option::as_ref);
             let prev_dense = match existing {
                 Some(SessionLayerKv::Dense(pk, pv)) => Some((pk.clone(), pv.clone())),
@@ -600,10 +789,10 @@ impl Inner {
                 }
                 None => None,
             };
-            let lora_ctx = adapter_id.map(|aid| (&self.lora_registry, aid, slice_start + i as u16));
+            let lora_ctx = adapter_id.map(|aid| (&self.lora_registry, aid, global_layer_idx));
             let (y, k_all, v_all, k_nobias_new, v_nobias_new) =
-                layer.forward(cfg, &slice.rope, &x, offset, prev_dense.as_ref(), lora_ctx)?;
-            x = y;
+                layer.forward(cfg, &slice.rope, x, offset, prev_dense.as_ref(), lora_ctx)?;
+            *x = y;
 
             if use_tq {
                 let (k_delta_tq, v_delta_tq) = tensor_kv_to_tq(
@@ -648,6 +837,63 @@ impl Inner {
                 }
                 new_layers.push(Some(SessionLayerKv::Dense(k_all, v_all)));
             }
+            Ok(())
+        };
+
+        for (i, layer) in slice.layers.iter().enumerate() {
+            run_one_layer(
+                i,
+                slice_start + i as u16,
+                layer,
+                &mut x,
+                &mut new_layers,
+                &mut full_tq_for_prefix,
+            )?;
+        }
+
+        let gpu_layer_count = slice.layers.len();
+        let mut updated_h2d: Option<(f32, u64)> = None;
+        if !self.ram_staged_indices.is_empty() {
+            let source_ref = self.source.as_ref();
+            let dev_ref = &self.device;
+            let pool = self
+                .offload_pool
+                .as_mut()
+                .ok_or_else(|| engine_err("missing offload buffer pool for RAM-staged layers"))?;
+            let slot_cap =
+                usize::try_from(source_ref.memory_profile(cfg).per_layer_weight_bytes.max(1))
+                    .unwrap_or(usize::MAX);
+            let mut local_offset = gpu_layer_count;
+            pool.run_pipelined(
+                &self.ram_staged_indices,
+                &|layer_idx, slot| {
+                    let mut tmp_loaded = Vec::new();
+                    let layer = Slice::load_single_layer(
+                        cfg,
+                        source_ref,
+                        layer_idx as usize,
+                        dev_ref,
+                        &mut tmp_loaded,
+                    )?;
+                    slot.set_payload(layer_idx, slot_cap.min(slot.capacity_bytes()), layer)
+                },
+                |layer_idx, slot| {
+                    let layer = slot.payload().ok_or_else(|| {
+                        engine_err(format!("staging slot missing layer {layer_idx}"))
+                    })?;
+                    run_one_layer(
+                        local_offset,
+                        layer_idx,
+                        layer,
+                        &mut x,
+                        &mut new_layers,
+                        &mut full_tq_for_prefix,
+                    )?;
+                    local_offset += 1;
+                    Ok(())
+                },
+            )?;
+            updated_h2d = Some((pool.last_step_h2d_ms(), pool.total_h2d_transfers()));
         }
 
         let output = match &slice.head {
@@ -700,14 +946,20 @@ impl Inner {
                 last_touched: Instant::now(),
             },
         );
+        if let Some((last_ms, total_transfers)) = updated_h2d {
+            self.offload_telemetry.last_step_h2d_ms = last_ms;
+            self.offload_telemetry.total_h2d_transfers = total_transfers;
+        }
         Ok(output)
     }
 
     pub(super) fn evict(&mut self, session: u64, before: usize) -> CResult<()> {
         if before == 0 {
             self.sessions.remove(&session);
+            self.spilled_sessions.remove(&session);
             return Ok(());
         }
+        self.promote_spilled_session(session);
         let Some(cache) = self.sessions.get_mut(&session) else {
             return Ok(());
         };
@@ -737,7 +989,7 @@ impl Inner {
         let kv_elems_per_tok = self.cfg.n_kv_heads * self.cfg.head_dim * 2;
         let mut stored_bytes = 0u64;
         let mut fp16_equivalent_bytes = 0u64;
-        for cache in self.sessions.values() {
+        for cache in self.sessions.values().chain(self.spilled_sessions.values()) {
             let num_layers = cache.layers.iter().filter(|l| l.is_some()).count();
             fp16_equivalent_bytes += (cache.len * kv_elems_per_tok * 2 * num_layers) as u64;
             for layer in cache.layers.iter().flatten() {

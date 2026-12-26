@@ -11,6 +11,7 @@ use candle_nn::ops::{rms_norm, silu, softmax_last_dim};
 use candle_nn::rotary_emb::{rope, rope_i};
 use protocol::LayerRange;
 
+#[derive(Clone)]
 pub(super) struct Layer {
     attn_norm: Tensor,
     wq: LinearWeight,
@@ -52,6 +53,7 @@ fn prepare_weight(w: Tensor) -> CResult<LinearWeight> {
     Ok(LinearWeight::Dense(w.t()?.contiguous()?))
 }
 
+#[derive(Clone)]
 pub(super) enum LinearWeight {
     Dense(Tensor),
     Quantized(QMatMul),
@@ -200,10 +202,69 @@ impl Slice {
         Ok(Some(Head { norm, lm_head }))
     }
 
-    pub(super) fn load(
+    pub(super) fn load_single_layer(
+        cfg: &CandleConfig,
+        source: &dyn WeightSource,
+        layer_idx: usize,
+        device: &Device,
+        loaded: &mut Vec<String>,
+    ) -> CResult<Layer> {
+        let layout = source.layout();
+        let mut opt = |part: Part| -> CResult<Option<Tensor>> {
+            let name = layout.layer(layer_idx, part);
+            if cfg.attn_bias && source.contains(&name) {
+                Ok(Some(Self::load_tensor(source, device, loaded, name)?))
+            } else {
+                Ok(None)
+            }
+        };
+        let (bq, bk, bv) = (opt(Part::QBias)?, opt(Part::KBias)?, opt(Part::VBias)?);
+        Ok(Layer {
+            attn_norm: Self::load_tensor(
+                source,
+                device,
+                loaded,
+                layout.layer(layer_idx, Part::AttnNorm),
+            )?,
+            wq: Self::load_linear_weight(source, device, loaded, layout.layer(layer_idx, Part::Q))?,
+            wk: Self::load_linear_weight(source, device, loaded, layout.layer(layer_idx, Part::K))?,
+            wv: Self::load_linear_weight(source, device, loaded, layout.layer(layer_idx, Part::V))?,
+            bq,
+            bk,
+            bv,
+            wo: Self::load_linear_weight(source, device, loaded, layout.layer(layer_idx, Part::O))?,
+            mlp_norm: Self::load_tensor(
+                source,
+                device,
+                loaded,
+                layout.layer(layer_idx, Part::MlpNorm),
+            )?,
+            gate: Self::load_linear_weight(
+                source,
+                device,
+                loaded,
+                layout.layer(layer_idx, Part::Gate),
+            )?,
+            up: Self::load_linear_weight(
+                source,
+                device,
+                loaded,
+                layout.layer(layer_idx, Part::Up),
+            )?,
+            down: Self::load_linear_weight(
+                source,
+                device,
+                loaded,
+                layout.layer(layer_idx, Part::Down),
+            )?,
+        })
+    }
+
+    pub(super) fn load_with_gpu_cutoff(
         cfg: &CandleConfig,
         source: &dyn WeightSource,
         range: LayerRange,
+        gpu_cutoff: u16,
         device: &Device,
         loaded: &mut Vec<String>,
         load_exit_head: bool,
@@ -259,51 +320,10 @@ impl Slice {
             None
         };
 
-        let mut layers = Vec::with_capacity((range.end - range.start) as usize);
-        for i in range.start as usize..range.end as usize {
-            let mut opt = |part: Part| -> CResult<Option<Tensor>> {
-                let name = layout.layer(i, part);
-                if cfg.attn_bias && source.contains(&name) {
-                    Ok(Some(Self::load_tensor(source, device, loaded, name)?))
-                } else {
-                    Ok(None)
-                }
-            };
-            let (bq, bk, bv) = (opt(Part::QBias)?, opt(Part::KBias)?, opt(Part::VBias)?);
-            layers.push(Layer {
-                attn_norm: Self::load_tensor(
-                    source,
-                    device,
-                    loaded,
-                    layout.layer(i, Part::AttnNorm),
-                )?,
-                wq: Self::load_linear_weight(source, device, loaded, layout.layer(i, Part::Q))?,
-                wk: Self::load_linear_weight(source, device, loaded, layout.layer(i, Part::K))?,
-                wv: Self::load_linear_weight(source, device, loaded, layout.layer(i, Part::V))?,
-                bq,
-                bk,
-                bv,
-                wo: Self::load_linear_weight(source, device, loaded, layout.layer(i, Part::O))?,
-                mlp_norm: Self::load_tensor(
-                    source,
-                    device,
-                    loaded,
-                    layout.layer(i, Part::MlpNorm),
-                )?,
-                gate: Self::load_linear_weight(
-                    source,
-                    device,
-                    loaded,
-                    layout.layer(i, Part::Gate),
-                )?,
-                up: Self::load_linear_weight(source, device, loaded, layout.layer(i, Part::Up))?,
-                down: Self::load_linear_weight(
-                    source,
-                    device,
-                    loaded,
-                    layout.layer(i, Part::Down),
-                )?,
-            });
+        let gpu_end = gpu_cutoff.clamp(range.start, range.end);
+        let mut layers = Vec::with_capacity((gpu_end - range.start) as usize);
+        for i in range.start as usize..gpu_end as usize {
+            layers.push(Self::load_single_layer(cfg, source, i, device, loaded)?);
         }
         Ok(Self {
             embed,

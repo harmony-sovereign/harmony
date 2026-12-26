@@ -367,6 +367,39 @@ impl CandleSliceBackend {
         self
     }
 
+    /// Configure the host-RAM offload ceiling in bytes (`0` = strict VRAM-only).
+    pub fn with_ram_offload_bytes(self, max_bytes: u64) -> Self {
+        lock(&self.inner).max_ram_offload_bytes = max_bytes;
+        self
+    }
+
+    /// Override the usable GPU VRAM budget in bytes for layer offload planning.
+    pub fn with_usable_vram_bytes(self, usable_bytes: u64) -> Self {
+        lock(&self.inner).usable_vram_bytes = Some(usable_bytes);
+        self
+    }
+
+    /// Configure the GPU workspace safety margin in bytes subtracted before layer placement.
+    pub fn with_safety_margin_bytes(self, margin_bytes: u64) -> Self {
+        lock(&self.inner).safety_margin_bytes = margin_bytes;
+        self
+    }
+
+    /// Return the computed [`LayerOffloadPlan`](crate::offload::LayerOffloadPlan), if any.
+    pub fn offload_plan(&self) -> Option<crate::offload::LayerOffloadPlan> {
+        lock(&self.inner).offload_plan.clone()
+    }
+
+    /// Return live double-buffered H2D offload telemetry.
+    pub fn offload_telemetry(&self) -> crate::offload::OffloadTelemetry {
+        lock(&self.inner).offload_telemetry
+    }
+
+    /// Return current host-RAM spilled KV cache bytes.
+    pub fn spilled_kv_bytes(&self) -> u64 {
+        lock(&self.inner).spilled_kv_bytes()
+    }
+
     /// Configure the maximum context length enforced for `sequence_offset + seq_len`.
     pub fn with_max_context_len(self, max_context_len: usize) -> Self {
         let mut inner = lock(&self.inner);

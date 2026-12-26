@@ -854,3 +854,45 @@ fn draft_model_load_security_enforces_canonical_containment_root() {
     assert!(!sec.allow_symlinks);
     assert!(sec.require_checksums);
 }
+
+#[test]
+fn derive_max_kv_cache_bytes_with_budget_subtracts_weights_workspace_and_staging() {
+    let pledge = ResourcePledge {
+        vram_mb: 6144,
+        ram_mb: 16384,
+    };
+    let mut cfg = Config::default();
+
+    // 4000 MiB weights + 128 MiB workspace + 300 MiB staging = 4428 MiB overhead -> 1716 MiB left
+    let kv = builders::derive_max_kv_cache_bytes_with_budget(
+        &pledge,
+        &cfg,
+        4000 * 1024 * 1024,
+        128 * 1024 * 1024,
+        300 * 1024 * 1024,
+    );
+    assert_eq!(kv, 1716 * 1024 * 1024);
+
+    // --kv-vram-reserve-mb caps KV budget below remaining VRAM.
+    cfg.kv_vram_reserve_mb = Some(512);
+    let capped = builders::derive_max_kv_cache_bytes_with_budget(
+        &pledge,
+        &cfg,
+        4000 * 1024 * 1024,
+        128 * 1024 * 1024,
+        300 * 1024 * 1024,
+    );
+    assert_eq!(capped, 512 * 1024 * 1024);
+
+    // --vram-budget-mb overrides pledged VRAM; if weights exhaust it, KV budget is 0 (no OOM).
+    cfg.vram_budget_mb = Some(4096);
+    cfg.kv_vram_reserve_mb = None;
+    let exhausted = builders::derive_max_kv_cache_bytes_with_budget(
+        &pledge,
+        &cfg,
+        4000 * 1024 * 1024,
+        128 * 1024 * 1024,
+        300 * 1024 * 1024,
+    );
+    assert_eq!(exhausted, 0);
+}

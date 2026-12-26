@@ -712,6 +712,139 @@ impl SwarmClient {
             }
             return Ok((num_chunks as u32, 0));
         }
+        if chained
+            && route.len() > 1
+            && chunk_ranges.len() > 1
+            && self.local.is_some()
+            && route[0].peer_id == *self.net.local_peer_id()
+        {
+            let chained_timeout = resolve_chained_forward_timeout(
+                &self.cfg,
+                self.net.transport().request_timeout(),
+                route.len() - 1,
+            );
+            let downstream_hops: Vec<PipelineHop> = route[2..]
+                .iter()
+                .map(|s| PipelineHop {
+                    peer_id: s.peer_id.clone(),
+                    layer_range: s.layer_range,
+                    listen_addr: s.listen_addr.clone(),
+                })
+                .collect();
+            let req_wire_dtype = self.effective_request_wire_dtype(route);
+            let mut pending_quic: Option<tokio::task::JoinHandle<Result<()>>> = None;
+            let mut chunks = 0u32;
+            let mut chained_chunks = 0u32;
+
+            for (start, end) in chunk_ranges {
+                let offset = prefix_offset
+                    .checked_add(u32::try_from(start).context("prompt too long")?)
+                    .ok_or_else(|| anyhow!("prompt too long"))?;
+                let acts = self
+                    .input
+                    .build_for_rtt(token_input, &tokens[start..end], offset, rtt_ms)
+                    .await?;
+                let stage0_req = Message::ForwardRequest(ForwardRequest {
+                    session_id: session,
+                    sequence_offset: SequenceOffset(offset),
+                    layer_range: route[0].layer_range,
+                    activations: acts,
+                    remaining_hops: Vec::new(),
+                    verify_draft_tokens: None,
+                    discard_output: false,
+                    repetition_penalty: 1.0,
+                    penalty_tokens: Vec::new(),
+                    draft_id: None,
+                    draft_probs: Vec::new(),
+                    adapter_id: self.cfg.adapter_id.clone(),
+                    early_exit_threshold: 1.0,
+                    grammar: None,
+                    prompt_token_len: 0,
+                    wire_dtype: req_wire_dtype,
+                });
+                let stage0_reply = call_stage_within(
+                    &self.net,
+                    self.local.as_ref(),
+                    &route[0].peer_id,
+                    stage0_req,
+                    stage_timeout,
+                )
+                .await
+                .with_context(|| format!("prefill chunk {start}..{end} stage 0"))?;
+                let Message::ForwardResponse(stage0_resp) = stage0_reply else {
+                    bail!(
+                        "stage {} answered prefill with {:?}",
+                        short(&route[0].peer_id),
+                        stage0_reply.message_type()
+                    );
+                };
+                self.net
+                    .registry()
+                    .record_stage_forward(&route[0].peer_id, 1);
+
+                let next_stage = &route[1];
+                if self.is_remote(&next_stage.peer_id) {
+                    tally.add(&stage0_resp.activations);
+                }
+                let downstream_req = Message::ForwardRequest(ForwardRequest {
+                    session_id: session,
+                    sequence_offset: SequenceOffset(offset),
+                    layer_range: next_stage.layer_range,
+                    activations: stage0_resp.activations,
+                    remaining_hops: downstream_hops.clone(),
+                    verify_draft_tokens: None,
+                    discard_output: true,
+                    repetition_penalty: 1.0,
+                    penalty_tokens: Vec::new(),
+                    draft_id: None,
+                    draft_probs: Vec::new(),
+                    adapter_id: self.cfg.adapter_id.clone(),
+                    early_exit_threshold: 1.0,
+                    grammar: None,
+                    prompt_token_len: 0,
+                    wire_dtype: req_wire_dtype,
+                });
+                let net = self.net.clone();
+                let local = self.local.clone();
+                let next_peer = next_stage.peer_id.clone();
+                let prev_task = pending_quic.take();
+                pending_quic = Some(tokio::spawn(async move {
+                    if let Some(prev) = prev_task {
+                        prev.await.context("previous chunk QUIC task panicked")??;
+                    }
+                    let reply = call_stage_within(
+                        &net,
+                        local.as_ref(),
+                        &next_peer,
+                        downstream_req,
+                        chained_timeout,
+                    )
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "prefill chunk {start}..{end} downstream QUIC flush to {}",
+                            short(&next_peer)
+                        )
+                    })?;
+                    let Message::ForwardResponse(_) = reply else {
+                        bail!(
+                            "stage {} answered prefill with {:?}",
+                            short(&next_peer),
+                            reply.message_type()
+                        );
+                    };
+                    net.registry().record_stage_forward(&next_peer, 1);
+                    Ok(())
+                }));
+                chunks += 1;
+                chained_chunks += 1;
+            }
+            if let Some(last) = pending_quic {
+                last.await.context("final chunk QUIC task panicked")??;
+            }
+            return Ok((chunks, chained_chunks));
+        }
+
         let (mut chunks, mut chained_chunks) = (0, 0);
         // Stages need their cache offset to match, so chunks run in order.
         for (start, end) in chunk_ranges {

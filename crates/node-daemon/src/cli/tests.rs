@@ -1530,3 +1530,42 @@ fn test_multi_gpu_cli_flags_and_env_parsing() {
     assert!(from_env.no_multi_gpu);
     assert_eq!(from_env.vram_headroom_mb, Some(768));
 }
+
+#[test]
+fn test_vram_ram_offload_cli_flags_and_env_parsing() {
+    let _env = EnvGuard::acquire();
+    std::env::remove_var("HARMONY_VRAM_BUDGET_MB");
+    std::env::remove_var("HARMONY_RAM_OFFLOAD_MB");
+    std::env::remove_var("HARMONY_KV_VRAM_RESERVE_MB");
+
+    let defaults: Config = parse(&["contribute"]).unwrap().into();
+    assert_eq!(defaults.vram_budget_mb, None);
+    assert_eq!(defaults.ram_offload_mb, 0);
+    assert_eq!(defaults.kv_vram_reserve_mb, None);
+
+    let explicit: Config = parse(&[
+        "--vram-budget-mb",
+        "4096",
+        "--ram-offload-mb",
+        "8192",
+        "--kv-vram-reserve-mb",
+        "512",
+        "contribute",
+    ])
+    .unwrap()
+    .into();
+    assert_eq!(explicit.vram_budget_mb, Some(4096));
+    assert_eq!(explicit.ram_offload_mb, 8192);
+    assert_eq!(explicit.kv_vram_reserve_mb, Some(512));
+
+    std::env::set_var("HARMONY_VRAM_BUDGET_MB", "3500");
+    std::env::set_var("HARMONY_RAM_OFFLOAD_MB", "4096");
+    std::env::set_var("HARMONY_KV_VRAM_RESERVE_MB", "256");
+    let from_env: Config = parse(&["contribute"]).unwrap().into();
+    std::env::remove_var("HARMONY_VRAM_BUDGET_MB");
+    std::env::remove_var("HARMONY_RAM_OFFLOAD_MB");
+    std::env::remove_var("HARMONY_KV_VRAM_RESERVE_MB");
+    assert_eq!(from_env.vram_budget_mb, Some(3500));
+    assert_eq!(from_env.ram_offload_mb, 4096);
+    assert_eq!(from_env.kv_vram_reserve_mb, Some(256));
+}

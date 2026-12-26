@@ -24,6 +24,7 @@ mod grammar_pda;
 pub mod llama_backend;
 pub mod loader;
 pub mod lora;
+pub mod offload;
 pub mod path_safety;
 pub mod speculation;
 pub mod tokenizer;

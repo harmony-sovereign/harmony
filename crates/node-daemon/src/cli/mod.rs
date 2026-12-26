@@ -830,6 +830,18 @@ pub struct CliArgs {
     #[arg(long, value_name = "MB", global = true)]
     pub vram_headroom_mb: Option<u32>,
 
+    /// Explicit usable GPU VRAM budget in MB (overrides auto-probed free VRAM minus 350 MB display reserve; also `HARMONY_VRAM_BUDGET_MB`).
+    #[arg(long, value_name = "MB", global = true)]
+    pub vram_budget_mb: Option<u32>,
+
+    /// Host system-RAM ceiling in MB for overflow layers and cold TurboQuant KV blocks (`0` = strict VRAM-only; also `HARMONY_RAM_OFFLOAD_MB`).
+    #[arg(long, value_name = "MB", global = true)]
+    pub ram_offload_mb: Option<u32>,
+
+    /// Explicit GPU VRAM reserve in MB for resident KV cache (also `HARMONY_KV_VRAM_RESERVE_MB`).
+    #[arg(long, value_name = "MB", global = true)]
+    pub kv_vram_reserve_mb: Option<u32>,
+
     /// Internal guard flag set by the multi-GPU supervisor when spawning per-GPU child workers.
     #[arg(long, hide = true, action = ArgAction::SetTrue, global = true)]
     pub supervisor_child: bool,

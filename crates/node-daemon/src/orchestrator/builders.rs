@@ -47,6 +47,46 @@ pub(super) fn derive_max_kv_cache_bytes(pledge: &ResourcePledge) -> u64 {
     half_mb.max(256).saturating_mul(1024 * 1024)
 }
 
+/// Resolve usable GPU VRAM in MiB, honoring `--vram-budget-mb` override when set.
+pub(super) fn effective_usable_vram_mb(pledge: &ResourcePledge, config: &Config) -> u32 {
+    config.vram_budget_mb.unwrap_or(pledge.vram_mb)
+}
+
+/// Derive a safe resident KV-cache byte budget after subtracting loaded weight VRAM,
+/// activation workspace reserve, and any 2-slot offload staging ring.
+pub(super) fn derive_max_kv_cache_bytes_with_budget(
+    pledge: &ResourcePledge,
+    config: &Config,
+    weight_vram_bytes: u64,
+    workspace_reserve_bytes: u64,
+    staging_ring_bytes: u64,
+) -> u64 {
+    let usable_vram_mb = effective_usable_vram_mb(pledge, config);
+    if usable_vram_mb > 0 {
+        let usable_vram_bytes = u64::from(usable_vram_mb).saturating_mul(1024 * 1024);
+        let overhead = weight_vram_bytes
+            .saturating_add(workspace_reserve_bytes)
+            .saturating_add(staging_ring_bytes);
+        if overhead > 0 {
+            let remaining = usable_vram_bytes.saturating_sub(overhead);
+            return match config.kv_vram_reserve_mb {
+                Some(reserve_mb) => {
+                    remaining.min(u64::from(reserve_mb).saturating_mul(1024 * 1024))
+                }
+                None => remaining,
+            };
+        }
+        let default_half = (usable_vram_bytes / 2)
+            .max(256 * 1024 * 1024)
+            .min(usable_vram_bytes);
+        return match config.kv_vram_reserve_mb {
+            Some(reserve_mb) => default_half.min(u64::from(reserve_mb).saturating_mul(1024 * 1024)),
+            None => default_half,
+        };
+    }
+    derive_max_kv_cache_bytes(pledge)
+}
+
 /// Default VRAM pledge (in GB) when `cuda` or `metal` kernels are compiled and
 /// neither `node-profile.json` nor `--contribute-vram-gb` was provided.
 ///
@@ -58,7 +98,9 @@ pub fn default_gpu_vram_pledge_gb(
     if !gpu_backend_compiled {
         return None;
     }
-    let usable_mb = profile.free_vram_mb().saturating_sub(350);
+    let usable_mb = profile
+        .free_vram_mb()
+        .saturating_sub(compute_plane::offload::GPU_DISPLAY_RESERVE_MB);
     let whole_gb = usable_mb / 1024;
     (whole_gb >= 1).then(|| f64::from(whole_gb))
 }
@@ -236,17 +278,45 @@ pub(super) async fn build_engine(
         let security = model_load_security(config);
         let kv_quant = config.kv_quant;
         let lora_cache_mb = config.lora_cache_mb;
-        let cpu_auto_tq = pledge.vram_mb == 0;
-        let max_kv_bytes = derive_max_kv_cache_bytes(pledge);
+        let cpu_auto_tq = pledge.vram_mb == 0 && config.vram_budget_mb.unwrap_or(0) == 0;
+        let usable_vram_mb = effective_usable_vram_mb(pledge, config);
+        let usable_vram_bytes = u64::from(usable_vram_mb).saturating_mul(1024 * 1024);
+        let ram_offload_bytes = u64::from(config.ram_offload_mb).saturating_mul(1024 * 1024);
+        let configure_vram_budget = config.vram_budget_mb.is_some() || config.ram_offload_mb > 0;
+        let pledge_clone = *pledge;
+        let config_clone = config.clone();
         let tok_ref = tokenizer.clone();
         // Reading headers and parsing config is blocking file I/O.
         let open_res = tokio::task::spawn_blocking(move || {
             CandleSliceBackend::from_file_with_security(&file, preference, &security).map(|b| {
-                b.with_kv_quant_mode(kv_quant)
+                let profile = b.memory_profile();
+                let est_slice_layers =
+                    u64::from(b.n_layers().min(config_clone.max_slice_layers.max(1)));
+                let est_weights = est_slice_layers.saturating_mul(profile.per_layer_weight_bytes);
+                let staging_ring = if ram_offload_bytes > 0 && est_weights > usable_vram_bytes {
+                    2u64.saturating_mul(profile.per_layer_weight_bytes)
+                } else {
+                    0
+                };
+                let max_kv_bytes = derive_max_kv_cache_bytes_with_budget(
+                    &pledge_clone,
+                    &config_clone,
+                    est_weights.min(usable_vram_bytes),
+                    compute_plane::offload::DEFAULT_WORKSPACE_RESERVE_BYTES,
+                    staging_ring,
+                )
+                .max(1);
+                let mut b = b
+                    .with_kv_quant_mode(kv_quant)
                     .with_ram_constrained_auto(cpu_auto_tq)
                     .with_lora_cache_mb(lora_cache_mb)
                     .with_max_kv_cache_bytes(max_kv_bytes)
-                    .with_tokenizer(tok_ref.as_ref())
+                    .with_ram_offload_bytes(ram_offload_bytes)
+                    .with_tokenizer(tok_ref.as_ref());
+                if configure_vram_budget {
+                    b = b.with_usable_vram_bytes(usable_vram_bytes);
+                }
+                b
             })
         })
         .await

@@ -174,6 +174,12 @@ pub struct Config {
     pub no_multi_gpu: bool,
     /// Per-GPU WDDM/OS VRAM headroom in MB (`--vram-headroom-mb`).
     pub vram_headroom_mb: Option<u32>,
+    /// Explicit usable GPU VRAM budget in MB (`--vram-budget-mb`).
+    pub vram_budget_mb: Option<u32>,
+    /// Host system-RAM ceiling in MB for overflow layers and cold KV blocks (`--ram-offload-mb`; `0` = strict VRAM-only).
+    pub ram_offload_mb: u32,
+    /// Explicit GPU VRAM reserve in MB for resident KV cache (`--kv-vram-reserve-mb`).
+    pub kv_vram_reserve_mb: Option<u32>,
     /// Internal flag preventing recursive supervision in child worker processes (`--supervisor-child`).
     pub supervisor_child: bool,
 }
@@ -383,6 +389,9 @@ impl Default for Config {
             gpu_index: None,
             no_multi_gpu: false,
             vram_headroom_mb: None,
+            vram_budget_mb: None,
+            ram_offload_mb: 0,
+            kv_vram_reserve_mb: None,
             supervisor_child: false,
         }
     }
@@ -875,6 +884,24 @@ impl From<CliArgs> for Config {
             no_multi_gpu: a.no_multi_gpu || env_flag_is_true("HARMONY_NO_MULTI_GPU"),
             vram_headroom_mb: a.vram_headroom_mb.or_else(|| {
                 std::env::var("HARMONY_VRAM_HEADROOM_MB")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+            }),
+            vram_budget_mb: a.vram_budget_mb.or_else(|| {
+                std::env::var("HARMONY_VRAM_BUDGET_MB")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+            }),
+            ram_offload_mb: a
+                .ram_offload_mb
+                .or_else(|| {
+                    std::env::var("HARMONY_RAM_OFFLOAD_MB")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u32>().ok())
+                })
+                .unwrap_or(0),
+            kv_vram_reserve_mb: a.kv_vram_reserve_mb.or_else(|| {
+                std::env::var("HARMONY_KV_VRAM_RESERVE_MB")
                     .ok()
                     .and_then(|v| v.trim().parse::<u32>().ok())
             }),

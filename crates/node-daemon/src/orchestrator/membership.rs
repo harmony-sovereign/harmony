@@ -221,20 +221,53 @@ impl Orchestrator {
                 };
                 let kv_quant = self.config.kv_quant;
                 let lora_cache_mb = self.config.lora_cache_mb;
-                let cpu_auto_tq = self.pledge.vram_mb == 0;
-                let max_kv_bytes = super::builders::derive_max_kv_cache_bytes(&self.pledge);
+                let cpu_auto_tq =
+                    self.pledge.vram_mb == 0 && self.config.vram_budget_mb.unwrap_or(0) == 0;
+                let usable_vram_mb =
+                    super::builders::effective_usable_vram_mb(&self.pledge, &self.config);
+                let usable_vram_bytes = u64::from(usable_vram_mb).saturating_mul(1024 * 1024);
+                let ram_offload_bytes =
+                    u64::from(self.config.ram_offload_mb).saturating_mul(1024 * 1024);
+                let configure_vram_budget =
+                    self.config.vram_budget_mb.is_some() || self.config.ram_offload_mb > 0;
+                let pledge_clone = self.pledge;
+                let config_clone = self.config.clone();
                 let tok_ref = self.tokenizer.clone();
                 let wire_dtype = self.config.effective_wire_dtype();
                 let candle = tokio::task::spawn_blocking(move || {
                     CandleSliceBackend::from_file_with_security(&path, preference, &security).map(
                         |b| {
-                            b.with_kv_quant_mode(kv_quant)
+                            let profile = b.memory_profile();
+                            let est_weights = u64::from(layers.layer_count())
+                                .saturating_mul(profile.per_layer_weight_bytes);
+                            let staging_ring =
+                                if ram_offload_bytes > 0 && est_weights > usable_vram_bytes {
+                                    2u64.saturating_mul(profile.per_layer_weight_bytes)
+                                } else {
+                                    0
+                                };
+                            let max_kv_bytes =
+                                super::builders::derive_max_kv_cache_bytes_with_budget(
+                                    &pledge_clone,
+                                    &config_clone,
+                                    est_weights.min(usable_vram_bytes),
+                                    compute_plane::offload::DEFAULT_WORKSPACE_RESERVE_BYTES,
+                                    staging_ring,
+                                )
+                                .max(1);
+                            let mut b = b
+                                .with_kv_quant_mode(kv_quant)
                                 .with_ram_constrained_auto(cpu_auto_tq)
                                 .with_lora_cache_mb(lora_cache_mb)
                                 .with_max_kv_cache_bytes(max_kv_bytes)
+                                .with_ram_offload_bytes(ram_offload_bytes)
                                 .with_early_exit_enabled(early_exit_enabled)
                                 .with_wire_dtype(wire_dtype)
-                                .with_tokenizer(tok_ref.as_ref())
+                                .with_tokenizer(tok_ref.as_ref());
+                            if configure_vram_budget {
+                                b = b.with_usable_vram_bytes(usable_vram_bytes);
+                            }
+                            b
                         },
                     )
                 })
@@ -269,8 +302,18 @@ impl Orchestrator {
                         let security = super::builders::model_load_security(&self.config);
                         let kv_quant = self.config.kv_quant;
                         let lora_cache_mb = self.config.lora_cache_mb;
-                        let cpu_auto_tq = self.pledge.vram_mb == 0;
-                        let max_kv_bytes = super::builders::derive_max_kv_cache_bytes(&self.pledge);
+                        let cpu_auto_tq = self.pledge.vram_mb == 0
+                            && self.config.vram_budget_mb.unwrap_or(0) == 0;
+                        let usable_vram_mb =
+                            super::builders::effective_usable_vram_mb(&self.pledge, &self.config);
+                        let usable_vram_bytes =
+                            u64::from(usable_vram_mb).saturating_mul(1024 * 1024);
+                        let ram_offload_bytes =
+                            u64::from(self.config.ram_offload_mb).saturating_mul(1024 * 1024);
+                        let configure_vram_budget =
+                            self.config.vram_budget_mb.is_some() || self.config.ram_offload_mb > 0;
+                        let pledge_clone = self.pledge;
+                        let config_clone = self.config.clone();
                         let tok_ref = self.tokenizer.clone();
                         let wire_dtype = self.config.effective_wire_dtype();
                         let candle = tokio::task::spawn_blocking(move || {
@@ -278,13 +321,37 @@ impl Orchestrator {
                                 &path, preference, &security,
                             )
                             .map(|b| {
-                                b.with_kv_quant_mode(kv_quant)
+                                let profile = b.memory_profile();
+                                let est_weights = u64::from(layers.layer_count())
+                                    .saturating_mul(profile.per_layer_weight_bytes);
+                                let staging_ring =
+                                    if ram_offload_bytes > 0 && est_weights > usable_vram_bytes {
+                                        2u64.saturating_mul(profile.per_layer_weight_bytes)
+                                    } else {
+                                        0
+                                    };
+                                let max_kv_bytes =
+                                    super::builders::derive_max_kv_cache_bytes_with_budget(
+                                        &pledge_clone,
+                                        &config_clone,
+                                        est_weights.min(usable_vram_bytes),
+                                        compute_plane::offload::DEFAULT_WORKSPACE_RESERVE_BYTES,
+                                        staging_ring,
+                                    )
+                                    .max(1);
+                                let mut b = b
+                                    .with_kv_quant_mode(kv_quant)
                                     .with_ram_constrained_auto(cpu_auto_tq)
                                     .with_lora_cache_mb(lora_cache_mb)
                                     .with_max_kv_cache_bytes(max_kv_bytes)
+                                    .with_ram_offload_bytes(ram_offload_bytes)
                                     .with_early_exit_enabled(early_exit_enabled)
                                     .with_wire_dtype(wire_dtype)
-                                    .with_tokenizer(tok_ref.as_ref())
+                                    .with_tokenizer(tok_ref.as_ref());
+                                if configure_vram_budget {
+                                    b = b.with_usable_vram_bytes(usable_vram_bytes);
+                                }
+                                b
                             })
                         })
                         .await
