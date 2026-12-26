@@ -52,6 +52,23 @@ fn de_with_limit<T: DeserializeOwned>(payload: &[u8], max_len: usize) -> Result<
         .map_err(|e| ProtocolError::Serialization(e.to_string()))
 }
 
+fn de_bin_ctrl_with_limit<T: DeserializeOwned>(
+    tag: MessageType,
+    payload: &[u8],
+    max_len: usize,
+) -> Result<T> {
+    codec_with_limit(max_len).deserialize(payload).map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("Slice had bytes remaining after deserialization") {
+            ProtocolError::Serialization(format!(
+                "{msg} (message tag {tag:?}, wire_version={WIRE_VERSION}; peer binary may be running an older/newer build — rebuild both gateway and workers)"
+            ))
+        } else {
+            ProtocolError::Serialization(msg)
+        }
+    })
+}
+
 fn ser_into<T: Serialize>(buf: &mut BytesMut, value: &T) -> Result<()> {
     let size = codec()
         .serialized_size(value)
@@ -150,6 +167,19 @@ struct ForwardResponseControlV5Ext<'a> {
     scale_factors: &'a Option<Vec<f32>>,
     block_size: Option<u16>,
     stage_telemetry: &'a [StageHopTelemetry],
+}
+
+#[derive(Deserialize)]
+struct ForwardResponseLegacyOwned {
+    session_id: SessionId,
+    sequence_offset: SequenceOffset,
+    layer_range: LayerRange,
+    activations: TensorPayload,
+    compute_micros: u64,
+    verification: Option<VerificationResult>,
+    early_exit: Option<EarlyExitDecision>,
+    stage_kv_stored_bytes: u64,
+    stage_kv_fp16_bytes: u64,
 }
 
 #[derive(Deserialize)]
@@ -520,8 +550,11 @@ pub fn decode_frame_body_bytes_with_limit(body: Bytes, max_len: usize) -> Result
     match kind {
         MessageType::ForwardRequestBin => {
             let (ctrl_end, hdr, data) = decode_binary_activation_parts(&body)?;
-            let ctrl: ForwardRequestControlOwned =
-                de_with_limit(&body[HEADER_BYTES + 4..ctrl_end], effective_max)?;
+            let ctrl: ForwardRequestControlOwned = de_bin_ctrl_with_limit(
+                MessageType::ForwardRequestBin,
+                &body[HEADER_BYTES + 4..ctrl_end],
+                effective_max,
+            )?;
             let dtype = hdr.dtype.to_data_type(ctrl.block_size)?;
             let activations = TensorPayload {
                 shape: hdr.shape_vec(),
@@ -581,7 +614,11 @@ pub fn decode_frame_body_bytes_with_limit(body: Bytes, max_len: usize) -> Result
                     ext.stage_telemetry,
                 )
             } else {
-                let legacy: ForwardResponseControlOwned = de_with_limit(ctrl_slice, effective_max)?;
+                let legacy: ForwardResponseControlOwned = de_bin_ctrl_with_limit(
+                    MessageType::ForwardResponseBin,
+                    ctrl_slice,
+                    effective_max,
+                )?;
                 (
                     legacy.session_id,
                     legacy.sequence_offset,
@@ -619,8 +656,11 @@ pub fn decode_frame_body_bytes_with_limit(body: Bytes, max_len: usize) -> Result
         }
         MessageType::VerifyBatchRequestBin => {
             let (ctrl_end, hdr, data) = decode_binary_activation_parts(&body)?;
-            let ctrl: VerifyBatchRequestControlOwned =
-                de_with_limit(&body[HEADER_BYTES + 4..ctrl_end], effective_max)?;
+            let ctrl: VerifyBatchRequestControlOwned = de_bin_ctrl_with_limit(
+                MessageType::VerifyBatchRequestBin,
+                &body[HEADER_BYTES + 4..ctrl_end],
+                effective_max,
+            )?;
             let dtype = hdr.dtype.to_data_type(ctrl.block_size)?;
             let activations = TensorPayload {
                 shape: hdr.shape_vec(),
@@ -687,7 +727,26 @@ pub fn decode_frame_body_with_limit(body: &[u8], max_len: usize) -> Result<Messa
         MessageType::PeerDirectorySync => Message::PeerDirectorySync(de!(payload)?),
         MessageType::PublishCentroids => Message::PublishCentroids(de!(payload)?),
         MessageType::ForwardRequest => Message::ForwardRequest(de!(payload)?),
-        MessageType::ForwardResponse => Message::ForwardResponse(de!(payload)?),
+        MessageType::ForwardResponse => {
+            if let Ok(resp) = de_with_limit::<ForwardResponse>(payload, effective_max) {
+                Message::ForwardResponse(resp)
+            } else {
+                let legacy: ForwardResponseLegacyOwned =
+                    de_bin_ctrl_with_limit(MessageType::ForwardResponse, payload, effective_max)?;
+                Message::ForwardResponse(ForwardResponse {
+                    session_id: legacy.session_id,
+                    sequence_offset: legacy.sequence_offset,
+                    layer_range: legacy.layer_range,
+                    activations: legacy.activations,
+                    compute_micros: legacy.compute_micros,
+                    verification: legacy.verification,
+                    early_exit: legacy.early_exit,
+                    stage_kv_stored_bytes: legacy.stage_kv_stored_bytes,
+                    stage_kv_fp16_bytes: legacy.stage_kv_fp16_bytes,
+                    stage_telemetry: Vec::new(),
+                })
+            }
+        }
         MessageType::VerifyBatchRequest => Message::VerifyBatchRequest(de!(payload)?),
         MessageType::VerifyBatchResponse => Message::VerifyBatchResponse(de!(payload)?),
         MessageType::EvictCacheRequest => Message::EvictCacheRequest(de!(payload)?),

@@ -1013,3 +1013,179 @@ fn binary_activation_int8_sets_flag_quant_int8_and_decodes_legacy_planar() {
         panic!("expected ForwardRequest");
     }
 }
+
+#[test]
+fn aswt_int8_and_fp16_prefill_23_tokens_and_single_token_decode_round_trip() {
+    let reassemble = |chunks: Vec<bytes::Bytes>| -> bytes::Bytes {
+        let mut body = bytes::BytesMut::from(&chunks[0][LEN_PREFIX_BYTES..]);
+        for c in chunks.into_iter().skip(1) {
+            body.extend_from_slice(&c);
+        }
+        body.freeze()
+    };
+
+    for (wire_dtype, is_int8) in [(WireDType::Int8PerToken, true), (WireDType::F16, false)] {
+        let prefill_tokens: Vec<u32> = (100..123).collect();
+        let prefill_req = Message::ForwardRequest(ForwardRequest {
+            session_id: SessionId(23),
+            sequence_offset: SequenceOffset(0),
+            layer_range: LayerRange { start: 0, end: 12 },
+            activations: TensorPayload::from_token_ids(&prefill_tokens),
+            remaining_hops: vec![PipelineHop {
+                peer_id: "stage-1".into(),
+                listen_addr: "127.0.0.1:7778".into(),
+                layer_range: LayerRange { start: 12, end: 28 },
+            }],
+            verify_draft_tokens: None,
+            discard_output: true,
+            repetition_penalty: 1.0,
+            penalty_tokens: Vec::new(),
+            draft_id: None,
+            draft_probs: Vec::new(),
+            adapter_id: None,
+            early_exit_threshold: 1.0,
+            grammar: None,
+            prompt_token_len: 23,
+            wire_dtype: Some(wire_dtype),
+        });
+        let p_chunks = encode_frame_chunks(&prefill_req).unwrap();
+        assert_eq!(
+            decode_frame_body_bytes(reassemble(p_chunks)).unwrap(),
+            prefill_req
+        );
+
+        for seq_len in [23usize, 1usize] {
+            let vals: Vec<f32> = (0..(seq_len * 64))
+                .map(|i| ((i % 17) as f32 - 8.0) * 0.125)
+                .collect();
+            let payload = if is_int8 {
+                TensorPayload::from_int8_per_token(vec![1, seq_len as u32, 64], &vals).unwrap()
+            } else {
+                TensorPayload::from_f16(vec![1, seq_len as u32, 64], &vals)
+            };
+            let fwd_req = Message::ForwardRequest(ForwardRequest {
+                session_id: SessionId(23),
+                sequence_offset: SequenceOffset(if seq_len == 1 { 23 } else { 0 }),
+                layer_range: LayerRange { start: 12, end: 28 },
+                activations: payload.clone(),
+                remaining_hops: Vec::new(),
+                verify_draft_tokens: None,
+                discard_output: false,
+                repetition_penalty: 1.0,
+                penalty_tokens: Vec::new(),
+                draft_id: None,
+                draft_probs: Vec::new(),
+                adapter_id: None,
+                early_exit_threshold: 1.0,
+                grammar: None,
+                prompt_token_len: 23,
+                wire_dtype: Some(wire_dtype),
+            });
+            let req_chunks = encode_frame_chunks(&fwd_req).unwrap();
+            assert_eq!(
+                decode_frame_body_bytes(reassemble(req_chunks)).unwrap(),
+                fwd_req
+            );
+
+            let fwd_resp = Message::ForwardResponse(ForwardResponse {
+                session_id: SessionId(23),
+                sequence_offset: SequenceOffset(0),
+                layer_range: LayerRange { start: 0, end: 12 },
+                activations: payload,
+                compute_micros: 250,
+                verification: None,
+                early_exit: None,
+                stage_kv_stored_bytes: 1024,
+                stage_kv_fp16_bytes: 4096,
+                stage_telemetry: vec![StageHopTelemetry {
+                    peer_id: "073229d3".into(),
+                    layer_range: LayerRange { start: 0, end: 12 },
+                    compute_micros: 250,
+                    downstream_network_micros: 0,
+                    outbound_wire_dtype: Some(wire_dtype),
+                    outbound_wire_bytes: 512,
+                }],
+            });
+            let resp_chunks = encode_frame_chunks(&fwd_resp).unwrap();
+            assert_eq!(
+                decode_frame_body_bytes(reassemble(resp_chunks)).unwrap(),
+                fwd_resp
+            );
+        }
+    }
+}
+
+#[test]
+fn legacy_forward_response_tag17_decodes_without_stage_telemetry_and_trailing_bytes_gives_diagnostic(
+) {
+    #[derive(Serialize)]
+    struct LegacyForwardResponseTag17 {
+        session_id: SessionId,
+        sequence_offset: SequenceOffset,
+        layer_range: LayerRange,
+        activations: TensorPayload,
+        compute_micros: u64,
+        verification: Option<VerificationResult>,
+        early_exit: Option<EarlyExitDecision>,
+        stage_kv_stored_bytes: u64,
+        stage_kv_fp16_bytes: u64,
+    }
+
+    let legacy = LegacyForwardResponseTag17 {
+        session_id: SessionId(9),
+        sequence_offset: SequenceOffset(0),
+        layer_range: LayerRange { start: 0, end: 12 },
+        activations: TensorPayload::new(vec![1, 0, 0], DataType::Fp32, Vec::new()),
+        compute_micros: 321,
+        verification: None,
+        early_exit: None,
+        stage_kv_stored_bytes: 128,
+        stage_kv_fp16_bytes: 512,
+    };
+    let mut legacy_body = Vec::new();
+    legacy_body.push(WIRE_VERSION);
+    legacy_body.push(MessageType::ForwardResponse as u8);
+    codec().serialize_into(&mut legacy_body, &legacy).unwrap();
+    let decoded =
+        decode_frame_body(&legacy_body).expect("legacy tag 17 ForwardResponse must decode");
+    match decoded {
+        Message::ForwardResponse(resp) => {
+            assert_eq!(resp.compute_micros, 321);
+            assert!(resp.stage_telemetry.is_empty());
+        }
+        other => panic!("expected ForwardResponse, got {other:?}"),
+    }
+
+    let raw_f16 = TensorPayload::from_f16(vec![1, 1, 2], &[1.0, 2.0]);
+    let mut ctrl_bytes = codec()
+        .serialize(&ForwardResponseControl {
+            session_id: SessionId(9),
+            sequence_offset: SequenceOffset(0),
+            layer_range: LayerRange { start: 0, end: 12 },
+            compute_micros: 100,
+            verification: &None,
+            early_exit: None,
+            stage_kv_stored_bytes: 0,
+            stage_kv_fp16_bytes: 0,
+            scale_factors: &None,
+            block_size: None,
+        })
+        .unwrap();
+    ctrl_bytes.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+    let hdr = ActivationHeader::from_payload(SessionId(9), &raw_f16).unwrap();
+    let mut bad_body = bytes::BytesMut::new();
+    bad_body.put_u8(WIRE_VERSION);
+    bad_body.put_u8(MessageType::ForwardResponseBin as u8);
+    bad_body.put_u32_le(ctrl_bytes.len() as u32);
+    bad_body.extend_from_slice(&ctrl_bytes);
+    hdr.encode_into(&mut bad_body);
+    bad_body.extend_from_slice(&raw_f16.data);
+
+    let err = decode_frame_body_bytes(bad_body.freeze()).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("Slice had bytes remaining after deserialization")
+            && msg.contains("peer binary"),
+        "expected clear diagnostic for trailing bytes, got: {msg}"
+    );
+}
