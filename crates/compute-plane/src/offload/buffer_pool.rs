@@ -1,9 +1,12 @@
-//! Fixed 2-slot ping-pong staging ring for double-buffered H2D weight transfer.
+//! Configurable ping-pong / ring DMA staging pool for overlapped H2D weight transfer.
+//!
+//! Each GPU device / loaded slice owns its own [`OffloadBufferPool`] instance,
+//! using temporal `ping`/`pong` (`front`/`back`) staging buffers—never shared across GPUs.
 
 use crate::candle_backend::{engine_err, CResult};
 use std::time::Instant;
 
-/// Fixed ping-pong ring depth (`slot[0]` and `slot[1]`).
+/// Default temporal ping-pong ring depth (`ping` / `pong` DMA staging buffers).
 pub const DEFAULT_STAGING_RING_SLOTS: usize = 2;
 
 /// Single reusable staging slot inside [`OffloadBufferPool`].
@@ -102,9 +105,10 @@ pub struct OffloadTelemetry {
     pub pool_allocations: u64,
 }
 
-/// Fixed 2-slot ping-pong staging ring (`slot[0]`, `slot[1]`) allocated once at slice load.
+/// Per-slice temporal ping-pong DMA staging ring (`ping`/`pong` or `front`/`back` buffers,
+/// defaulting to [`DEFAULT_STAGING_RING_SLOTS`] = 2) allocated once at slice load.
 pub struct OffloadBufferPool<T> {
-    slots: [StagingSlot<T>; DEFAULT_STAGING_RING_SLOTS],
+    slots: Box<[StagingSlot<T>]>,
     max_staging_bytes: usize,
     allocations_count: u64,
     total_h2d_transfers: u64,
@@ -112,34 +116,58 @@ pub struct OffloadBufferPool<T> {
 }
 
 impl<T: Send> OffloadBufferPool<T> {
-    /// Allocate the 2-slot ping-pong ring once, bounded by `max_staging_bytes`.
+    /// Allocate the default 2-slot (`ping`/`pong`) staging ring once, bounded by `max_staging_bytes`.
     pub fn new(slot_capacity_bytes: usize, max_staging_bytes: usize) -> CResult<Self> {
+        Self::with_ring_slots(
+            DEFAULT_STAGING_RING_SLOTS,
+            slot_capacity_bytes,
+            max_staging_bytes,
+        )
+    }
+
+    /// Allocate a configurable `ring_slots` (`>= 2`) DMA staging ring once at slice load,
+    /// bounded by `max_staging_bytes`.
+    pub fn with_ring_slots(
+        ring_slots: usize,
+        slot_capacity_bytes: usize,
+        max_staging_bytes: usize,
+    ) -> CResult<Self> {
+        if ring_slots < 2 {
+            return Err(engine_err(format!(
+                "staging ring requires at least 2 ping/pong slots (got {ring_slots})"
+            )));
+        }
         let total_required = slot_capacity_bytes
-            .checked_mul(DEFAULT_STAGING_RING_SLOTS)
+            .checked_mul(ring_slots)
             .ok_or_else(|| engine_err("staging pool size overflows usize"))?;
         if total_required > max_staging_bytes {
             return Err(engine_err(format!(
-                "2-slot staging pool ({total_required} bytes) exceeds max_staging_bytes ({max_staging_bytes} bytes)"
+                "{ring_slots}-slot staging pool ({total_required} bytes) exceeds max_staging_bytes ({max_staging_bytes} bytes)"
             )));
         }
+        let slots: Vec<StagingSlot<T>> = (0..ring_slots)
+            .map(|_| StagingSlot::new(slot_capacity_bytes))
+            .collect();
         Ok(Self {
-            slots: [
-                StagingSlot::new(slot_capacity_bytes),
-                StagingSlot::new(slot_capacity_bytes),
-            ],
+            slots: slots.into_boxed_slice(),
             max_staging_bytes,
-            allocations_count: DEFAULT_STAGING_RING_SLOTS as u64,
+            allocations_count: ring_slots as u64,
             total_h2d_transfers: 0,
             last_step_h2d_ms: 0.0,
         })
     }
 
-    /// Configured maximum total staging bytes across both slots.
+    /// Configured number of temporal DMA staging slots in this ring (`>= 2`).
+    pub fn ring_slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Configured maximum total staging bytes across all ring slots.
     pub fn max_staging_bytes(&self) -> usize {
         self.max_staging_bytes
     }
 
-    /// Number of slot allocations performed (remains `2` after startup).
+    /// Number of slot allocations performed (remains equal to `ring_slots` after startup).
     pub fn allocations_count(&self) -> u64 {
         self.allocations_count
     }
@@ -154,15 +182,17 @@ impl<T: Send> OffloadBufferPool<T> {
         self.last_step_h2d_ms
     }
 
-    /// Borrow the underlying `[slot0, slot1]` pointers for zero-reallocation verification.
-    pub fn slot_buffer_ptrs(&self) -> [usize; DEFAULT_STAGING_RING_SLOTS] {
-        [self.slots[0].buffer_ptr(), self.slots[1].buffer_ptr()]
+    /// Borrow the underlying staging buffer pointers (`ping`, `pong`, ...) for
+    /// zero-reallocation and zero-cross-device-aliasing verification.
+    pub fn slot_buffer_ptrs(&self) -> Vec<usize> {
+        self.slots.iter().map(StagingSlot::buffer_ptr).collect()
     }
 
-    /// Execute `layer_indices` with double-buffered ping-pong overlap:
-    /// 1. Stage `layer_indices[0]` into `slot[0]`.
-    /// 2. For each `i`: concurrently stage `layer_indices[i + 1]` into `slot[(i + 1) % 2]`
-    ///    while executing `execute_fn` on `slot[i % 2]`.
+    /// Execute `layer_indices` with double-buffered temporal `ping`/`pong` overlap:
+    /// 1. Prime the `front` (`ping`) buffer with `layer_indices[0]`.
+    /// 2. For each `i`: concurrently stage `layer_indices[i + 1]` into the `back` (`pong`)
+    ///    buffer `ring[(i + 1) % N]` while executing `execute_fn` on the `front` (`ping`)
+    ///    buffer `ring[i % N]`.
     pub fn run_pipelined<S, E>(
         &mut self,
         layer_indices: &[u16],
@@ -178,28 +208,32 @@ impl<T: Send> OffloadBufferPool<T> {
             return Ok(());
         }
 
+        let ring_len = self.slots.len();
         let mut h2d_ns: u128 = 0;
 
-        // Prime slot[0] with the first RAM-staged layer.
+        // Prime the initial front (ping) buffer with the first RAM-staged layer.
         let t0 = Instant::now();
         stage_fn(layer_indices[0], &mut self.slots[0])?;
         h2d_ns = h2d_ns.saturating_add(t0.elapsed().as_nanos());
         self.total_h2d_transfers = self.total_h2d_transfers.saturating_add(1);
 
-        let (slot0, slot1) = self.slots.split_at_mut(1);
-        let s0 = &mut slot0[0];
-        let s1 = &mut slot1[0];
-
         for i in 0..layer_indices.len() {
             let cur_layer = layer_indices[i];
             let next_layer = layer_indices.get(i + 1).copied();
-            let (exec_slot, stage_slot) = if i % 2 == 0 {
-                (&*s0, &mut *s1)
-            } else {
-                (&*s1, &mut *s0)
-            };
+            let exec_idx = i % ring_len;
+            let stage_idx = (i + 1) % ring_len;
 
             if let Some(next_l) = next_layer {
+                // `ring_len >= 2` guarantees `exec_idx != stage_idx`.
+                let (exec_slot, stage_slot): (&StagingSlot<T>, &mut StagingSlot<T>) =
+                    if exec_idx < stage_idx {
+                        let (left, right) = self.slots.split_at_mut(stage_idx);
+                        (&left[exec_idx], &mut right[0])
+                    } else {
+                        let (left, right) = self.slots.split_at_mut(exec_idx);
+                        (&right[0], &mut left[stage_idx])
+                    };
+
                 let mut stage_elapsed_ns: u128 = 0;
                 let (exec_res, stage_res) = std::thread::scope(|scope| {
                     let stage_handle = scope.spawn(|| {
@@ -221,7 +255,7 @@ impl<T: Send> OffloadBufferPool<T> {
                 stage_res?;
                 exec_res?;
             } else {
-                execute_fn(cur_layer, exec_slot)?;
+                execute_fn(cur_layer, &self.slots[exec_idx])?;
             }
         }
 

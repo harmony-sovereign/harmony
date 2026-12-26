@@ -14,8 +14,9 @@ pub const DEFAULT_WORKSPACE_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
 /// Conservative PCIe Gen3/Gen4 x16 effective H2D bandwidth (~12 GiB/s) in bytes/ms.
 pub const DEFAULT_H2D_BANDWIDTH_BYTES_PER_MS: u64 = 12 * 1024 * 1024;
 
-/// Number of ping-pong staging slots reserved in VRAM when RAM staging is active.
-const STAGING_RING_SLOTS: u64 = 2;
+/// Number of temporal ping-pong (`front`/`back`) DMA staging buffers reserved in VRAM
+/// per slice when RAM staging is active.
+const STAGING_RING_SLOTS: u64 = crate::offload::DEFAULT_STAGING_RING_SLOTS as u64;
 
 /// Output of [`compute_layer_offload_plan`] partitioning a slice across VRAM and host RAM.
 #[derive(Debug, Clone, PartialEq)]

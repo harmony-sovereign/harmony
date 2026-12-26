@@ -332,3 +332,141 @@ fn planner_handles_invalid_inputs_gpu_only_gpu_redundancy_and_bare_ip() {
     assert_eq!(gpu_redundancy.range, Some(LayerRange { start: 0, end: 16 }));
     assert!(!gpu_redundancy.is_standby_fallback);
 }
+
+#[test]
+fn heterogeneous_four_and_ten_gpu_clusters_pack_all_gpus_before_ram_spillover() {
+    let planner = HardwareAwarePlanner;
+    let total_layers: u16 = 80;
+    let layer_mem_mb: u32 = 1024; // 1 GB per layer -> 80 GB total model
+    let kv_headroom_mb: u32 = 1024; // 1 GB KV headroom per GPU
+
+    // Case A: 4-GPU heterogeneous cluster (6GB, 8GB, 12GB, 24GB -> 5, 7, 11, 23 = 46 layers < 80).
+    // All 4 GPUs MUST receive contiguous layer assignments first; only after all 4 GPUs are packed
+    // does a CPU/RAM worker fill the remaining uncovered layers [46, 80).
+    let four_gpu_vrams = [6144u32, 8192, 12288, 24576];
+    let mut existing = Vec::new();
+    let mut expected_cursor = 0u16;
+    for (idx, &vram_mb) in four_gpu_vrams.iter().enumerate() {
+        let decision = planner.plan_slice(&PlacementRequest {
+            total_layers,
+            layer_mem_mb,
+            max_slice_layers: 8,
+            max_slice_explicit: false,
+            pledged_ram_mb: 32768,
+            pledged_vram_mb: vram_mb,
+            kv_headroom_mb,
+            claimant_host_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 10 + idx as u8))),
+            spillover_policy: SpilloverPolicy::GpuPreferred,
+            force_stages: None,
+            existing_peers: &existing,
+        });
+        let fit = ((vram_mb - kv_headroom_mb) / layer_mem_mb) as u16;
+        let expected_range = LayerRange {
+            start: expected_cursor,
+            end: expected_cursor + fit,
+        };
+        assert_eq!(decision.range, Some(expected_range));
+        assert!(!decision.is_standby_fallback);
+        existing.push(cap(
+            &format!("gpu-{idx}"),
+            expected_range.start,
+            expected_range.end,
+            vram_mb,
+            32768,
+            &format!("192.168.0.{}:7777", 10 + idx),
+        ));
+        expected_cursor = expected_range.end;
+    }
+    assert_eq!(expected_cursor, 46);
+
+    // Now that all 4 GPUs are exhausted and layers [46, 80) remain uncovered,
+    // GpuOnly rejects CPU spillover, while GpuPreferred allows CPU hot-path spillover for [46, 80).
+    let cpu_rejected = planner.plan_slice(&PlacementRequest {
+        total_layers,
+        layer_mem_mb,
+        max_slice_layers: 40,
+        max_slice_explicit: true,
+        pledged_ram_mb: 65536,
+        pledged_vram_mb: 0,
+        kv_headroom_mb: 0,
+        claimant_host_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 99))),
+        spillover_policy: SpilloverPolicy::GpuOnly,
+        force_stages: None,
+        existing_peers: &existing,
+    });
+    assert_eq!(cpu_rejected.range, None);
+
+    let cpu_spill = planner.plan_slice(&PlacementRequest {
+        total_layers,
+        layer_mem_mb,
+        max_slice_layers: 40,
+        max_slice_explicit: true,
+        pledged_ram_mb: 65536,
+        pledged_vram_mb: 0,
+        kv_headroom_mb: 0,
+        claimant_host_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 99))),
+        spillover_policy: SpilloverPolicy::GpuPreferred,
+        force_stages: None,
+        existing_peers: &existing,
+    });
+    assert_eq!(cpu_spill.range, Some(LayerRange { start: 46, end: 80 }));
+    assert!(!cpu_spill.is_standby_fallback);
+
+    // Case B: 10-GPU heterogeneous cluster (6GB/8GB/12GB/24GB cards -> aggregate 92 layers >= 80).
+    // All 80 layers fit across the GPUs with ZERO CPU/RAM hot-path spillover; a CPU node joining
+    // afterwards is strictly marked as standby fallback.
+    let ten_gpu_vrams = [
+        6144u32, 8192, 12288, 24576, 6144, 8192, 12288, 24576, 6144, 8192,
+    ];
+    let mut existing_10 = Vec::new();
+    let mut cursor_10 = 0u16;
+    let mut gpus_assigned = 0usize;
+    for (idx, &vram_mb) in ten_gpu_vrams.iter().enumerate() {
+        let decision = planner.plan_slice(&PlacementRequest {
+            total_layers,
+            layer_mem_mb,
+            max_slice_layers: 8,
+            max_slice_explicit: false,
+            pledged_ram_mb: 32768,
+            pledged_vram_mb: vram_mb,
+            kv_headroom_mb,
+            claimant_host_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10 + idx as u8))),
+            spillover_policy: SpilloverPolicy::GpuPreferred,
+            force_stages: None,
+            existing_peers: &existing_10,
+        });
+        let range = decision.range.expect("GPU must receive a slice");
+        assert!(!decision.is_standby_fallback);
+        gpus_assigned += 1;
+        existing_10.push(cap(
+            &format!("gpu10-{idx}"),
+            range.start,
+            range.end,
+            vram_mb,
+            32768,
+            &format!("192.168.1.{}:7777", 10 + idx),
+        ));
+        if cursor_10 < total_layers {
+            assert_eq!(range.start, cursor_10);
+            cursor_10 = range.end;
+        }
+    }
+    assert_eq!(gpus_assigned, 10);
+    assert_eq!(cursor_10, total_layers);
+
+    // CPU node joining after 10-GPU cluster covers 0..80 must NOT enter active hot path.
+    let cpu_standby = planner.plan_slice(&PlacementRequest {
+        total_layers,
+        layer_mem_mb,
+        max_slice_layers: 16,
+        max_slice_explicit: true,
+        pledged_ram_mb: 65536,
+        pledged_vram_mb: 0,
+        kv_headroom_mb: 0,
+        claimant_host_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 99))),
+        spillover_policy: SpilloverPolicy::GpuPreferred,
+        force_stages: None,
+        existing_peers: &existing_10,
+    });
+    assert!(cpu_standby.is_standby_fallback);
+}

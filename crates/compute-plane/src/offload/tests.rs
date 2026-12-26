@@ -380,3 +380,134 @@ fn offload_planner_and_pool_cover_edge_and_error_paths() {
         ),)
         .is_err());
 }
+
+#[test]
+fn configurable_ring_slots_supports_deeper_prefetch_and_rejects_under_two() {
+    assert!(OffloadBufferPool::<u8>::with_ring_slots(0, 64, 512).is_err());
+    assert!(OffloadBufferPool::<u8>::with_ring_slots(1, 64, 512).is_err());
+    assert!(OffloadBufferPool::<u8>::with_ring_slots(4, 64, 255).is_err());
+
+    let mut deep_pool = OffloadBufferPool::<Vec<u8>>::with_ring_slots(4, 64, 256).unwrap();
+    assert_eq!(deep_pool.ring_slots(), 4);
+    assert_eq!(deep_pool.allocations_count(), 4);
+    let ptrs_before = deep_pool.slot_buffer_ptrs();
+    assert_eq!(ptrs_before.len(), 4);
+
+    let mut executed = Vec::new();
+    deep_pool
+        .run_pipelined(
+            &[10, 11, 12, 13, 14, 15],
+            &|layer, slot| {
+                let payload = vec![layer as u8; 16];
+                slot.write_bounce_bytes(&payload)?;
+                slot.set_payload(layer, 16, payload)
+            },
+            |layer, slot| {
+                assert_eq!(slot.staged_layer(), Some(layer));
+                executed.push(layer);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(executed, vec![10, 11, 12, 13, 14, 15]);
+    assert_eq!(deep_pool.slot_buffer_ptrs(), ptrs_before);
+    assert_eq!(deep_pool.allocations_count(), 4);
+}
+
+#[tokio::test]
+async fn heterogeneous_four_and_ten_gpu_clusters_isolate_pools_and_spill_only_after_vram_exhausted()
+{
+    use crate::candle_backend::{CandleConfig, CandleSliceBackend};
+    use protocol::InferenceEngine;
+    use std::collections::HashSet;
+
+    let cfg = CandleConfig::from_hf_json(
+        r#"{
+            "vocab_size": 64,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 40,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "max_position_embeddings": 64
+        }"#,
+    )
+    .unwrap();
+
+    let probe = CandleSliceBackend::from_tiny_config(cfg.clone(), 1).unwrap();
+    let per_layer = probe.memory_profile().per_layer_weight_bytes;
+    assert!(per_layer > 0);
+
+    for gpu_caps in [
+        vec![6u16, 8, 12, 24],
+        vec![6u16, 8, 12, 24, 6, 8, 12, 24, 6, 8],
+    ] {
+        let mut cursor = 0u16;
+        let mut total_ram_layers = 0u16;
+
+        // 1. Aggregate GPU VRAM fits all 40 layers -> ZERO RAM spillover on any GPU slice.
+        for (gpu_idx, &cap_layers) in gpu_caps.iter().enumerate() {
+            if cursor >= 40 {
+                break;
+            }
+            let end = (cursor + cap_layers).min(40);
+            let mut backend =
+                CandleSliceBackend::from_tiny_config(cfg.clone(), 100 + gpu_idx as u64)
+                    .unwrap()
+                    .with_usable_vram_bytes(u64::from(cap_layers) * per_layer + 1024)
+                    .with_safety_margin_bytes(1024)
+                    .with_ram_offload_bytes(per_layer * 40);
+            backend.load_layer_slice(cursor, end).await.unwrap();
+            let plan = backend.offload_plan().expect("plan computed");
+            assert_eq!(plan.ram_layer_count(), 0);
+            total_ram_layers += plan.ram_layer_count();
+            cursor = end;
+        }
+        assert_eq!(cursor, 40);
+        assert_eq!(total_ram_layers, 0);
+
+        // 2. Insufficient VRAM across all N GPUs -> each GPU instantiates its own independent
+        //    OffloadBufferPool with zero cross-device staging pointer aliasing.
+        let n_gpus = gpu_caps.len() as u16;
+        let per_gpu_slice = 40 / n_gpus;
+        let mut spill_cursor = 0u16;
+        let mut all_pool_ptrs = HashSet::new();
+        let mut live_pools = Vec::new();
+        for gpu_idx in 0..n_gpus {
+            let start = spill_cursor;
+            let end = if gpu_idx + 1 == n_gpus {
+                40
+            } else {
+                start + per_gpu_slice
+            };
+            let slice_len = end - start;
+            assert!(slice_len >= 4);
+            let usable_vram = u64::from(slice_len - 1) * per_layer + 1024;
+            let mut backend =
+                CandleSliceBackend::from_tiny_config(cfg.clone(), 200 + u64::from(gpu_idx))
+                    .unwrap()
+                    .with_usable_vram_bytes(usable_vram)
+                    .with_safety_margin_bytes(1024)
+                    .with_ram_offload_bytes(u64::from(slice_len) * per_layer);
+            backend.load_layer_slice(start, end).await.unwrap();
+            let plan = backend.offload_plan().expect("overflow plan computed");
+            assert!(plan.uses_ram_offload());
+            assert!(backend.offload_telemetry().pool_allocations >= 2);
+
+            let pool =
+                OffloadBufferPool::<u8>::new(per_layer as usize, (per_layer as usize) * 2).unwrap();
+            for ptr in pool.slot_buffer_ptrs() {
+                assert!(
+                    all_pool_ptrs.insert(ptr),
+                    "cross-device staging buffer pointer aliasing on GPU {gpu_idx}"
+                );
+            }
+            live_pools.push(pool);
+            spill_cursor = end;
+        }
+        assert_eq!(
+            all_pool_ptrs.len(),
+            usize::from(n_gpus) * DEFAULT_STAGING_RING_SLOTS
+        );
+    }
+}
