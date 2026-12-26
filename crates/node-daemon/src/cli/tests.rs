@@ -1328,6 +1328,100 @@ fn test_wire_quant_cli_and_env_parsing() {
 }
 
 #[test]
+fn cli_and_env_accept_harmony_wire_quant_aswt_int8_and_fp16() {
+    use protocol::{WireDType, WireQuantMode};
+
+    let _env = EnvGuard::acquire();
+    std::env::remove_var("HARMONY_WIRE_QUANT");
+    std::env::remove_var("HARMONY_WIRE_DTYPE");
+
+    let aswt_cli: Config = parse(&["--wire-quant", "aswt-int8", "serve"])
+        .unwrap()
+        .into();
+    assert_eq!(aswt_cli.wire_quant_mode, WireQuantMode::Int8);
+    assert!(aswt_cli.wire_quant_explicit);
+    assert_eq!(aswt_cli.wire_quant_mode.canonical_wire_label(), "aswt-int8");
+    assert_eq!(aswt_cli.effective_wire_dtype(), WireDType::Int8PerToken);
+
+    std::env::set_var("HARMONY_WIRE_QUANT", "aswt-int8");
+    let aswt_env: Config = parse(&["serve"]).unwrap().into();
+    std::env::remove_var("HARMONY_WIRE_QUANT");
+    assert_eq!(aswt_env.wire_quant_mode, WireQuantMode::Int8);
+    assert!(aswt_env.wire_quant_explicit);
+    assert_eq!(aswt_env.effective_wire_dtype(), WireDType::Int8PerToken);
+
+    std::env::set_var("HARMONY_WIRE_QUANT", "fp16");
+    let fp16_env: Config = parse(&["contribute"]).unwrap().into();
+    std::env::remove_var("HARMONY_WIRE_QUANT");
+    assert_eq!(fp16_env.wire_quant_mode, WireQuantMode::Fp16);
+    assert!(fp16_env.wire_quant_explicit);
+    assert_eq!(fp16_env.effective_wire_dtype(), WireDType::F16);
+}
+
+#[test]
+fn cli_and_env_parse_spillover_policy_and_force_pipeline_stages_overrides() {
+    use protocol::SpilloverPolicy;
+
+    let _env = EnvGuard::acquire();
+    std::env::remove_var("HARMONY_SPILLOVER_POLICY");
+    std::env::remove_var("HARMONY_ALLOW_CPU_HOT_PATH");
+    std::env::remove_var("HARMONY_FORCE_PIPELINE_STAGES");
+
+    let defaults: Config = parse(&[]).unwrap().into();
+    assert_eq!(defaults.spillover_policy, SpilloverPolicy::GpuPreferred);
+    assert!(!defaults.spillover_policy_explicit);
+    assert_eq!(defaults.force_pipeline_stages, None);
+
+    let gpu_only: Config = parse(&["--spillover-policy", "gpu-only", "serve"])
+        .unwrap()
+        .into();
+    assert_eq!(gpu_only.spillover_policy, SpilloverPolicy::GpuOnly);
+    assert!(gpu_only.spillover_policy_explicit);
+
+    let allow_cpu_flag: Config = parse(&["--allow-cpu-hot-path", "serve"]).unwrap().into();
+    assert_eq!(
+        allow_cpu_flag.spillover_policy,
+        SpilloverPolicy::AllowCpuHotPath
+    );
+    assert!(allow_cpu_flag.spillover_policy_explicit);
+
+    let forced_stages: Config = parse(&["--force-pipeline-stages", "3", "contribute"])
+        .unwrap()
+        .into();
+    assert_eq!(forced_stages.force_pipeline_stages, Some(3));
+
+    std::env::set_var("HARMONY_SPILLOVER_POLICY", "allow-cpu");
+    std::env::set_var("HARMONY_FORCE_PIPELINE_STAGES", "2");
+    let from_env: Config = parse(&["serve"]).unwrap().into();
+    assert_eq!(from_env.spillover_policy, SpilloverPolicy::AllowCpuHotPath);
+    assert!(from_env.spillover_policy_explicit);
+    assert_eq!(from_env.force_pipeline_stages, Some(2));
+
+    std::env::remove_var("HARMONY_SPILLOVER_POLICY");
+    std::env::set_var("HARMONY_ALLOW_CPU_HOT_PATH", "1");
+    let from_allow_env: Config = parse(&["serve"]).unwrap().into();
+    assert_eq!(
+        from_allow_env.spillover_policy,
+        SpilloverPolicy::AllowCpuHotPath
+    );
+    assert!(from_allow_env.spillover_policy_explicit);
+
+    // Invalid env values log warning and fall back cleanly
+    std::env::remove_var("HARMONY_ALLOW_CPU_HOT_PATH");
+    std::env::set_var("HARMONY_SPILLOVER_POLICY", "bogus-policy");
+    std::env::set_var("HARMONY_FORCE_PIPELINE_STAGES", "0");
+    let invalid_env: Config = parse(&[]).unwrap().into();
+    std::env::set_var("HARMONY_FORCE_PIPELINE_STAGES", "   ");
+    let empty_stages_env: Config = parse(&[]).unwrap().into();
+    std::env::remove_var("HARMONY_SPILLOVER_POLICY");
+    std::env::remove_var("HARMONY_FORCE_PIPELINE_STAGES");
+    assert_eq!(invalid_env.spillover_policy, SpilloverPolicy::GpuPreferred);
+    assert!(!invalid_env.spillover_policy_explicit);
+    assert_eq!(invalid_env.force_pipeline_stages, None);
+    assert_eq!(empty_stages_env.force_pipeline_stages, None);
+}
+
+#[test]
 fn test_cli_mtu_upper_bound_defaults_to_1452() {
     let _env = EnvGuard::acquire();
     std::env::remove_var("HARMONY_MTU_UPPER_BOUND");

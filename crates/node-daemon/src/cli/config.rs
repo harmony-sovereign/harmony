@@ -4,7 +4,7 @@ use super::{
     listen_addr_is_local_or_private, CliArgs, CliCommand, LayerSpec, NodeMode, NodeRoleArg,
 };
 use crate::orchestrator::scanner::sanitize_secret_option;
-use protocol::{KvQuantMode, WireDType, WireQuantMode, DEFAULT_WIRE_QUANT};
+use protocol::{KvQuantMode, SpilloverPolicy, WireDType, WireQuantMode, DEFAULT_WIRE_QUANT};
 use std::path::PathBuf;
 use tracing::warn;
 
@@ -21,6 +21,9 @@ pub struct Config {
     pub wire_dtype_explicit: bool,
     pub wire_quant_mode: WireQuantMode,
     pub wire_quant_explicit: bool,
+    pub spillover_policy: SpilloverPolicy,
+    pub spillover_policy_explicit: bool,
+    pub force_pipeline_stages: Option<u16>,
     pub udp_busy_poll_us: u32,
     pub mtu_upper_bound: u16,
     pub quic_timeout_ms: u32,
@@ -265,6 +268,9 @@ impl Default for Config {
             wire_dtype_explicit: false,
             wire_quant_mode: DEFAULT_WIRE_QUANT,
             wire_quant_explicit: false,
+            spillover_policy: SpilloverPolicy::GpuPreferred,
+            spillover_policy_explicit: false,
+            force_pipeline_stages: None,
             udp_busy_poll_us: 50,
             mtu_upper_bound: 1452,
             quic_timeout_ms: 5000,
@@ -499,6 +505,47 @@ impl From<CliArgs> for Config {
         } else {
             (DEFAULT_WIRE_QUANT, false)
         };
+        let (spillover_policy, spillover_policy_explicit) = if a.allow_cpu_hot_path {
+            (SpilloverPolicy::AllowCpuHotPath, true)
+        } else if let Some(policy) = a.spillover_policy {
+            (policy, true)
+        } else if env_flag_is_true("HARMONY_ALLOW_CPU_HOT_PATH") {
+            (SpilloverPolicy::AllowCpuHotPath, true)
+        } else if let Some(raw_sp) = std::env::var("HARMONY_SPILLOVER_POLICY")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            match raw_sp.parse::<SpilloverPolicy>() {
+                Ok(policy) => (policy, true),
+                Err(err) => {
+                    warn!(error = %err, "ignoring invalid HARMONY_SPILLOVER_POLICY env value; falling back to gpu-preferred");
+                    (SpilloverPolicy::GpuPreferred, false)
+                }
+            }
+        } else {
+            (SpilloverPolicy::GpuPreferred, false)
+        };
+        let force_pipeline_stages = a.force_pipeline_stages.or_else(|| {
+            std::env::var("HARMONY_FORCE_PIPELINE_STAGES")
+                .ok()
+                .and_then(|v| {
+                    let trimmed = v.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    match trimmed.parse::<u16>() {
+                        Ok(n) if n >= 1 => Some(n),
+                        _ => {
+                            warn!(
+                                value = trimmed,
+                                "ignoring invalid HARMONY_FORCE_PIPELINE_STAGES env value; must be >= 1"
+                            );
+                            None
+                        }
+                    }
+                })
+        });
         let (wire_dtype, wire_dtype_explicit) = if let Some(arg) = a.wire_dtype {
             (WireDType::from(arg), true)
         } else if let Some(env_wd) = std::env::var("HARMONY_WIRE_DTYPE")
@@ -613,6 +660,9 @@ impl From<CliArgs> for Config {
             wire_dtype_explicit,
             wire_quant_mode,
             wire_quant_explicit,
+            spillover_policy,
+            spillover_policy_explicit,
+            force_pipeline_stages,
             udp_busy_poll_us,
             mtu_upper_bound,
             quic_timeout_ms: a.quic_timeout_ms,

@@ -173,6 +173,14 @@ pub fn build_child_command_spec(
         args.push("--wire-dtype".to_string());
         args.push(config.wire_dtype.as_str().to_string());
     }
+    if config.spillover_policy_explicit {
+        args.push("--spillover-policy".to_string());
+        args.push(config.spillover_policy.as_str().to_string());
+    }
+    if let Some(stages) = config.force_pipeline_stages {
+        args.push("--force-pipeline-stages".to_string());
+        args.push(stages.to_string());
+    }
     for seed in &config.dns_seed {
         args.push("--dns-seed".to_string());
         args.push(seed.clone());

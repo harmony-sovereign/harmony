@@ -140,6 +140,29 @@ fn normalize_rag_peer_id(raw: &str) -> Option<String> {
     }
 }
 
+fn parse_host_ip(raw: &str) -> Option<std::net::IpAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed
+        .parse::<std::net::SocketAddr>()
+        .map(|s| s.ip())
+        .or_else(|_| trimmed.parse::<std::net::IpAddr>())
+        .ok()
+        .filter(|ip| !ip.is_unspecified())
+}
+
+fn same_host_ip(local: Option<std::net::SocketAddr>, remote_listen: &str) -> bool {
+    let Some(local_ip) = local.map(|s| s.ip()).filter(|ip| !ip.is_unspecified()) else {
+        return false;
+    };
+    let Some(remote_ip) = parse_host_ip(remote_listen) else {
+        return false;
+    };
+    local_ip == remote_ip || (local_ip.is_loopback() && remote_ip.is_loopback())
+}
+
 impl NodeHandler {
     pub fn new(
         engine: SharedEngine,
@@ -235,39 +258,56 @@ impl NodeHandler {
         target_peer: &str,
         explicit_wire_dtype: Option<WireDType>,
     ) -> WireDType {
-        if let Some(explicit) = explicit_wire_dtype {
+        if let Some(explicit @ (WireDType::F32 | WireDType::Bf16 | WireDType::F16)) =
+            explicit_wire_dtype
+        {
             return explicit;
         }
-        if !self.quantize_responses {
+        if !self.quantize_responses && explicit_wire_dtype.is_none() {
             return WireDType::F32;
         }
-        match self.wire_quant_mode {
-            WireQuantMode::Fp16 => self.default_wire_dtype,
-            WireQuantMode::Int8 => WireDType::Int8PerToken,
-            WireQuantMode::Auto => {
-                if self.default_wire_dtype != WireDType::F16
-                    && self.default_wire_dtype != WireDType::Int8PerToken
-                {
-                    return self.default_wire_dtype;
-                }
-                let (peer_rtt_ms, is_loopback) = match self.network() {
-                    Some(net) => {
-                        let is_lb = net.transport().is_peer_loopback(target_peer);
-                        let wan_rtt = net.effective_wan_rtt_ms(target_peer);
-                        let rtt_opt = if wan_rtt > 0.0 {
-                            Some(wan_rtt)
-                        } else {
-                            net.registry().rtt_ms(target_peer)
-                        };
-                        (rtt_opt, is_lb)
-                    }
-                    None => (None, false),
-                };
-                self.wire_quant_mode
-                    .resolve(peer_rtt_ms, is_loopback)
-                    .to_wire_dtype()
-            }
+        if explicit_wire_dtype.is_none()
+            && self.wire_quant_mode == WireQuantMode::Fp16
+            && !matches!(
+                self.default_wire_dtype,
+                WireDType::F16 | WireDType::Int8PerToken
+            )
+        {
+            return self.default_wire_dtype;
         }
+        let Some(net) = self.network() else {
+            return protocol::negotiate_hop_wire_dtype(
+                self.wire_quant_mode,
+                explicit_wire_dtype,
+                None,
+                None,
+                false,
+            )
+            .dtype;
+        };
+        let target_cap = net.registry().capability_of(target_peer);
+        let local_addr = net.local_addr().ok();
+        let is_same_host = net.transport().is_peer_loopback(target_peer)
+            || target_cap
+                .as_ref()
+                .is_some_and(|cap| same_host_ip(local_addr, &cap.listen_addr));
+        let wan_rtt = net.effective_wan_rtt_ms(target_peer);
+        let peer_rtt_ms = if wan_rtt > 0.0 {
+            Some(wan_rtt)
+        } else {
+            net.registry().rtt_ms(target_peer)
+        };
+        let negotiated = protocol::negotiate_hop_wire_dtype(
+            self.wire_quant_mode,
+            explicit_wire_dtype,
+            target_cap.as_ref(),
+            peer_rtt_ms,
+            is_same_host,
+        );
+        if negotiated.fell_back_to_fp16 {
+            net.transport().record_aswt_fp16_fallback();
+        }
+        negotiated.dtype
     }
 
     /// Set the resolved KV-cache quantization mode advertised in load heartbeats.

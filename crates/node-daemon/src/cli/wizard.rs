@@ -546,6 +546,9 @@ pub fn run_wizard_with_opts<R: BufRead, W: Write>(
                             air_gapped: existing.air_gapped || base_args.effective_air_gapped(),
                             wire_quant: base_args.wire_quant.or(existing.wire_quant),
                             mtu_upper_bound: base_args.mtu_upper_bound.or(existing.mtu_upper_bound),
+                            spillover_policy: base_args
+                                .spillover_policy
+                                .or(existing.spillover_policy),
                             updated_at_unix_ms: now_unix_ms(),
                         };
                         save_swarm_config(&isolated_dir, &secondary_saved)?;
@@ -620,6 +623,7 @@ pub fn run_wizard_with_opts<R: BufRead, W: Write>(
         air_gapped: base_args.effective_air_gapped(),
         wire_quant: base_args.wire_quant,
         mtu_upper_bound: base_args.mtu_upper_bound,
+        spillover_policy: base_args.spillover_policy,
         updated_at_unix_ms: now_unix_ms(),
     };
     save_swarm_config(&opts.data_dir, &saved)?;

@@ -77,7 +77,9 @@ patches:
               - name: gateway
                 env:
                   - name: HARMONY_WIRE_QUANT
-                    value: "fp16"
+                    value: "aswt-int8"
+                  - name: HARMONY_SPILLOVER_POLICY
+                    value: "gpu-preferred"
                 resources:
                   requests:
                     cpu: "500m"
@@ -109,7 +111,9 @@ patches:
               - name: worker
                 env:
                   - name: HARMONY_WIRE_QUANT
-                    value: "fp16"
+                    value: "aswt-int8"
+                  - name: HARMONY_SPILLOVER_POLICY
+                    value: "gpu-preferred"
                 resources:
                   requests:
                     cpu: "1"

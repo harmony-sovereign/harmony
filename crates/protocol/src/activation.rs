@@ -783,6 +783,8 @@ pub struct AswtWireSnapshot {
     pub frames_int8: u64,
     /// Outbound binary activation frames encoded with `Fp16`.
     pub frames_fp16: u64,
+    /// Automatic per-hop capability downgrades from `Int8PerToken` to `Fp16`.
+    pub fp16_fallbacks: u64,
 }
 
 /// Lock-free atomic telemetry counters for outbound `ASWT` binary activation frames.
@@ -792,9 +794,16 @@ pub struct AswtWireTelemetry {
     bytes_sent_wire: AtomicU64,
     frames_int8: AtomicU64,
     frames_fp16: AtomicU64,
+    fp16_fallbacks: AtomicU64,
 }
 
 impl AswtWireTelemetry {
+    /// Record an automatic per-hop fallback from `Int8PerToken` to `Fp16`
+    /// because the downstream peer lacked ASWT v1 quantization support.
+    pub fn record_fp16_fallback(&self) {
+        self.fp16_fallbacks.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Record an outbound activation tensor payload (`Fp16` or `Int8PerToken`).
     pub fn record_outbound(&self, payload: &TensorPayload) {
         if payload.data.is_empty() {
@@ -831,6 +840,7 @@ impl AswtWireTelemetry {
             bytes_sent_wire: self.bytes_sent_wire.load(Ordering::Relaxed),
             frames_int8: self.frames_int8.load(Ordering::Relaxed),
             frames_fp16: self.frames_fp16.load(Ordering::Relaxed),
+            fp16_fallbacks: self.fp16_fallbacks.load(Ordering::Relaxed),
         }
     }
 }

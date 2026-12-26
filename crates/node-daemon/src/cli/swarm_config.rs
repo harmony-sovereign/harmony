@@ -365,6 +365,8 @@ pub struct SavedSwarmConfig {
     pub wire_quant: Option<protocol::WireQuantMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtu_upper_bound: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spillover_policy: Option<protocol::SpilloverPolicy>,
     pub updated_at_unix_ms: u64,
 }
 
@@ -536,6 +538,12 @@ pub fn build_runtime_config(saved: &SavedSwarmConfig, base_args: &CliArgs) -> Re
             cfg.wire_quant_mode = wq;
             cfg.wire_quant_explicit = true;
             cfg.wire_dtype = cfg.effective_wire_dtype();
+        }
+    }
+    if !cfg.spillover_policy_explicit {
+        if let Some(sp) = saved.spillover_policy {
+            cfg.spillover_policy = sp;
+            cfg.spillover_policy_explicit = true;
         }
     }
     if base_args.mtu_upper_bound.is_none() {

@@ -256,3 +256,14 @@ fn test_aswt_legacy_flag_compatibility_and_dispatch() {
         assert!((o - d).abs() < 0.05);
     }
 }
+
+#[test]
+fn aswt_telemetry_increments_fp16_fallbacks_counter_on_capability_downgrade() {
+    let telemetry = AswtWireTelemetry::default();
+    assert_eq!(telemetry.snapshot().fp16_fallbacks, 0);
+
+    telemetry.record_fp16_fallback();
+    telemetry.record_fp16_fallback();
+    let snap = telemetry.snapshot();
+    assert_eq!(snap.fp16_fallbacks, 2);
+}

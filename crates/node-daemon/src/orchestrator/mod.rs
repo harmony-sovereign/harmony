@@ -738,6 +738,12 @@ impl Orchestrator {
         let net = ControlPlaneNetwork::start(net_cfg, handler.clone())
             .await
             .context("starting control plane")?;
+        net.registry()
+            .set_hardware_policy(control_plane::registry::HardwarePlanPolicy {
+                max_slice_explicit: config.max_slice_layers_explicit,
+                spillover_policy: config.spillover_policy,
+                force_stages: config.force_pipeline_stages,
+            });
 
         let cluster_secret_auto_generated = config.cluster_secret_auto_generated;
         let initial_credentials_reveal = config.initial_credentials_reveal;
@@ -1024,6 +1030,7 @@ impl Orchestrator {
             // A probe must outlast a few simulated round trips to be meaningful.
             probe_timeout: defaults.probe_timeout.max(wan),
             stage_timeout: self.config.stage_timeout_secs.map(Duration::from_secs),
+            spillover_policy: self.config.spillover_policy,
             ..defaults
         }
     }

@@ -239,6 +239,7 @@ impl HttpApiState {
         }
         model_ids.sort();
         model_ids.dedup();
+        let spillover = client_cfg.spillover_policy;
         Self {
             net,
             client_cfg,
@@ -266,7 +267,12 @@ impl HttpApiState {
             cors_allow_origins: Vec::new(),
             prefix_sessions: Arc::new(Mutex::new(PrefixSessionCache::new(128))),
             pinned_route: Arc::new(std::sync::Mutex::new(
-                crate::client::route_pin::PinnedRouteCache::default(),
+                crate::client::route_pin::PinnedRouteCache::new(
+                    crate::client::route_pin::RoutePinPolicy {
+                        spillover,
+                        ..crate::client::route_pin::RoutePinPolicy::default()
+                    },
+                ),
             )),
             throughput: Arc::new(Mutex::new(ThroughputWindow::default())),
             requests_total: Arc::new(AtomicU64::new(0)),

@@ -233,6 +233,7 @@ fn active_local_swarm_detection_identifies_occupied_port_and_isolates_data_dir()
         air_gapped: false,
         wire_quant: None,
         mtu_upper_bound: None,
+        spillover_policy: None,
         updated_at_unix_ms: 1_700_000_000_000,
     };
 

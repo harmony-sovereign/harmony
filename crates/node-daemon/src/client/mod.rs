@@ -121,6 +121,8 @@ pub struct ClientConfig {
     pub recovery_wait: Duration,
     /// Optional explicit override for stage forward/prefill timeout (`--stage-timeout-secs`).
     pub stage_timeout: Option<Duration>,
+    /// Policy governing whether CPU-only workers may participate in the active hot path.
+    pub spillover_policy: protocol::SpilloverPolicy,
 }
 
 impl Default for ClientConfig {
@@ -157,6 +159,7 @@ impl Default for ClientConfig {
             probe_timeout: Duration::from_millis(300),
             recovery_wait: Duration::from_secs(3),
             stage_timeout: None,
+            spillover_policy: protocol::SpilloverPolicy::GpuPreferred,
         }
     }
 }
@@ -518,13 +521,19 @@ impl SwarmClient {
             wire_dtype_explicit: cfg.wire_dtype_explicit,
             hidden: cfg.hidden_dim,
         };
+        let route_policy = route_pin::RoutePinPolicy {
+            spillover: cfg.spillover_policy,
+            ..route_pin::RoutePinPolicy::default()
+        };
         Self {
             net,
             input,
             cfg,
             local,
             next_draft_id: Arc::new(AtomicU64::new(1)),
-            pinned_route: Arc::new(std::sync::Mutex::new(route_pin::PinnedRouteCache::default())),
+            pinned_route: Arc::new(std::sync::Mutex::new(route_pin::PinnedRouteCache::new(
+                route_policy,
+            ))),
         }
     }
 
@@ -807,7 +816,15 @@ impl SwarmClient {
             })
             .collect();
 
-        if let Ok(solved) = latency_engine::solve_min_latency_pipeline(&candidates, total_layers) {
+        let solver_policy = latency_engine::PathSolverPolicy {
+            spillover: self.cfg.spillover_policy,
+            ..latency_engine::PathSolverPolicy::default()
+        };
+        if let Ok(solved) = latency_engine::solve_min_latency_pipeline_with_policy(
+            &candidates,
+            total_layers,
+            solver_policy,
+        ) {
             if let Ok(mut pin_cache) = self.pinned_route.lock() {
                 let pinned_or_solved =
                     pin_cache.select_or_keep(&solved, &infos, &candidates, total_layers);

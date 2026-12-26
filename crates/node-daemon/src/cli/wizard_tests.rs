@@ -203,6 +203,7 @@ fn saved_config_prompts_for_one_key_reload_or_reconfigure() {
         air_gapped: false,
         wire_quant: None,
         mtu_upper_bound: None,
+        spillover_policy: None,
         updated_at_unix_ms: 1_700_000_000_000,
     };
     save_swarm_config(&dir, &saved).unwrap();
@@ -276,6 +277,7 @@ fn occupied_saved_port_prompts_to_join_local_swarm_with_isolated_data_dir() {
         air_gapped: false,
         wire_quant: None,
         mtu_upper_bound: None,
+        spillover_policy: None,
         updated_at_unix_ms: 1_700_000_000_000,
     };
     save_swarm_config(&dir, &saved).unwrap();
@@ -372,6 +374,7 @@ fn occupied_saved_port_allows_reconfigure_branch() {
         air_gapped: false,
         wire_quant: None,
         mtu_upper_bound: None,
+        spillover_policy: None,
         updated_at_unix_ms: 1_700_000_000_000,
     };
     save_swarm_config(&dir, &saved).unwrap();

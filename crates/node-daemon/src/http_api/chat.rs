@@ -730,7 +730,7 @@ async fn execute_swarm_generation(
                 state,
                 &route,
                 total_layers,
-                protocol::SpilloverPolicy::GpuPreferred,
+                state.client_cfg.spillover_policy,
             ),
             _ => None,
         }

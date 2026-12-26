@@ -179,6 +179,7 @@ fn saved_swarm_config_toml_round_trips_and_maps_all_runtime_flags() {
         air_gapped: false,
         wire_quant: Some(protocol::WireQuantMode::Auto),
         mtu_upper_bound: None,
+        spillover_policy: None,
         updated_at_unix_ms: 1_700_000_000_000,
     };
 
@@ -272,6 +273,7 @@ fn test_saved_swarm_config_roundtrips_mtu_upper_bound() {
         air_gapped: false,
         wire_quant: None,
         mtu_upper_bound: Some(9000),
+        spillover_policy: None,
         updated_at_unix_ms: 1_700_000_000_000,
     };
 
@@ -287,6 +289,62 @@ fn test_saved_swarm_config_roundtrips_mtu_upper_bound() {
     let cli_override = CliArgs::try_parse_from(["harmony", "--mtu-upper-bound", "0"]).unwrap();
     let overridden = build_runtime_config(&loaded, &cli_override).unwrap();
     assert_eq!(overridden.mtu_upper_bound, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn saved_swarm_config_round_trips_wire_quant_aswt_int8_and_spillover_policy() {
+    let dir = temp_test_dir("toml_aswt_spillover_cfg");
+    let model_dir = dir.join("qwen-local");
+    std::fs::create_dir_all(&model_dir).unwrap();
+    let tok_path = model_dir.join("tokenizer.json");
+    std::fs::write(&tok_path, "{}").unwrap();
+
+    let saved = SavedSwarmConfig {
+        schema_version: 1,
+        role: SwarmRole::GatewayWorker,
+        listen_addr: "0.0.0.0:7777".to_string(),
+        http_listen_addr: "127.0.0.1:8787".to_string(),
+        identity_file: dir.join("identity.key"),
+        cluster_secret_file: dir.join("cluster.secret"),
+        bootstrap_peers: Vec::new(),
+        model_source: ModelSourceConfig::Local {
+            candle_model: model_dir,
+            tokenizer_path: tok_path,
+        },
+        layers: "auto".to_string(),
+        resource_preset: WizardResourcePreset::Balanced,
+        contribute_ram_gb: 8.0,
+        contribute_vram_gb: 6.0,
+        air_gapped: false,
+        wire_quant: Some(protocol::WireQuantMode::Int8),
+        mtu_upper_bound: None,
+        spillover_policy: Some(protocol::SpilloverPolicy::AllowCpuHotPath),
+        updated_at_unix_ms: 1_700_000_000_000,
+    };
+
+    save_swarm_config(&dir, &saved).unwrap();
+    let loaded = load_swarm_config(&dir).unwrap().unwrap();
+    assert_eq!(loaded.wire_quant, Some(protocol::WireQuantMode::Int8));
+    assert_eq!(
+        loaded.spillover_policy,
+        Some(protocol::SpilloverPolicy::AllowCpuHotPath)
+    );
+
+    let base_args = CliArgs::try_parse_from(["harmony"]).unwrap();
+    let runtime = build_runtime_config(&loaded, &base_args).unwrap();
+    assert_eq!(runtime.wire_quant_mode, protocol::WireQuantMode::Int8);
+    assert!(runtime.wire_quant_explicit);
+    assert_eq!(
+        runtime.effective_wire_dtype(),
+        protocol::WireDType::Int8PerToken
+    );
+    assert_eq!(
+        runtime.spillover_policy,
+        protocol::SpilloverPolicy::AllowCpuHotPath
+    );
+    assert!(runtime.spillover_policy_explicit);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -779,3 +779,195 @@ async fn test_supports_native_wire_dtypes_updates_atomically_and_auto_resolves_p
         protocol::WireDType::Bf16
     );
 }
+
+#[tokio::test]
+async fn handler_negotiates_aswt_int8_with_v1_peer_and_falls_back_to_fp16_for_legacy_peer() {
+    let h = Arc::new(
+        handler(true)
+            .await
+            .with_wire_quant_mode(protocol::WireQuantMode::Int8),
+    );
+    let net_cfg = control_plane::NetworkConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        plan: control_plane::LayerPlan {
+            total_layers: 28,
+            layer_mem_mb: 512,
+            max_slice_layers: 28,
+            vocab_fingerprint: 0,
+        },
+        ..control_plane::NetworkConfig::default()
+    };
+    let net = control_plane::ControlPlaneNetwork::start(net_cfg, h.clone())
+        .await
+        .unwrap();
+    h.attach_network(&net);
+
+    let mut v1_cap = protocol::PeerCapability {
+        peer_id: "peer-v1".to_string(),
+        available_ram_mb: 8192,
+        available_vram_mb: 8192,
+        compute_score: 1.0,
+        rtt_bucket_ms: 2,
+        layer_range: LayerRange { start: 12, end: 28 },
+        execution_mode: protocol::ExecutionMode::TensorSlice,
+        specialization: protocol::ComputeSpecialization::default(),
+        quantization_capable: true,
+        listen_addr: "192.168.0.180:7777".to_string(),
+        token_input: false,
+        vocab_fingerprint: 0,
+        total_layers: Some(28),
+        activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+        uptime_pct: 1.0,
+        answers_subqueries: false,
+        advertised_models: Vec::new(),
+        advertised_adapters: Vec::new(),
+    };
+    net.registry()
+        .register(
+            "peer-v1",
+            protocol::PeerRegister {
+                admission: None,
+                capability: v1_cap.clone(),
+                role: protocol::NodeRole::ComputeWorker,
+                load: protocol::LoadMetrics::default(),
+                knowledge: None,
+                kv_prefix_bloom: Vec::new(),
+                kv_block_tokens: 16,
+            },
+        )
+        .unwrap();
+
+    // ASWT v1 quantization-capable peer negotiates Int8PerToken with 0 fallbacks.
+    assert_eq!(
+        h.resolve_hop_wire_dtype("peer-v1", None),
+        protocol::WireDType::Int8PerToken
+    );
+    assert_eq!(net.transport().wire_telemetry().fp16_fallbacks, 0);
+
+    // Legacy peer (activation_wire_version = 0) falls back to F16 and increments counter.
+    v1_cap.peer_id = "peer-legacy".to_string();
+    v1_cap.activation_wire_version = 0;
+    net.registry()
+        .register(
+            "peer-legacy",
+            protocol::PeerRegister {
+                admission: None,
+                capability: v1_cap.clone(),
+                role: protocol::NodeRole::ComputeWorker,
+                load: protocol::LoadMetrics::default(),
+                knowledge: None,
+                kv_prefix_bloom: Vec::new(),
+                kv_block_tokens: 16,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        h.resolve_hop_wire_dtype("peer-legacy", Some(protocol::WireDType::Int8PerToken)),
+        protocol::WireDType::F16
+    );
+    assert_eq!(net.transport().wire_telemetry().fp16_fallbacks, 1);
+
+    // Non-quantization-capable peer also falls back to F16 and increments counter.
+    v1_cap.peer_id = "peer-noquant".to_string();
+    v1_cap.activation_wire_version = protocol::ACTIVATION_WIRE_VERSION;
+    v1_cap.quantization_capable = false;
+    net.registry()
+        .register(
+            "peer-noquant",
+            protocol::PeerRegister {
+                admission: None,
+                capability: v1_cap,
+                role: protocol::NodeRole::ComputeWorker,
+                load: protocol::LoadMetrics::default(),
+                knowledge: None,
+                kv_prefix_bloom: Vec::new(),
+                kv_block_tokens: 16,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        h.resolve_hop_wire_dtype("peer-noquant", None),
+        protocol::WireDType::F16
+    );
+    assert_eq!(net.transport().wire_telemetry().fp16_fallbacks, 2);
+
+    // Auto mode keeps same-host loopback on F16 and remote peer on Int8PerToken,
+    // handling bare IP, empty listen_addr, and simulated WAN RTT edges.
+    let h_auto = Arc::new(
+        handler(true)
+            .await
+            .with_wire_quant_mode(protocol::WireQuantMode::Auto),
+    );
+    h_auto.attach_network(&net);
+    let mut same_host_cap = protocol::PeerCapability {
+        peer_id: "peer-same-host".to_string(),
+        available_ram_mb: 8192,
+        available_vram_mb: 8192,
+        compute_score: 1.0,
+        rtt_bucket_ms: 1,
+        layer_range: LayerRange { start: 12, end: 28 },
+        execution_mode: protocol::ExecutionMode::TensorSlice,
+        specialization: protocol::ComputeSpecialization::default(),
+        quantization_capable: true,
+        listen_addr: "127.0.0.1".to_string(),
+        token_input: false,
+        vocab_fingerprint: 0,
+        total_layers: Some(28),
+        activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+        uptime_pct: 1.0,
+        answers_subqueries: false,
+        advertised_models: Vec::new(),
+        advertised_adapters: Vec::new(),
+    };
+    net.registry()
+        .register(
+            "peer-same-host",
+            protocol::PeerRegister {
+                admission: None,
+                capability: same_host_cap.clone(),
+                role: protocol::NodeRole::ComputeWorker,
+                load: protocol::LoadMetrics::default(),
+                knowledge: None,
+                kv_prefix_bloom: Vec::new(),
+                kv_block_tokens: 16,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        h_auto.resolve_hop_wire_dtype("peer-same-host", None),
+        protocol::WireDType::F16
+    );
+
+    same_host_cap.peer_id = "peer-empty-addr".to_string();
+    same_host_cap.listen_addr = String::new();
+    net.registry()
+        .register(
+            "peer-empty-addr",
+            protocol::PeerRegister {
+                admission: None,
+                capability: same_host_cap,
+                role: protocol::NodeRole::ComputeWorker,
+                load: protocol::LoadMetrics::default(),
+                knowledge: None,
+                kv_prefix_bloom: Vec::new(),
+                kv_block_tokens: 16,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        h_auto.resolve_hop_wire_dtype("peer-empty-addr", None),
+        protocol::WireDType::Int8PerToken
+    );
+
+    // Fp16 mode with non-F16/non-Int8 default_wire_dtype (Bf16) preserves default_wire_dtype.
+    let h_bf16 = handler(true)
+        .await
+        .with_wire_quant_mode(protocol::WireQuantMode::Fp16)
+        .with_wire_dtype(protocol::WireDType::Bf16);
+    assert_eq!(
+        h_bf16.resolve_hop_wire_dtype("peer-v1", None),
+        protocol::WireDType::Bf16
+    );
+
+    net.shutdown().await;
+}

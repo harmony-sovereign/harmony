@@ -63,6 +63,12 @@ spec:
           env:
             - name: RUST_LOG
               value: info
+            # Activation wire quantization policy ("fp16" default, "aswt-int8" opt-in, or "auto").
+            - name: HARMONY_WIRE_QUANT
+              value: fp16
+            # Hardware spillover policy ("gpu-preferred" default, "allow-cpu", or "gpu-only").
+            - name: HARMONY_SPILLOVER_POLICY
+              value: gpu-preferred
           readinessProbe:
             exec:
               command:

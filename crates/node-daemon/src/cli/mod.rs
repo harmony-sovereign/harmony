@@ -302,9 +302,21 @@ pub struct CliArgs {
     #[arg(long, value_enum, value_name = "DTYPE", global = true)]
     pub wire_dtype: Option<WireDTypeArg>,
 
-    /// Wire activation quantization policy (`fp16`, `int8`, `auto`; also `HARMONY_WIRE_QUANT`, default: `fp16`).
+    /// Wire activation quantization policy (`fp16`, `aswt-int8`, `int8`, `auto`; also `HARMONY_WIRE_QUANT`, default: `fp16`).
     #[arg(long, value_name = "MODE", global = true)]
     pub wire_quant: Option<WireQuantMode>,
+
+    /// Hardware spillover policy (`gpu-preferred`, `allow-cpu`, `gpu-only`; also `HARMONY_SPILLOVER_POLICY`, default: `gpu-preferred`).
+    #[arg(long, value_name = "POLICY", global = true)]
+    pub spillover_policy: Option<protocol::SpilloverPolicy>,
+
+    /// Allow CPU-only workers in the active pipeline hot path even when GPUs cover all layers (`HARMONY_ALLOW_CPU_HOT_PATH=1`).
+    #[arg(long, global = true)]
+    pub allow_cpu_hot_path: bool,
+
+    /// Testing override forcing a minimum number of pipeline stages (`HARMONY_FORCE_PIPELINE_STAGES`).
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..), value_name = "N", global = true)]
+    pub force_pipeline_stages: Option<u16>,
 
     /// Linux `SO_BUSY_POLL` UDP socket polling hint in microseconds (`0` disables; also `HARMONY_UDP_BUSY_POLL_US`).
     #[arg(long, value_name = "US", global = true)]

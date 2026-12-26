@@ -744,6 +744,11 @@ impl QuicTransport {
         self.shared.aswt_telemetry.snapshot()
     }
 
+    /// Record an automatic per-hop fallback from `Int8PerToken` to `Fp16`.
+    pub fn record_aswt_fp16_fallback(&self) {
+        self.shared.aswt_telemetry.record_fp16_fallback();
+    }
+
     /// True if `peer` is local or connected over a loopback socket address.
     pub fn is_peer_loopback(&self, peer: &str) -> bool {
         if peer == self.shared.local_id {
