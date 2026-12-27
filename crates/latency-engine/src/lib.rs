@@ -11,6 +11,7 @@ pub mod kv_compass;
 pub mod link_quality;
 pub mod path_solver;
 pub mod pd_scheduler;
+pub mod placement;
 pub mod prefill;
 pub mod quantizer;
 pub mod speculative;
@@ -18,7 +19,8 @@ pub mod speculative;
 pub use audit::{compare_activations, AuditComparison, DEFAULT_COSINE_TOLERANCE};
 pub use kv_compass::{select_stage_zero_replica, KvCompassSelection, StageZeroReplica};
 pub use link_quality::{
-    link_penalty_ms, LinkHealthSample, LinkHealthSnapshot, LinkQualityEstimator,
+    link_penalty_ms, LinkHealthSample, LinkHealthSnapshot, LinkHysteresisConfig,
+    LinkQualityEstimator, LinkStabilityState,
 };
 pub use path_solver::{
     queue_aware_replica_score_ms, solve_min_latency_pipeline,
@@ -26,6 +28,10 @@ pub use path_solver::{
     SolvedRoute, DEFAULT_MS_PER_TOKEN,
 };
 pub use pd_scheduler::{plan_pd_disaggregation, PdCandidatePeer, PdDisaggPlan};
+pub use placement::{
+    DeviceProfile, DeviceTier, HaldaPlacementPlanner, ModelLayerFootprint, PlacementConfig,
+    PlacementError, PlacementPlan, SanitizedDeviceProfile, StageAssignment,
+};
 pub use prefill::{AsyncPrefillScheduler, PrefillWavefrontStep};
 pub use quantizer::ActivationQuantizer;
 pub use speculative::{AdaptiveDraftController, RoundOutcome, SpeculativeCoordinator};

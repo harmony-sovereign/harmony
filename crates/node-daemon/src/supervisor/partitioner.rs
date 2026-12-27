@@ -1,8 +1,13 @@
-//! Pure VRAM-weighted layer partitioner with configurable WDDM/OS headroom.
+//! Halda-backed multi-GPU VRAM-weighted layer partitioner with configurable WDDM/OS headroom.
 
 use super::gpu_discovery::DiscoveredGpu;
 use anyhow::{bail, Result};
-use protocol::LayerRange;
+use latency_engine::{
+    DeviceProfile, DeviceTier, HaldaPlacementPlanner, ModelLayerFootprint, PlacementConfig,
+    PlacementError,
+};
+use protocol::{LayerRange, SpilloverPolicy};
+use std::collections::HashMap;
 
 /// Input parameters for multi-GPU VRAM-weighted layer partitioning.
 #[derive(Debug, Clone, Default)]
@@ -41,6 +46,15 @@ pub fn default_vram_headroom_mb() -> u32 {
 }
 
 pub fn plan_multi_gpu_slices(input: &MultiGpuPartitionInput) -> Result<Vec<GpuWorkerAssignment>> {
+    plan_multi_gpu_slices_with_footprint(input, &[])
+}
+
+/// Partition `[start, end)` across `N` local GPUs using [`HaldaPlacementPlanner`] and
+/// optional exact per-layer weight byte totals from `M1` [`compute_plane::ModelMemoryProfile`].
+pub fn plan_multi_gpu_slices_with_footprint(
+    input: &MultiGpuPartitionInput,
+    exact_layer_weight_bytes: &[u64],
+) -> Result<Vec<GpuWorkerAssignment>> {
     let eligible: Vec<(DiscoveredGpu, u32)> = input
         .gpus
         .iter()
@@ -100,144 +114,160 @@ pub fn plan_multi_gpu_slices(input: &MultiGpuPartitionInput) -> Result<Vec<GpuWo
     };
 
     let total_layers = range.end - range.start;
-    let weights: Vec<u32> = eligible
+    let mib: u64 = 1024 * 1024;
+    let default_layer_bytes = u64::from(input.layer_mem_mb.unwrap_or(1).max(1)) * mib;
+    let slice_exact_weights: Vec<u64> = if !exact_layer_weight_bytes.is_empty() {
+        (range.start..range.end)
+            .map(|idx| {
+                exact_layer_weight_bytes
+                    .get(usize::from(idx))
+                    .copied()
+                    .unwrap_or(default_layer_bytes)
+                    .max(mib)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let model = ModelLayerFootprint {
+        total_layers,
+        per_layer_weight_bytes: slice_exact_weights,
+        default_layer_weight_bytes: default_layer_bytes,
+        kv_bytes_per_token_per_layer: 0,
+        target_kv_tokens: 0,
+        stage0_overhead_bytes: if range.start == 0 {
+            u64::from(input.stage0_overhead_mb) * mib
+        } else {
+            0
+        },
+        tail_overhead_bytes: 0,
+    };
+
+    let profiles: Vec<DeviceProfile> = eligible
         .iter()
         .enumerate()
         .map(|(idx, (_, usable))| {
-            if idx == 0 && range.start == 0 {
+            let effective_usable_mb = if idx == 0 && range.start == 0 {
                 usable.saturating_sub(input.stage0_overhead_mb).max(1)
             } else {
                 *usable
-            }
-        })
-        .collect();
-    let total_weight: u64 = weights.iter().map(|&w| u64::from(w)).sum();
-    if total_weight == 0 {
-        bail!(
-            "cannot partition explicit --layers {}..{}: total usable VRAM across GPUs is 0 MB",
-            range.start,
-            range.end
-        );
-    }
-
-    let vram_caps: Vec<u16> = eligible
-        .iter()
-        .enumerate()
-        .map(|(idx, (_, usable))| {
-            let effective_usable = if idx == 0 && range.start == 0 {
-                usable
-                    .saturating_sub(input.stage0_overhead_mb)
-                    .max(input.layer_mem_mb.unwrap_or(0))
-            } else {
-                *usable
             };
-            if let Some(mem_per_layer) = input.layer_mem_mb.filter(|&m| m > 0) {
-                u16::try_from(effective_usable / mem_per_layer).unwrap_or(u16::MAX)
-            } else {
-                u16::MAX
+            DeviceProfile {
+                peer_id: format!("gpu-{idx}"),
+                host_id: "local".to_string(),
+                tier: DeviceTier::GpuVram,
+                free_vram_bytes: u64::from(effective_usable_mb) * mib,
+                kv_headroom_bytes: 0,
+                memory_bw_gbps: (f64::from(effective_usable_mb) / 1000.0).max(0.5),
+                compute_tflops: 1_000_000.0,
+                is_local_loopback: true,
+                max_layers_cap: input.max_slice_layers,
+                ..Default::default()
             }
         })
         .collect();
 
-    let caps: Vec<u16> = vram_caps
-        .iter()
-        .map(|&vcap| vcap.min(input.max_slice_layers.unwrap_or(u16::MAX)))
-        .collect();
+    let cfg = PlacementConfig {
+        spillover_policy: SpilloverPolicy::GpuOnly,
+        prefer_minimal_subset: false,
+        ..Default::default()
+    };
 
-    let total_capacity: u32 = caps.iter().map(|&c| u32::from(c)).sum();
-    if total_capacity < u32::from(total_layers) {
-        if !is_explicit_range {
-            return Ok(eligible
+    match HaldaPlacementPlanner.plan(&profiles, &model, &cfg, None) {
+        Ok(plan) => {
+            let count_by_peer: HashMap<String, u16> = plan
+                .stages
                 .into_iter()
-                .map(|(gpu, usable_vram_mb)| GpuWorkerAssignment {
+                .map(|s| (s.peer_id, s.layer_range.layer_count()))
+                .collect();
+            let mut cursor = range.start;
+            let mut out = Vec::new();
+            for (idx, (gpu, usable_vram_mb)) in eligible.into_iter().enumerate() {
+                let len = count_by_peer
+                    .get(&format!("gpu-{idx}"))
+                    .copied()
+                    .unwrap_or(0);
+                if len == 0 {
+                    continue;
+                }
+                let slice = LayerRange {
+                    start: cursor,
+                    end: cursor + len,
+                };
+                cursor += len;
+                out.push(GpuWorkerAssignment {
                     gpu,
                     usable_vram_mb,
                     vram_pledge_gb: f64::from(usable_vram_mb) / 1024.0,
-                    assigned_layers: None,
-                    sequential_stagger: true,
+                    assigned_layers: Some(slice),
+                    sequential_stagger: false,
+                });
+            }
+            Ok(out)
+        }
+        Err(
+            PlacementError::GpuOnlySpilloverRejected
+            | PlacementError::InsufficientClusterCapacity { .. },
+        ) => {
+            if !is_explicit_range {
+                return Ok(eligible
+                    .into_iter()
+                    .map(|(gpu, usable_vram_mb)| GpuWorkerAssignment {
+                        gpu,
+                        usable_vram_mb,
+                        vram_pledge_gb: f64::from(usable_vram_mb) / 1024.0,
+                        assigned_layers: None,
+                        sequential_stagger: true,
+                    })
+                    .collect());
+            }
+            let vram_caps: Vec<u16> = eligible
+                .iter()
+                .enumerate()
+                .map(|(idx, (_, usable))| {
+                    let effective_usable = if idx == 0 && range.start == 0 {
+                        usable
+                            .saturating_sub(input.stage0_overhead_mb)
+                            .max(input.layer_mem_mb.unwrap_or(0))
+                    } else {
+                        *usable
+                    };
+                    if let Some(mem_per_layer) = input.layer_mem_mb.filter(|&m| m > 0) {
+                        u16::try_from(effective_usable / mem_per_layer).unwrap_or(u16::MAX)
+                    } else {
+                        u16::MAX
+                    }
                 })
-                .collect());
-        }
-        let total_vram_capacity: u32 = vram_caps.iter().map(|&c| u32::from(c)).sum();
-        if let Some(max_slice) = input.max_slice_layers {
-            if total_vram_capacity >= u32::from(total_layers) {
-                let min_needed = minimum_max_slice_layers(&vram_caps, total_layers);
-                bail!(
-                    "explicit --layers {}..{} ({total_layers} layers) exceeds multi-GPU assignable capacity ({total_capacity} layers across {} GPUs); constrained by --max-slice-layers={max_slice}. Increase --max-slice-layers to at least {min_needed}.",
-                    range.start,
-                    range.end,
-                    eligible.len()
-                );
-            }
-        }
-        bail!(
-            "explicit --layers {}..{} ({total_layers} layers) exceeds multi-GPU assignable capacity ({total_capacity} layers across {} GPUs) due to usable VRAM after {} MB headroom (layer_mem_mb={:?}).",
-            range.start,
-            range.end,
-            eligible.len(),
-            input.headroom_mb,
-            input.layer_mem_mb
-        );
-    }
-
-    let mut counts = vec![0u16; eligible.len()];
-    let mut remainders = vec![0u64; eligible.len()];
-    for (i, &weight) in weights.iter().enumerate() {
-        let num = u64::from(total_layers) * u64::from(weight);
-        let base = u16::try_from(num / total_weight).unwrap_or(u16::MAX);
-        counts[i] = base.min(caps[i]);
-        remainders[i] = num % total_weight;
-    }
-
-    let assigned_sum: u16 = counts.iter().copied().sum();
-    let mut leftover = total_layers.saturating_sub(assigned_sum);
-    if leftover > 0 {
-        let mut order: Vec<usize> = (0..eligible.len()).collect();
-        order.sort_by(|&a, &b| {
-            remainders[b]
-                .cmp(&remainders[a])
-                .then_with(|| weights[b].cmp(&weights[a]))
-                .then_with(|| a.cmp(&b))
-        });
-        while leftover > 0 {
-            let mut progressed = false;
-            for &idx in &order {
-                if leftover == 0 {
-                    break;
-                }
-                if counts[idx] < caps[idx] {
-                    counts[idx] += 1;
-                    leftover -= 1;
-                    progressed = true;
+                .collect();
+            let caps: Vec<u16> = vram_caps
+                .iter()
+                .map(|&vcap| vcap.min(input.max_slice_layers.unwrap_or(u16::MAX)))
+                .collect();
+            let total_capacity: u32 = caps.iter().map(|&c| u32::from(c)).sum();
+            let total_vram_capacity: u32 = vram_caps.iter().map(|&c| u32::from(c)).sum();
+            if let Some(max_slice) = input.max_slice_layers {
+                if total_vram_capacity >= u32::from(total_layers) {
+                    let min_needed = minimum_max_slice_layers(&vram_caps, total_layers);
+                    bail!(
+                        "explicit --layers {}..{} ({total_layers} layers) exceeds multi-GPU assignable capacity ({total_capacity} layers across {} GPUs); constrained by --max-slice-layers={max_slice}. Increase --max-slice-layers to at least {min_needed}.",
+                        range.start,
+                        range.end,
+                        eligible.len()
+                    );
                 }
             }
-            if !progressed {
-                break;
-            }
+            bail!(
+                "explicit --layers {}..{} ({total_layers} layers) exceeds multi-GPU assignable capacity ({total_capacity} layers across {} GPUs) due to usable VRAM after {} MB headroom (layer_mem_mb={:?}).",
+                range.start,
+                range.end,
+                eligible.len(),
+                input.headroom_mb,
+                input.layer_mem_mb
+            );
         }
+        Err(other) => bail!("multi-GPU placement failed: {other}"),
     }
-
-    let mut cursor = range.start;
-    let mut out = Vec::new();
-    for (i, (gpu, usable_vram_mb)) in eligible.into_iter().enumerate() {
-        let len = counts[i];
-        if len == 0 {
-            continue;
-        }
-        let slice = LayerRange {
-            start: cursor,
-            end: cursor + len,
-        };
-        cursor += len;
-        out.push(GpuWorkerAssignment {
-            gpu,
-            usable_vram_mb,
-            vram_pledge_gb: f64::from(usable_vram_mb) / 1024.0,
-            assigned_layers: Some(slice),
-            sequential_stagger: false,
-        });
-    }
-    Ok(out)
 }
 
 fn minimum_max_slice_layers(vram_caps: &[u16], target_layers: u16) -> u16 {

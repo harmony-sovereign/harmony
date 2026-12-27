@@ -165,6 +165,7 @@ pub struct PeerInfo {
 pub struct PeerRegistry {
     plan: RwLock<LayerPlan>,
     hardware_policy: RwLock<HardwarePlanPolicy>,
+    placement_planner: RwLock<Arc<dyn LayerPlacementPlanner + Send + Sync>>,
     peers: Mutex<HashMap<PeerId, Entry>>,
     /// Local gateway in-flight request count per peer, bridging the heartbeat interval.
     gateway_inflight: Mutex<HashMap<PeerId, u32>>,
@@ -191,6 +192,7 @@ impl PeerRegistry {
         Self {
             plan: RwLock::new(plan),
             hardware_policy: RwLock::new(HardwarePlanPolicy::default()),
+            placement_planner: RwLock::new(Arc::new(HardwareAwarePlanner)),
             peers: Mutex::new(HashMap::new()),
             gateway_inflight: Mutex::new(HashMap::new()),
             gateway_kv_snapshot: Mutex::new(None),
@@ -432,6 +434,15 @@ impl PeerRegistry {
             .hardware_policy
             .write()
             .unwrap_or_else(PoisonError::into_inner) = policy;
+    }
+
+    /// Replace the active [`LayerPlacementPlanner`] implementation (e.g. with a
+    /// [`HaldaPlacementPlanner`]-backed adapter from `node-daemon`).
+    pub fn set_placement_planner(&self, planner: Arc<dyn LayerPlacementPlanner + Send + Sync>) {
+        *self
+            .placement_planner
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = planner;
     }
 
     /// Adopt `peer_total` when `plan.total_layers == 0`; return `Err` if a positive
@@ -732,7 +743,12 @@ impl PeerRegistry {
 
         let existing_peers: Vec<PeerCapability> =
             peers.values().map(|e| e.capability.clone()).collect();
-        let decision = HardwareAwarePlanner.plan_slice(&PlacementRequest {
+        let planner = self
+            .placement_planner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let decision = planner.plan_slice(&PlacementRequest {
             total_layers,
             layer_mem_mb: plan.layer_mem_mb,
             max_slice_layers: plan.max_slice_layers,

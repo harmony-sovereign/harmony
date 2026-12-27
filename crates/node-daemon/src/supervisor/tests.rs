@@ -1134,3 +1134,32 @@ fn qwen_1_5b_28_layers_with_higher_gpu0_free_ratio_partitions_into_0_13_and_13_2
         Some(LayerRange { start: 13, end: 28 })
     );
 }
+
+#[test]
+fn partitioner_uses_exact_per_layer_weight_bytes_when_provided() {
+    use super::partitioner::{plan_multi_gpu_slices_with_footprint, MultiGpuPartitionInput};
+    use protocol::LayerRange;
+
+    let gpus = parse_extended_nvidia_smi(sample_dual_gpus_stdout());
+    let exact_bytes = vec![64 * 1024 * 1024u64; 28];
+    let assignments = plan_multi_gpu_slices_with_footprint(
+        &MultiGpuPartitionInput {
+            gpus,
+            headroom_mb: 512,
+            requested_range: Some(LayerRange { start: 0, end: 28 }),
+            layer_mem_mb: Some(64),
+            max_slice_layers: None,
+            inferred_total_layers: Some(28),
+            stage0_overhead_mb: 0,
+            standalone_or_full_model_fit: true,
+        },
+        &exact_bytes,
+    )
+    .unwrap();
+    assert_eq!(assignments.len(), 2);
+    let r0 = assignments[0].assigned_layers.unwrap();
+    let r1 = assignments[1].assigned_layers.unwrap();
+    assert_eq!(r0.start, 0);
+    assert_eq!(r0.end, r1.start);
+    assert_eq!(r1.end, 28);
+}

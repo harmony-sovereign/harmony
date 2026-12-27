@@ -19,7 +19,9 @@ use gpu_discovery::{
     ensure_explicit_gpus_supported, filter_visible_gpus, partition_supported_gpus,
     GpuDiscoveryProvider, NvidiaSmiDiscoveryProvider,
 };
-use partitioner::{default_vram_headroom_mb, plan_multi_gpu_slices, MultiGpuPartitionInput};
+use partitioner::{
+    default_vram_headroom_mb, plan_multi_gpu_slices_with_footprint, MultiGpuPartitionInput,
+};
 use port_alloc::allocate_worker_listen_addrs;
 use process::{
     build_child_command_spec, run_supervised_workers, should_supervise_multi_gpu, TokioChildSpawner,
@@ -73,16 +75,19 @@ pub async fn maybe_run_multi_gpu_supervisor(config: &Config) -> Result<bool> {
     let max_slice_layers = config
         .max_slice_layers_explicit
         .then_some(config.max_slice_layers);
-    let assignments = plan_multi_gpu_slices(&MultiGpuPartitionInput {
-        gpus: supported,
-        headroom_mb,
-        requested_range,
-        layer_mem_mb: geometry.layer_mem_mb.or(Some(config.layer_mem_mb)),
-        max_slice_layers,
-        inferred_total_layers: geometry.total_layers,
-        stage0_overhead_mb: geometry.stage0_overhead_mb,
-        standalone_or_full_model_fit: geometry.total_layers.is_some(),
-    })?;
+    let assignments = plan_multi_gpu_slices_with_footprint(
+        &MultiGpuPartitionInput {
+            gpus: supported,
+            headroom_mb,
+            requested_range,
+            layer_mem_mb: geometry.layer_mem_mb.or(Some(config.layer_mem_mb)),
+            max_slice_layers,
+            inferred_total_layers: geometry.total_layers,
+            stage0_overhead_mb: geometry.stage0_overhead_mb,
+            standalone_or_full_model_fit: geometry.total_layers.is_some(),
+        },
+        &geometry.per_layer_weight_bytes_exact,
+    )?;
 
     if assignments.len() < 2 {
         warn!(
@@ -132,11 +137,12 @@ pub async fn maybe_run_multi_gpu_supervisor(config: &Config) -> Result<bool> {
     Ok(true)
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct SupervisorModelGeometry {
     pub total_layers: Option<u16>,
     pub layer_mem_mb: Option<u32>,
     pub stage0_overhead_mb: u32,
+    pub per_layer_weight_bytes_exact: Vec<u64>,
 }
 
 pub(crate) async fn resolve_supervisor_model_geometry(config: &Config) -> SupervisorModelGeometry {
@@ -144,6 +150,7 @@ pub(crate) async fn resolve_supervisor_model_geometry(config: &Config) -> Superv
         total_layers: config.total_layers,
         layer_mem_mb: None,
         stage0_overhead_mb: 0,
+        per_layer_weight_bytes_exact: Vec::new(),
     };
 
     if let Some(candle_path) = &config.candle_model {
@@ -186,6 +193,7 @@ pub(crate) async fn resolve_supervisor_model_geometry(config: &Config) -> Superv
                 geometry.stage0_overhead_mb =
                     u32::try_from(profile.stage0_embedding_bytes.div_ceil(1024 * 1024))
                         .unwrap_or(u32::MAX);
+                geometry.per_layer_weight_bytes_exact = profile.per_layer_weight_bytes_exact;
                 return geometry;
             }
         }
