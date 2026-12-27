@@ -425,6 +425,43 @@ impl CandleSliceBackend {
         lock(&self.inner).offload_telemetry
     }
 
+    /// Configure the phase-aware offload scheduling mode (`auto`, `always-cpu-ram`, `always-gpu-prefetch`).
+    pub fn with_offload_mode(self, mode: crate::offload::OffloadMode) -> Self {
+        lock(&self.inner).offload_mode = mode;
+        self
+    }
+
+    /// Configure the per-device DMA staging ring slot count (`2..=MAX_STAGING_RING_SLOTS`).
+    pub fn with_offload_ring_slots(self, ring_slots: usize) -> Self {
+        lock(&self.inner).offload_ring_slots =
+            ring_slots.clamp(2, crate::offload::MAX_STAGING_RING_SLOTS);
+        self
+    }
+
+    /// Configure the maximum staging pool cap in MiB for RAM-offloaded layers.
+    pub fn with_offload_max_staging_mb(self, max_staging_mb: u32) -> Self {
+        let bytes = usize::try_from(max_staging_mb)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(1024 * 1024);
+        lock(&self.inner).offload_max_staging_bytes = Some(bytes);
+        self
+    }
+
+    /// Override the effective PCIe H2D bandwidth (GB/s) used by the offload-cliff cost model.
+    pub fn with_pcie_h2d_gbps(self, gbps: f64) -> Self {
+        let mut inner = lock(&self.inner);
+        inner.offload_cost_profile.pcie_h2d_gbps = gbps;
+        inner.offload_cost_profile = inner.offload_cost_profile.sanitize();
+        drop(inner);
+        self
+    }
+
+    /// Configure the full [`OffloadCostProfile`](crate::offload::OffloadCostProfile).
+    pub fn with_offload_cost_profile(self, profile: crate::offload::OffloadCostProfile) -> Self {
+        lock(&self.inner).offload_cost_profile = profile.sanitize();
+        self
+    }
+
     /// Return current host-RAM spilled KV cache bytes.
     pub fn spilled_kv_bytes(&self) -> u64 {
         lock(&self.inner).spilled_kv_bytes()

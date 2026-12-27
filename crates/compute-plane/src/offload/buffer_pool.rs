@@ -4,10 +4,14 @@
 //! using temporal `ping`/`pong` (`front`/`back`) staging buffers—never shared across GPUs.
 
 use crate::candle_backend::{engine_err, CResult};
+use crate::offload::scheduler::OffloadMode;
 use std::time::Instant;
+use zeroize::Zeroize;
 
 /// Default temporal ping-pong ring depth (`ping` / `pong` DMA staging buffers).
 pub const DEFAULT_STAGING_RING_SLOTS: usize = 2;
+/// Maximum permitted temporal DMA staging ring slots per device.
+pub const MAX_STAGING_RING_SLOTS: usize = 16;
 
 /// Single reusable staging slot inside [`OffloadBufferPool`].
 #[derive(Debug)]
@@ -88,21 +92,45 @@ impl<T> StagingSlot<T> {
         self.payload.as_ref()
     }
 
-    /// Clear logical occupancy while retaining the pre-allocated buffer capacity.
+    /// Clear logical occupancy and deterministically zeroize occupied bounce bytes
+    /// while retaining the pre-allocated buffer capacity.
+    ///
+    /// Note: `zeroize` wipes user-space heap bytes; OS-level `mlock` page pinning is separate.
     pub fn clear(&mut self) {
+        let n = self.occupied_bytes.min(self.bounce_buf.len());
+        self.bounce_buf[..n].zeroize();
         self.staged_layer = None;
         self.occupied_bytes = 0;
         self.payload = None;
     }
+
+    /// Read-only view of the occupied prefix of the bounce buffer (for testing/inspection).
+    pub fn bounce_bytes(&self) -> &[u8] {
+        &self.bounce_buf[..self.occupied_bytes.min(self.bounce_buf.len())]
+    }
 }
 
-/// Telemetry captured from double-buffered RAM -> GPU staging.
+impl<T> Drop for StagingSlot<T> {
+    fn drop(&mut self) {
+        self.bounce_buf.zeroize();
+    }
+}
+
+/// Telemetry captured from phase-aware offload execution and double-buffered RAM -> GPU staging.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct OffloadTelemetry {
     pub ram_offloaded_layers: u16,
     pub last_step_h2d_ms: f32,
     pub total_h2d_transfers: u64,
     pub pool_allocations: u64,
+    pub offload_prefill_gpu_prefetch_layers: u64,
+    pub offload_decode_cpu_ram_layers: u64,
+    pub offload_h2d_bytes: u64,
+    pub offload_h2d_ms: f64,
+    pub offload_activation_bounce_bytes: u64,
+    pub offload_cache_thrash_fallbacks: u64,
+    pub offload_phase_switches: u64,
+    pub offload_mode: OffloadMode,
 }
 
 /// Per-slice temporal ping-pong DMA staging ring (`ping`/`pong` or `front`/`back` buffers,
@@ -132,9 +160,9 @@ impl<T: Send> OffloadBufferPool<T> {
         slot_capacity_bytes: usize,
         max_staging_bytes: usize,
     ) -> CResult<Self> {
-        if ring_slots < 2 {
+        if !(2..=MAX_STAGING_RING_SLOTS).contains(&ring_slots) {
             return Err(engine_err(format!(
-                "staging ring requires at least 2 ping/pong slots (got {ring_slots})"
+                "staging ring requires 2..={MAX_STAGING_RING_SLOTS} ping/pong slots (got {ring_slots})"
             )));
         }
         let total_required = slot_capacity_bytes
@@ -186,6 +214,13 @@ impl<T: Send> OffloadBufferPool<T> {
     /// zero-reallocation and zero-cross-device-aliasing verification.
     pub fn slot_buffer_ptrs(&self) -> Vec<usize> {
         self.slots.iter().map(StagingSlot::buffer_ptr).collect()
+    }
+
+    /// Clear and zeroize all staging slots on session eviction or pool reset.
+    pub fn clear_all(&mut self) {
+        for slot in self.slots.iter_mut() {
+            slot.clear();
+        }
     }
 
     /// Execute `layer_indices` with double-buffered temporal `ping`/`pong` overlap:

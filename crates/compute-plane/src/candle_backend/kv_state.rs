@@ -14,8 +14,9 @@ use crate::early_exit::{EarlyExitGate, SoftmaxMarginEarlyExitGate};
 use crate::kv_pool::KvCachePool;
 use crate::lora::LoraAdapterRegistry;
 use crate::offload::{
-    compute_layer_offload_plan, LayerOffloadPlan, OffloadBufferPool, OffloadTelemetry,
-    DEFAULT_WORKSPACE_RESERVE_BYTES,
+    compute_layer_offload_plan_with_ring_slots, InferencePhase, LayerOffloadPlan,
+    OffloadBufferPool, OffloadCostProfile, OffloadExecTarget, OffloadMode, OffloadTelemetry,
+    PhaseAwareOffloadScheduler, DEFAULT_STAGING_RING_SLOTS, DEFAULT_WORKSPACE_RESERVE_BYTES,
 };
 use crate::turboquant::{
     append_batch, dequantize_contiguous, quantize_contiguous, truncate_batch, TurboQuantBatch,
@@ -147,7 +148,14 @@ pub(super) struct Inner {
     pub(super) offload_plan: Option<LayerOffloadPlan>,
     pub(super) offload_pool: Option<OffloadBufferPool<Layer>>,
     pub(super) ram_staged_indices: Vec<u16>,
+    pub(super) cpu_ram_layers: HashMap<u16, Layer>,
+    pub(super) cpu_rope: Option<super::model::RopeTables>,
     pub(super) offload_telemetry: OffloadTelemetry,
+    pub(super) offload_mode: OffloadMode,
+    pub(super) offload_ring_slots: usize,
+    pub(super) offload_max_staging_bytes: Option<usize>,
+    pub(super) offload_cost_profile: OffloadCostProfile,
+    pub(super) offload_scheduler: PhaseAwareOffloadScheduler,
 }
 impl Inner {
     pub(super) fn new(
@@ -193,7 +201,17 @@ impl Inner {
             offload_plan: None,
             offload_pool: None,
             ram_staged_indices: Vec::new(),
+            cpu_ram_layers: HashMap::new(),
+            cpu_rope: None,
             offload_telemetry: OffloadTelemetry::default(),
+            offload_mode: OffloadMode::Auto,
+            offload_ring_slots: DEFAULT_STAGING_RING_SLOTS,
+            offload_max_staging_bytes: None,
+            offload_cost_profile: OffloadCostProfile::default(),
+            offload_scheduler: PhaseAwareOffloadScheduler::new(
+                OffloadCostProfile::default(),
+                OffloadMode::Auto,
+            ),
         }
     }
 
@@ -433,23 +451,32 @@ impl Inner {
             if let Some(usable_vram) = derived_usable_vram
                 .filter(|_| self.max_ram_offload_bytes > 0 || self.usable_vram_bytes.is_some())
             {
-                let plan = compute_layer_offload_plan(
+                let plan = compute_layer_offload_plan_with_ring_slots(
                     &profile,
                     range,
                     usable_vram,
                     self.max_ram_offload_bytes,
                     kv_window,
                     self.safety_margin_bytes,
+                    self.offload_ring_slots,
                 )?;
                 let ram_indices: Vec<u16> =
                     (plan.ram_staged_layers.start..plan.ram_staged_layers.end).collect();
                 let pool = if !ram_indices.is_empty() {
                     let slot_cap = usize::try_from(profile.per_layer_weight_bytes.max(1))
                         .map_err(|_| engine_err("per-layer weight bytes exceeds usize"))?;
-                    let max_staging = slot_cap
-                        .checked_mul(crate::offload::DEFAULT_STAGING_RING_SLOTS)
+                    let default_max_staging = slot_cap
+                        .checked_mul(self.offload_ring_slots)
                         .ok_or_else(|| engine_err("staging pool size overflows usize"))?;
-                    Some(OffloadBufferPool::new(slot_cap, max_staging)?)
+                    let max_staging = match self.offload_max_staging_bytes {
+                        Some(cap) => cap,
+                        None => default_max_staging,
+                    };
+                    Some(OffloadBufferPool::with_ring_slots(
+                        self.offload_ring_slots,
+                        slot_cap,
+                        max_staging,
+                    )?)
                 } else {
                     None
                 };
@@ -485,7 +512,30 @@ impl Inner {
             last_step_h2d_ms: 0.0,
             total_h2d_transfers: 0,
             pool_allocations: offload_pool.as_ref().map_or(0, |p| p.allocations_count()),
+            offload_mode: self.offload_mode,
+            ..OffloadTelemetry::default()
         };
+        let mut cpu_ram_layers = HashMap::new();
+        let cpu_rope = if !ram_staged_indices.is_empty() {
+            let mut tmp_loaded = Vec::new();
+            for &l_idx in &ram_staged_indices {
+                let cpu_layer = Slice::load_single_layer(
+                    &self.cfg,
+                    self.source.as_ref(),
+                    l_idx as usize,
+                    &Device::Cpu,
+                    &mut tmp_loaded,
+                )?;
+                cpu_ram_layers.insert(l_idx, cpu_layer);
+            }
+            Some(Slice::rope_tables(&self.cfg, &Device::Cpu)?)
+        } else {
+            None
+        };
+        self.cpu_ram_layers = cpu_ram_layers;
+        self.cpu_rope = cpu_rope;
+        self.offload_scheduler =
+            PhaseAwareOffloadScheduler::new(self.offload_cost_profile, self.offload_mode);
         self.offload_plan = offload_plan;
         self.offload_pool = offload_pool;
         self.ram_staged_indices = ram_staged_indices;
@@ -808,6 +858,8 @@ impl Inner {
             |local_idx: usize,
              global_layer_idx: u16,
              layer: &Layer,
+             layer_dev: &Device,
+             rope_t: &super::model::RopeTables,
              x: &mut Tensor,
              new_layers: &mut Vec<Option<SessionLayerKv>>,
              full_tq_for_prefix: &mut Vec<(TurboQuantBatch, TurboQuantBatch)>|
@@ -816,7 +868,9 @@ impl Inner {
                     .and_then(|c| c.layers.get(local_idx))
                     .and_then(Option::as_ref);
                 let prev_dense = match existing {
-                    Some(SessionLayerKv::Dense(pk, pv)) => Some((pk.clone(), pv.clone())),
+                    Some(SessionLayerKv::Dense(pk, pv)) => {
+                        Some((pk.to_device(layer_dev)?, pv.to_device(layer_dev)?))
+                    }
                     Some(SessionLayerKv::PoolBacked) => {
                         if let (Some(pool), true) = (kv_pool.as_ref(), offset > 0) {
                             let elems = offset * cfg.n_kv_heads * cfg.head_dim;
@@ -838,12 +892,12 @@ impl Inner {
                             let pk = Tensor::from_slice(
                                 &scratch_k[..elems],
                                 (1, cfg.n_kv_heads, offset, cfg.head_dim),
-                                &self.device,
+                                layer_dev,
                             )?;
                             let pv = Tensor::from_slice(
                                 &scratch_v[..elems],
                                 (1, cfg.n_kv_heads, offset, cfg.head_dim),
-                                &self.device,
+                                layer_dev,
                             )?;
                             Some((pk, pv))
                         } else {
@@ -857,9 +911,9 @@ impl Inner {
                             &kv.1,
                             cfg.n_kv_heads,
                             cfg.head_dim,
-                            &self.device,
+                            layer_dev,
                         )?;
-                        if let Some(kb) = layer.rotated_k_bias(cfg, &slice.rope, 0, offset)? {
+                        if let Some(kb) = layer.rotated_k_bias(cfg, rope_t, 0, offset)? {
                             pk = pk.add(&kb)?;
                         }
                         if let Some(vb) = layer.expanded_v_bias(cfg, offset)? {
@@ -871,7 +925,7 @@ impl Inner {
                 };
                 let lora_ctx = adapter_id.map(|aid| (&self.lora_registry, aid, global_layer_idx));
                 let (y, k_all, v_all, k_nobias_new, v_nobias_new) =
-                    layer.forward(cfg, &slice.rope, x, offset, prev_dense.as_ref(), lora_ctx)?;
+                    layer.forward(cfg, rope_t, x, offset, prev_dense.as_ref(), lora_ctx)?;
                 *x = y;
 
                 if use_pool_kv {
@@ -928,7 +982,7 @@ impl Inner {
                 } else {
                     if store_prefix {
                         let total_len = offset + t;
-                        let k_nb_all = match layer.rotated_k_bias(cfg, &slice.rope, 0, total_len)? {
+                        let k_nb_all = match layer.rotated_k_bias(cfg, rope_t, 0, total_len)? {
                             Some(kb) => k_all.sub(&kb)?,
                             None => k_all.clone(),
                         };
@@ -950,12 +1004,20 @@ impl Inner {
             };
 
         let mut updated_h2d: Option<(f32, u64)> = None;
+        let mut step_gpu_prefetch_layers: u64 = 0;
+        let mut step_cpu_ram_layers: u64 = 0;
+        let mut step_h2d_bytes: u64 = 0;
+        let mut step_h2d_ms: f64 = 0.0;
+        let mut step_bounce_bytes: u64 = 0;
+
         let loop_res: CResult<()> = (|| {
             for (i, layer) in slice.layers.iter().enumerate() {
                 run_one_layer(
                     i,
                     slice_start + i as u16,
                     layer,
+                    &self.device,
+                    &slice.rope,
                     &mut x,
                     &mut new_layers,
                     &mut full_tq_for_prefix,
@@ -965,44 +1027,112 @@ impl Inner {
             let gpu_layer_count = slice.layers.len();
             if !self.ram_staged_indices.is_empty() {
                 let source_ref = self.source.as_ref();
-                let dev_ref = &self.device;
-                let pool = self.offload_pool.as_mut().ok_or_else(|| {
-                    engine_err("missing offload buffer pool for RAM-staged layers")
-                })?;
-                let slot_cap =
-                    usize::try_from(source_ref.memory_profile(cfg).per_layer_weight_bytes.max(1))
-                        .unwrap_or(usize::MAX);
+                let profile = source_ref.memory_profile(cfg);
+                let phase = InferencePhase::classify(t, offset > 0 && t > 1);
+                let mut layer_targets: Vec<(u16, u64, OffloadExecTarget)> =
+                    Vec::with_capacity(self.ram_staged_indices.len());
+                for &layer_idx in &self.ram_staged_indices {
+                    let layer_bytes = profile
+                        .exact_layer_weight_bytes(layer_idx)
+                        .unwrap_or(profile.per_layer_weight_bytes);
+                    let target =
+                        self.offload_scheduler
+                            .decide(layer_idx, false, phase, layer_bytes, None);
+                    layer_targets.push((layer_idx, layer_bytes, target));
+                }
+
                 let mut local_offset = gpu_layer_count;
-                pool.run_pipelined(
-                    &self.ram_staged_indices,
-                    &|layer_idx, slot| {
-                        let mut tmp_loaded = Vec::new();
-                        let layer = Slice::load_single_layer(
-                            cfg,
-                            source_ref,
-                            layer_idx as usize,
-                            dev_ref,
-                            &mut tmp_loaded,
-                        )?;
-                        slot.set_payload(layer_idx, slot_cap.min(slot.capacity_bytes()), layer)
-                    },
-                    |layer_idx, slot| {
-                        let layer = slot.payload().ok_or_else(|| {
-                            engine_err(format!("staging slot missing layer {layer_idx}"))
+                let mut cursor = 0usize;
+                while cursor < layer_targets.len() {
+                    let run_target = layer_targets[cursor].2;
+                    let mut run_end = cursor + 1;
+                    while run_end < layer_targets.len() && layer_targets[run_end].2 == run_target {
+                        run_end += 1;
+                    }
+                    let run_slice = &layer_targets[cursor..run_end];
+                    if run_target == OffloadExecTarget::ExecuteOnCpuRam {
+                        let cpu_rope = self.cpu_rope.as_ref().ok_or_else(|| {
+                            engine_err("missing CPU RoPE tables for ExecuteOnCpuRam")
                         })?;
-                        run_one_layer(
-                            local_offset,
-                            layer_idx,
-                            layer,
-                            &mut x,
-                            &mut new_layers,
-                            &mut full_tq_for_prefix,
+                        step_bounce_bytes = step_bounce_bytes
+                            .saturating_add((x.elem_count().saturating_mul(4)) as u64);
+                        x = x.to_device(&Device::Cpu)?;
+                        for &(layer_idx, _, _) in run_slice {
+                            let layer = self.cpu_ram_layers.get(&layer_idx).ok_or_else(|| {
+                                engine_err(format!("missing CPU-RAM cached layer {layer_idx}"))
+                            })?;
+                            run_one_layer(
+                                local_offset,
+                                layer_idx,
+                                layer,
+                                &Device::Cpu,
+                                cpu_rope,
+                                &mut x,
+                                &mut new_layers,
+                                &mut full_tq_for_prefix,
+                            )?;
+                            local_offset += 1;
+                            step_cpu_ram_layers = step_cpu_ram_layers.saturating_add(1);
+                        }
+                        step_bounce_bytes = step_bounce_bytes
+                            .saturating_add((x.elem_count().saturating_mul(4)) as u64);
+                        x = x.to_device(&self.device)?;
+                    } else {
+                        let dev_ref = &self.device;
+                        let pool = self.offload_pool.as_mut().ok_or_else(|| {
+                            engine_err("missing offload buffer pool for RAM-staged layers")
+                        })?;
+                        let slot_cap = usize::try_from(profile.per_layer_weight_bytes.max(1))
+                            .unwrap_or(usize::MAX);
+                        let run_indices: Vec<u16> =
+                            run_slice.iter().map(|&(idx, _, _)| idx).collect();
+                        let run_bytes: u64 = run_slice
+                            .iter()
+                            .map(|&(_, b, _)| b)
+                            .fold(0u64, u64::saturating_add);
+                        pool.run_pipelined(
+                            &run_indices,
+                            &|layer_idx, slot| {
+                                let mut tmp_loaded = Vec::new();
+                                let layer = Slice::load_single_layer(
+                                    cfg,
+                                    source_ref,
+                                    layer_idx as usize,
+                                    dev_ref,
+                                    &mut tmp_loaded,
+                                )?;
+                                slot.set_payload(
+                                    layer_idx,
+                                    slot_cap.min(slot.capacity_bytes()),
+                                    layer,
+                                )
+                            },
+                            |layer_idx, slot| {
+                                let layer = slot.payload().ok_or_else(|| {
+                                    engine_err(format!("staging slot missing layer {layer_idx}"))
+                                })?;
+                                run_one_layer(
+                                    local_offset,
+                                    layer_idx,
+                                    layer,
+                                    dev_ref,
+                                    &slice.rope,
+                                    &mut x,
+                                    &mut new_layers,
+                                    &mut full_tq_for_prefix,
+                                )?;
+                                local_offset += 1;
+                                Ok(())
+                            },
                         )?;
-                        local_offset += 1;
-                        Ok(())
-                    },
-                )?;
-                updated_h2d = Some((pool.last_step_h2d_ms(), pool.total_h2d_transfers()));
+                        step_gpu_prefetch_layers =
+                            step_gpu_prefetch_layers.saturating_add(run_indices.len() as u64);
+                        step_h2d_bytes = step_h2d_bytes.saturating_add(run_bytes);
+                        step_h2d_ms += f64::from(pool.last_step_h2d_ms());
+                        updated_h2d = Some((pool.last_step_h2d_ms(), pool.total_h2d_transfers()));
+                    }
+                    cursor = run_end;
+                }
             }
             Ok(())
         })();
@@ -1071,6 +1201,25 @@ impl Inner {
             self.offload_telemetry.last_step_h2d_ms = last_ms;
             self.offload_telemetry.total_h2d_transfers = total_transfers;
         }
+        self.offload_telemetry.offload_prefill_gpu_prefetch_layers = self
+            .offload_telemetry
+            .offload_prefill_gpu_prefetch_layers
+            .saturating_add(step_gpu_prefetch_layers);
+        self.offload_telemetry.offload_decode_cpu_ram_layers = self
+            .offload_telemetry
+            .offload_decode_cpu_ram_layers
+            .saturating_add(step_cpu_ram_layers);
+        self.offload_telemetry.offload_h2d_bytes = self
+            .offload_telemetry
+            .offload_h2d_bytes
+            .saturating_add(step_h2d_bytes);
+        self.offload_telemetry.offload_h2d_ms += step_h2d_ms;
+        self.offload_telemetry.offload_activation_bounce_bytes = self
+            .offload_telemetry
+            .offload_activation_bounce_bytes
+            .saturating_add(step_bounce_bytes);
+        self.offload_telemetry.offload_phase_switches = self.offload_scheduler.phase_switches();
+        self.offload_telemetry.offload_mode = self.offload_mode;
         Ok(output)
     }
 
@@ -1080,6 +1229,11 @@ impl Inner {
             self.spilled_sessions.remove(&session);
             if let Some(pool) = self.kv_pool.as_mut() {
                 pool.evict_session(session);
+            }
+            if self.sessions.is_empty() {
+                if let Some(pool) = self.offload_pool.as_mut() {
+                    pool.clear_all();
+                }
             }
             return Ok(());
         }

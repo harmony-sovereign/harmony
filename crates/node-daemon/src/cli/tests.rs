@@ -1583,6 +1583,59 @@ fn test_vram_ram_offload_cli_flags_and_env_parsing() {
     assert_eq!(from_env.vram_budget_mb, Some(3500));
     assert_eq!(from_env.ram_offload_mb, 4096);
     assert_eq!(from_env.kv_vram_reserve_mb, Some(256));
+
+    // M6 phase-aware offload flags & env overrides.
+    std::env::remove_var("HARMONY_OFFLOAD_MODE");
+    std::env::remove_var("HARMONY_OFFLOAD_RING_SLOTS");
+    std::env::remove_var("HARMONY_OFFLOAD_MAX_STAGING_MB");
+    std::env::remove_var("HARMONY_PCIE_H2D_GBPS");
+
+    let m6_default: Config = parse(&["contribute"]).unwrap().into();
+    assert_eq!(
+        m6_default.offload_mode,
+        compute_plane::offload::OffloadMode::Auto
+    );
+    assert_eq!(m6_default.offload_ring_slots, 2);
+    assert_eq!(m6_default.offload_max_staging_mb, None);
+    assert_eq!(m6_default.pcie_h2d_gbps, None);
+
+    let m6_cli: Config = parse(&[
+        "--offload-mode",
+        "always-cpu-ram",
+        "--offload-ring-slots",
+        "4",
+        "--offload-max-staging-mb",
+        "1024",
+        "--pcie-h2d-gbps",
+        "12.0",
+        "contribute",
+    ])
+    .unwrap()
+    .into();
+    assert_eq!(
+        m6_cli.offload_mode,
+        compute_plane::offload::OffloadMode::AlwaysCpuRam
+    );
+    assert_eq!(m6_cli.offload_ring_slots, 4);
+    assert_eq!(m6_cli.offload_max_staging_mb, Some(1024));
+    assert_eq!(m6_cli.pcie_h2d_gbps, Some(12.0));
+
+    std::env::set_var("HARMONY_OFFLOAD_MODE", "always-gpu-prefetch");
+    std::env::set_var("HARMONY_OFFLOAD_RING_SLOTS", "3");
+    std::env::set_var("HARMONY_OFFLOAD_MAX_STAGING_MB", "512");
+    std::env::set_var("HARMONY_PCIE_H2D_GBPS", "6.5");
+    let m6_env: Config = parse(&["contribute"]).unwrap().into();
+    std::env::remove_var("HARMONY_OFFLOAD_MODE");
+    std::env::remove_var("HARMONY_OFFLOAD_RING_SLOTS");
+    std::env::remove_var("HARMONY_OFFLOAD_MAX_STAGING_MB");
+    std::env::remove_var("HARMONY_PCIE_H2D_GBPS");
+    assert_eq!(
+        m6_env.offload_mode,
+        compute_plane::offload::OffloadMode::AlwaysGpuPrefetch
+    );
+    assert_eq!(m6_env.offload_ring_slots, 3);
+    assert_eq!(m6_env.offload_max_staging_mb, Some(512));
+    assert_eq!(m6_env.pcie_h2d_gbps, Some(6.5));
 }
 
 #[test]

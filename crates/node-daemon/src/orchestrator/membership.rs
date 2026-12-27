@@ -266,9 +266,17 @@ impl Orchestrator {
                                 .with_lora_cache_mb(lora_cache_mb)
                                 .with_max_kv_cache_bytes(max_kv_bytes)
                                 .with_ram_offload_bytes(ram_offload_bytes)
+                                .with_offload_mode(config_clone.offload_mode)
+                                .with_offload_ring_slots(config_clone.offload_ring_slots)
                                 .with_early_exit_enabled(early_exit_enabled)
                                 .with_wire_dtype(wire_dtype)
                                 .with_tokenizer(tok_ref.as_ref());
+                            if let Some(max_staging_mb) = config_clone.offload_max_staging_mb {
+                                b = b.with_offload_max_staging_mb(max_staging_mb);
+                            }
+                            if let Some(pcie_gbps) = config_clone.pcie_h2d_gbps {
+                                b = b.with_pcie_h2d_gbps(pcie_gbps);
+                            }
                             if configure_vram_budget {
                                 b = b.with_usable_vram_bytes(usable_vram_bytes);
                             }
@@ -350,9 +358,17 @@ impl Orchestrator {
                                     .with_lora_cache_mb(lora_cache_mb)
                                     .with_max_kv_cache_bytes(max_kv_bytes)
                                     .with_ram_offload_bytes(ram_offload_bytes)
+                                    .with_offload_mode(config_clone.offload_mode)
+                                    .with_offload_ring_slots(config_clone.offload_ring_slots)
                                     .with_early_exit_enabled(early_exit_enabled)
                                     .with_wire_dtype(wire_dtype)
                                     .with_tokenizer(tok_ref.as_ref());
+                                if let Some(max_staging_mb) = config_clone.offload_max_staging_mb {
+                                    b = b.with_offload_max_staging_mb(max_staging_mb);
+                                }
+                                if let Some(pcie_gbps) = config_clone.pcie_h2d_gbps {
+                                    b = b.with_pcie_h2d_gbps(pcie_gbps);
+                                }
                                 if configure_vram_budget {
                                     b = b.with_usable_vram_bytes(usable_vram_bytes);
                                 }

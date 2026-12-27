@@ -52,7 +52,8 @@ impl LayerOffloadPlan {
 
 /// Partition `slice` into contiguous GPU-resident prefix layers `[start..gpu_cutoff)` and
 /// host-RAM-staged overflow layers `[gpu_cutoff..end)`, sizing VRAM KV and RAM spill budgets
-/// without exceeding `usable_vram_bytes` or `max_ram_offload_bytes`.
+/// without exceeding `usable_vram_bytes` or `max_ram_offload_bytes` using the default
+/// [`DEFAULT_STAGING_RING_SLOTS`] (`2`) ring depth.
 pub fn compute_layer_offload_plan(
     profile: &ModelMemoryProfile,
     slice: LayerRange,
@@ -61,6 +62,34 @@ pub fn compute_layer_offload_plan(
     max_context_tokens: usize,
     safety_margin_bytes: u64,
 ) -> CResult<LayerOffloadPlan> {
+    compute_layer_offload_plan_with_ring_slots(
+        profile,
+        slice,
+        usable_vram_bytes,
+        max_ram_offload_bytes,
+        max_context_tokens,
+        safety_margin_bytes,
+        STAGING_RING_SLOTS as usize,
+    )
+}
+
+/// Partition `slice` into contiguous GPU-resident prefix layers and host-RAM-staged overflow
+/// layers with a configurable `ring_slots` (`2..=MAX_STAGING_RING_SLOTS`) DMA ring depth.
+pub fn compute_layer_offload_plan_with_ring_slots(
+    profile: &ModelMemoryProfile,
+    slice: LayerRange,
+    usable_vram_bytes: u64,
+    max_ram_offload_bytes: u64,
+    max_context_tokens: usize,
+    safety_margin_bytes: u64,
+    ring_slots: usize,
+) -> CResult<LayerOffloadPlan> {
+    if !(2..=crate::offload::MAX_STAGING_RING_SLOTS).contains(&ring_slots) {
+        return Err(engine_err(format!(
+            "staging ring requires 2..={} slots (got {ring_slots})",
+            crate::offload::MAX_STAGING_RING_SLOTS
+        )));
+    }
     if slice.end <= slice.start {
         return Err(engine_err(format!(
             "invalid empty layer range {}..{}",
@@ -137,13 +166,13 @@ pub fn compute_layer_offload_plan(
         )));
     }
 
-    let staging_ring_bytes = STAGING_RING_SLOTS
+    let staging_ring_bytes = (ring_slots as u64)
         .checked_mul(per_layer_bytes)
         .ok_or_else(|| engine_err("staging ring byte calculation overflow"))?;
 
     let vram_for_resident = avail_vram.checked_sub(staging_ring_bytes).ok_or_else(|| {
         engine_err(format!(
-            "available VRAM ({avail_vram} bytes) cannot fit the 2-slot staging ring ({staging_ring_bytes} bytes)"
+            "available VRAM ({avail_vram} bytes) cannot fit the {ring_slots}-slot staging ring ({staging_ring_bytes} bytes)"
         ))
     })?;
 

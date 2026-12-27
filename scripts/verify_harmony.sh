@@ -13,6 +13,7 @@ WARM_RUNS="${HARMONY_WARM_RUNS:-1}"
 CACHE_MODE="${HARMONY_CACHE_MODE:-both}"
 USE_NONCE="${HARMONY_USE_NONCE:-0}"
 BASELINES="${HARMONY_BASELINES:-27.157,18.393,14.921}"
+OFFLOAD_MODE="${HARMONY_OFFLOAD_MODE:-auto}"
 AB_WIRE_QUANT=0
 DRY_RUN=0
 
@@ -52,7 +53,7 @@ PROMPTS=(
 )
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
-  echo "DRY_RUN gateway=${GATEWAY_URL} model=${MODEL} cache_mode=${CACHE_MODE} cold_runs=${COLD_RUNS} warm_runs=${WARM_RUNS} use_nonce=${USE_NONCE} ab_wire_quant=${AB_WIRE_QUANT} baselines=${BASELINES}"
+  echo "DRY_RUN gateway=${GATEWAY_URL} model=${MODEL} cache_mode=${CACHE_MODE} cold_runs=${COLD_RUNS} warm_runs=${WARM_RUNS} use_nonce=${USE_NONCE} ab_wire_quant=${AB_WIRE_QUANT} offload_mode=${OFFLOAD_MODE} baselines=${BASELINES}"
   python3 "$PARSER_PY" --build-request --model "$MODEL" --prompt "${PROMPTS[0]}" --mode cold $([[ "$USE_NONCE" == "1" ]] && echo "--use-nonce") >/dev/null
   exit 0
 fi

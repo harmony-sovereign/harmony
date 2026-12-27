@@ -186,6 +186,14 @@ pub struct Config {
     pub ram_offload_mb: u32,
     /// Explicit GPU VRAM reserve in MB for resident KV cache (`--kv-vram-reserve-mb`).
     pub kv_vram_reserve_mb: Option<u32>,
+    /// Phase-aware offload execution mode (`--offload-mode`).
+    pub offload_mode: compute_plane::offload::OffloadMode,
+    /// Per-device DMA staging ring slots (`--offload-ring-slots`, default `2`).
+    pub offload_ring_slots: usize,
+    /// Maximum staging pool cap in MB (`--offload-max-staging-mb`).
+    pub offload_max_staging_mb: Option<u32>,
+    /// Effective PCIe H2D bandwidth override in GB/s (`--pcie-h2d-gbps`).
+    pub pcie_h2d_gbps: Option<f64>,
     /// Internal flag preventing recursive supervision in child worker processes (`--supervisor-child`).
     pub supervisor_child: bool,
 }
@@ -404,6 +412,10 @@ impl Default for Config {
             vram_budget_mb: None,
             ram_offload_mb: 0,
             kv_vram_reserve_mb: None,
+            offload_mode: compute_plane::offload::OffloadMode::Auto,
+            offload_ring_slots: compute_plane::offload::DEFAULT_STAGING_RING_SLOTS,
+            offload_max_staging_mb: None,
+            pcie_h2d_gbps: None,
             supervisor_child: false,
         }
     }
@@ -1023,6 +1035,38 @@ impl From<CliArgs> for Config {
                     .ok()
                     .and_then(|v| v.trim().parse::<u32>().ok())
             }),
+            offload_mode: a
+                .offload_mode
+                .as_deref()
+                .and_then(|s| s.parse::<compute_plane::offload::OffloadMode>().ok())
+                .or_else(|| {
+                    std::env::var("HARMONY_OFFLOAD_MODE")
+                        .ok()
+                        .and_then(|s| s.parse::<compute_plane::offload::OffloadMode>().ok())
+                })
+                .unwrap_or(compute_plane::offload::OffloadMode::Auto),
+            offload_ring_slots: a
+                .offload_ring_slots
+                .or_else(|| {
+                    std::env::var("HARMONY_OFFLOAD_RING_SLOTS")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(compute_plane::offload::DEFAULT_STAGING_RING_SLOTS)
+                .clamp(2, compute_plane::offload::MAX_STAGING_RING_SLOTS),
+            offload_max_staging_mb: a.offload_max_staging_mb.or_else(|| {
+                std::env::var("HARMONY_OFFLOAD_MAX_STAGING_MB")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+            }),
+            pcie_h2d_gbps: a
+                .pcie_h2d_gbps
+                .or_else(|| {
+                    std::env::var("HARMONY_PCIE_H2D_GBPS")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<f64>().ok())
+                })
+                .filter(|v| v.is_finite() && *v > 0.0),
             supervisor_child: a.supervisor_child,
         }
     }

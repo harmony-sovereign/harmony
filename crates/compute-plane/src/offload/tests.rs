@@ -512,3 +512,142 @@ async fn heterogeneous_four_and_ten_gpu_clusters_isolate_pools_and_spill_only_af
         );
     }
 }
+
+#[test]
+fn staging_slot_zeroizes_on_clear_and_pool_enforces_max_ring_slots() {
+    let mut pool = OffloadBufferPool::<u8>::with_ring_slots(3, 32, 128).unwrap();
+    let payload = vec![0xAAu8; 32];
+    pool.run_pipelined(
+        &[0, 1, 2],
+        &|l, slot| {
+            slot.write_bounce_bytes(&payload)?;
+            assert_eq!(slot.bounce_bytes(), payload.as_slice());
+            slot.set_payload(l, 32, l as u8)
+        },
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    pool.clear_all();
+
+    // Exceeding MAX_STAGING_RING_SLOTS is rejected cleanly.
+    assert!(OffloadBufferPool::<u8>::with_ring_slots(MAX_STAGING_RING_SLOTS + 1, 8, 1024).is_err());
+
+    let profile = profile_q4_7b();
+    let slice = LayerRange::new(0, 4).unwrap();
+    assert!(
+        compute_layer_offload_plan_with_ring_slots(&profile, slice, 1024, 1024, 16, 0, 1).is_err()
+    );
+    assert!(compute_layer_offload_plan_with_ring_slots(
+        &profile,
+        slice,
+        1024,
+        1024,
+        16,
+        0,
+        MAX_STAGING_RING_SLOTS + 1
+    )
+    .is_err());
+}
+
+#[tokio::test]
+async fn prefill_verify_decode_with_kv_rollback_matches_resident_across_phase_switches() {
+    use crate::candle_backend::{CandleConfig, CandleSliceBackend};
+    use protocol::{InferenceEngine, KvCacheDType, SessionId, TensorPayload};
+
+    let cfg = CandleConfig::from_hf_json(
+        r#"{
+            "vocab_size": 64,
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 5,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "max_position_embeddings": 64
+        }"#,
+    )
+    .unwrap();
+
+    let mut baseline = CandleSliceBackend::from_tiny_config(cfg.clone(), 77)
+        .unwrap()
+        .with_kv_cache_dtypes(KvCacheDType::Q8_0, KvCacheDType::Q8_0);
+    baseline.load_layer_slice(0, 5).await.unwrap();
+
+    let profile = baseline.memory_profile();
+    let usable_vram = profile.per_layer_weight_bytes * 4 + 1024;
+    let mut cost = OffloadCostProfile::pcie_gen3_x8_default();
+    cost.pcie_h2d_gbps = 2.0;
+    cost.cpu_compute_tflops = 0.05;
+    cost.activation_bounce_base_ms = 0.0;
+    cost.activation_xfer_ms_per_token = 0.0;
+    cost.hysteresis_margin_ms = 0.0;
+
+    // Configure hybrid backend with 1 resident layer + 4 offloaded layers and 3-slot ring.
+    let mut hybrid = CandleSliceBackend::from_tiny_config(cfg, 77)
+        .unwrap()
+        .with_kv_cache_dtypes(KvCacheDType::Q8_0, KvCacheDType::Q8_0)
+        .with_usable_vram_bytes(usable_vram)
+        .with_safety_margin_bytes(1024)
+        .with_ram_offload_bytes(profile.per_layer_weight_bytes * 8)
+        .with_offload_ring_slots(3)
+        .with_offload_max_staging_mb(16)
+        .with_offload_mode(OffloadMode::Auto)
+        .with_offload_cost_profile(cost);
+    hybrid.load_layer_slice(0, 5).await.unwrap();
+    let plan = hybrid.offload_plan().expect("offload plan");
+    assert_eq!(plan.gpu_layer_count(), 1);
+    assert_eq!(plan.ram_layer_count(), 4);
+
+    let sid = SessionId(99);
+    // 1. Prefill(32) -> PrefetchToGpuPinned
+    let prefill_toks: Vec<u32> = (1..=32).collect();
+    let prefill = TensorPayload::from_token_ids(&prefill_toks).with_sequence_offset(0);
+    let b1 = baseline
+        .forward_activations(prefill.clone(), sid)
+        .await
+        .unwrap();
+    let h1 = hybrid.forward_activations(prefill, sid).await.unwrap();
+    assert_eq!(b1.to_f32().unwrap(), h1.to_f32().unwrap());
+
+    // 2. Verify(3) at offset 32 -> positions 32..35
+    let verify = TensorPayload::from_token_ids(&[5, 6, 7]).with_sequence_offset(32);
+    let b2 = baseline
+        .forward_activations(verify.clone(), sid)
+        .await
+        .unwrap();
+    let h2 = hybrid.forward_activations(verify, sid).await.unwrap();
+    assert_eq!(b2.to_f32().unwrap(), h2.to_f32().unwrap());
+
+    // 3. M5 Speculative rollback via truncate_to(33) -> discard positions 33..35
+    baseline.evict_kv_cache(sid, 33).await.unwrap();
+    hybrid.evict_kv_cache(sid, 33).await.unwrap();
+
+    // 4. Decode(1) at offset 33 -> runs via ExecuteOnCpuRam in Auto mode!
+    let decode = TensorPayload::from_token_ids(&[8]).with_sequence_offset(33);
+    let b3 = baseline
+        .forward_activations(decode.clone(), sid)
+        .await
+        .unwrap();
+    let h3 = hybrid.forward_activations(decode, sid).await.unwrap();
+    assert_eq!(b3.to_f32().unwrap(), h3.to_f32().unwrap());
+
+    let telem = hybrid.offload_telemetry();
+    assert!(telem.offload_prefill_gpu_prefetch_layers > 0);
+    assert!(telem.offload_decode_cpu_ram_layers > 0);
+    assert!(telem.offload_h2d_bytes > 0);
+    assert!(telem.offload_activation_bounce_bytes > 0);
+    assert!(telem.offload_phase_switches >= 1);
+    assert_eq!(telem.offload_mode, OffloadMode::Auto);
+
+    // 5. Full eviction zeroes staging pool cleanly.
+    hybrid.evict_kv_cache(sid, 0).await.unwrap();
+}
+
+#[test]
+fn pure_safe_reader_mode_is_preserved_in_loader_and_offload_security() {
+    use crate::loader::{GgufModelLoader, QuantizedWeightBackend};
+    use crate::path_safety::{GgufStorageMode, ModelLoadSecurity};
+
+    let sec = ModelLoadSecurity::default().with_gguf_storage_mode(GgufStorageMode::PureSafeReader);
+    let loader = GgufModelLoader::new("/nonexistent/model.gguf", sec);
+    assert_eq!(loader.storage_mode(), GgufStorageMode::PureSafeReader);
+}

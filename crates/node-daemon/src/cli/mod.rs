@@ -904,6 +904,22 @@ pub struct CliArgs {
     #[arg(long, value_name = "MB", global = true)]
     pub kv_vram_reserve_mb: Option<u32>,
 
+    /// Phase-aware offload execution mode: `auto` (default), `always-cpu-ram`, or `always-gpu-prefetch` (also `HARMONY_OFFLOAD_MODE`).
+    #[arg(long, value_name = "MODE", global = true)]
+    pub offload_mode: Option<String>,
+
+    /// Number of temporal DMA staging ring slots per device (`2..=16`, default `2`; also `HARMONY_OFFLOAD_RING_SLOTS`).
+    #[arg(long, value_name = "N", global = true)]
+    pub offload_ring_slots: Option<usize>,
+
+    /// Maximum staging pool cap in MB for RAM-offloaded layers (also `HARMONY_OFFLOAD_MAX_STAGING_MB`).
+    #[arg(long, value_name = "MB", global = true)]
+    pub offload_max_staging_mb: Option<u32>,
+
+    /// Effective PCIe H2D bandwidth in GB/s for the offload-cliff cost model (default `6.5`; also `HARMONY_PCIE_H2D_GBPS`).
+    #[arg(long, value_name = "GBPS", global = true)]
+    pub pcie_h2d_gbps: Option<f64>,
+
     /// Internal guard flag set by the multi-GPU supervisor when spawning per-GPU child workers.
     #[arg(long, hide = true, action = ArgAction::SetTrue, global = true)]
     pub supervisor_child: bool,

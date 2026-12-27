@@ -335,7 +335,7 @@ impl Slice {
         })
     }
 
-    fn rope_tables(cfg: &CandleConfig, device: &Device) -> CResult<RopeTables> {
+    pub(super) fn rope_tables(cfg: &CandleConfig, device: &Device) -> CResult<RopeTables> {
         let (inv_freq, attention_factor) = cfg.scaled_inv_freq()?;
         let half = inv_freq.len();
         let max_pos = cfg
