@@ -6,6 +6,26 @@ and versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **Quantized GGUF, Split-Shard Loading & Format-Accurate Memory Profiling (`compute-plane`, `control-plane`, `node-daemon`)**
+  - Added `ModelFormatLoader`, `ModelMemoryProfile`, `SafeGgufHeaderParser` (enforcing header/tensor/KV/string/array caps and checked non-overlapping extents before allocation), and `GgufSharded` (`Arc<memmap2::Mmap>` per shard, split-shard `*-00001-of-0000N.gguf` discovery, and on-demand `token_embd.weight` row lookup).
+  - Preserved native `F16`/`BF16` in `SafetensorsWeights::load` on CUDA, extended `--hf-gguf-file` (`HARMONY_HF_GGUF_FILE`) in `hf_fetch` and `.gguf` P2P shard validation in `p2p_weights`, and replaced FP32 `estimated_layer_mb()` assumptions with `ModelMemoryProfile`.
+- **Controlled System-RAM Offloading & Double-Buffered DMA/QUIC Overlap (`compute-plane`, `node-daemon`)**
+  - Added `--vram-budget-mb`, `--ram-offload-mb`, and `--kv-vram-reserve-mb` CLI/env knobs and fixed `derive_max_kv_cache_bytes` to subtract weight VRAM, workspace headroom, and staging ring bytes.
+  - Added `compute_layer_offload_plan` (`LayerOffloadPlan`) and `OffloadBufferPool` ping-pong H2D DMA staging ring with chunked prefill QUIC overlap, recording `offload_h2d_ms` and `ram_offloaded_layers`.
+- **Wi-Fi-Resilient QUIC, Overlay-Safe MTU & Per-Hop `WireCodecNegotiator` (`protocol`, `control-plane`, `node-daemon`)**
+  - Added version-tolerant trailing-extension decoding on `ForwardRequestControl` and `VerifyBatchRequestControl` under `WIRE_VERSION = 5`.
+  - Added `WireCodecNegotiator` (`WireQuantDirective::{InheritPeerPolicy, PreferMode, ForceDType}`) so gateway `HARMONY_WIRE_QUANT=fp16` no longer overrides worker-to-worker `aswt-int8` hops.
+  - Added `StreamClass` priority-isolated QUIC stream pools (`Control = 100`, `Activation = 10`, `BulkTransfer = 0`), `--mtu-profile <lan|wifi|vpn-overlay>` (`1452`/`1360`/`1280`, floor `1200`), Wi-Fi-tolerant `5000 ms` idle timeout (`1000 ms` keepalive), and `TransportFaultClass` (`TransientTransport`, `CodecMismatch`, `HardStageFailure`) with KV-preserving bounded retries.
+- **Link-Aware Stage Planner, QUIC Path Stats & Extended Telemetry (`control-plane`, `latency-engine`, `node-daemon`, `scripts/`)**
+  - Added `PeerPathSnapshot` (`QuicTransport::peer_link_stats()` 500ms background sampler reading `quinn::Connection::stats()`), `LinkQualityEstimator`, offload/loss-aware `CandidateStageNode` scoring, and `10s` anti-flap dwell/cooldown hysteresis in `PinnedRouteCache`.
+  - Exposed `retransmits`, `loss_rate`, `effective_mtu`, `offload_h2d_ms`, and `ram_offloaded_layers` in `StageHopTelemetry`, `/v1/swarm/status`, and `/metrics` (`harmony_peer_loss_rate`, `harmony_peer_retransmits_total`, `harmony_peer_effective_mtu`, `harmony_ram_offloaded_layers`), plus `--ab-wire-quant` and `p50`/`p95` TTFT reporting in `scripts/verify_harmony.sh` and `scripts/verify_harmony_parser.py`.
+
+### Security
+
+- Enforced `SafeGgufHeaderParser` caps, checked arithmetic in `CandleConfig` and `Slice::rope_tables` (`MAX_WIRE_SEQ_LEN = 32_768`), canonical containment in `build_drafter`, redacted `Debug` + `Zeroizing` on secrets (`Config`, `ChildCommandSpec`, `SwarmNodeBuilder`, `AdmissionProof`), cross-peer error sanitization (`sanitize_peer_error`), and fixed-width BLAKE3 + `subtle::ConstantTimeEq` bearer token comparison.
+
 ## [0.1.2] - 2026-12-19
 
 ### Added

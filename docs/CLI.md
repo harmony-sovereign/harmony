@@ -91,9 +91,10 @@ harmony --hf-model Qwen/Qwen2.5-7B-Instruct --listen-addr 0.0.0.0:7777 --layers 
 | CLI Flag | Env Var | Default | Description |
 | --- | --- | --- | --- |
 | `--hf-model <REPO_ID>` | — | Unset | Hugging Face repo ID (e.g. `Qwen/Qwen2.5-1.5B-Instruct` or `org/repo@<40-hex-sha>`). Conflicts with `--candle-model`, `--model-path`, `--local-runtime-url`. |
+| `--hf-gguf-file <FILENAME>` | `HARMONY_HF_GGUF_FILE` | Unset | Specific quantized `.gguf` artifact (or split-shard prefix) to fetch from `--hf-model` without requiring `.safetensors` / `config.json`. |
 | `--hf-revision <REV>` | `HARMONY_HF_REVISION` | Unset | Git revision (40-hex commit SHA, tag, or branch) for `--hf-model`. |
 | `--hf-cache-dir <PATH>` | — | Default HF cache | Cache directory for `--hf-model` downloads (requires `--hf-model`). |
-| `--candle-model <PATH>` | — | Unset | Local pure-Rust Candle model: `.gguf`, `.safetensors` next to `config.json`, or directory of safetensors shards. |
+| `--candle-model <PATH>` | — | Unset | Local pure-Rust Candle model: single `.gguf`, split-shard GGUF (`*-00001-of-0000N.gguf` or directory), `.safetensors` next to `config.json`, or directory of safetensors shards. |
 | `--candle-draft-model <PATH>` | — | Unset | Local Candle draft model for speculative decoding (same vocab as `--tokenizer-path`). |
 | `--model-path <PATH>` | — | Unset | Whole-model GGUF worker via `--features llama-cpp` (requires `cmake` + C++ toolchain). |
 | `--local-runtime-url <URL>` | — | Unset | Loopback runtime bridge (Ollama, `llama-server`, LM Studio), e.g. `http://127.0.0.1:11434`. |
@@ -103,12 +104,15 @@ harmony --hf-model Qwen/Qwen2.5-7B-Instruct --listen-addr 0.0.0.0:7777 --layers 
 | `--require-model-checksums` | `HARMONY_REQUIRE_MODEL_CHECKSUMS` | `false` | Requires `SHA256SUMS` manifest or Hugging Face LFS `X-Linked-Etag` SHA-256 verification on all model artifacts. |
 | `--allow-model-symlinks` | `HARMONY_ALLOW_MODEL_SYMLINKS` | `false` | Allows symlinked model/tokenizer/LoRA files if canonical target stays inside the model/cache root. |
 | `--trusted-providers <PROVIDER,...>` | — | `huggingface` | Comma-separated allowlist (`huggingface`, `local-mirror`, `ollama`, `nvidia-ngc`). |
-| `--p2p-weights` | — | `false` | Streams `.safetensors` shards from mesh peers over QUIC with per-chunk + root BLAKE3 verification before Hugging Face HTTP fallback. |
+| `--p2p-weights` | — | `false` | Streams `.safetensors` and `.gguf` shards from mesh peers over QUIC with per-chunk + root BLAKE3/SHA-256 verification before Hugging Face HTTP fallback. |
 | `--layers <START-END\|auto>` | — | Unset | Half-open transformer layer slice (`0-14`) or `auto`. |
 | `--auto-layers` (`--auto-assign-layers`) | — | `false` | Requests highest-priority uncovered slice fitting memory budget (conflicts with `--layers`). |
 | `--total-layers <N>` | — | Inferred from model/peers | Explicit model layer count (must be `>= 1`). |
 | `--contribute-ram-gb <GB>` | — | 50% available RAM | Pledged system RAM budget in GB. |
 | `--contribute-vram-gb <GB>` | — | `0` (or free VRAM minus 350 MB on GPU builds) | Pledged discrete GPU VRAM budget in GB. |
+| `--vram-budget-mb <MB>` | `HARMONY_VRAM_BUDGET_MB` | Auto-probed usable VRAM minus `350 MB` | Explicit usable GPU VRAM budget in MiB for hybrid layer/KV placement. |
+| `--ram-offload-mb <MB>` | `HARMONY_RAM_OFFLOAD_MB` | `0` (strict VRAM-only) | Explicit host system-RAM ceiling in MiB for overflow transformer layers and cold `TurboQuant` KV blocks via double-buffered H2D staging. |
+| `--kv-vram-reserve-mb <MB>` | `HARMONY_KV_VRAM_RESERVE_MB` | Auto-derived after weight + workspace + staging | Explicit GPU VRAM reserve in MiB for resident KV cache. |
 | `--layer-mem-mb <MB>` | — | `512` | Estimated memory per layer in MB for slice sizing when `--total-layers` is used without measured weights. |
 | `--max-slice-layers <N>` | — | `8` | Upper bound on layers assigned to one slice request. |
 | `--rebalance-on-join <BOOL>` | — | `true` | Live-splits the most-loaded worker's slice when a `--layers auto` worker joins a 100%-covered cluster. |
@@ -153,8 +157,9 @@ harmony --hf-model Qwen/Qwen2.5-7B-Instruct --listen-addr 0.0.0.0:7777 --layers 
 | `--udp-busy-poll-us <US>` | `HARMONY_UDP_BUSY_POLL_US` | `50` | Linux `SO_BUSY_POLL` microseconds (`0` disables). |
 | `--quic-timeout-ms <MS>` | — | `5000` | Per-hop QUIC control/RPC timeout (ms). |
 | `--stage-timeout-secs <SECS>` | `HARMONY_STAGE_TIMEOUT_SECS` | `60` chained / `45` single | Stage forward/prefill RPC timeout (`>= 1` sec). |
-| `--quic-idle-timeout-ms <MS>` | — | `1200` | QUIC connection idle timeout (ms). |
-| `--quic-keep-alive-ms <MS>` | — | `250` | QUIC keep-alive interval (ms). |
+| `--mtu-profile <PROFILE>` | `HARMONY_MTU_PROFILE` | `lan` (`1452`) | Overlay-safe DPLPMTUD upper-bound profile: `lan` (`1452`), `wifi` (`1360`), or `vpn-overlay` (`1280`), with automatic blackhole floor `1200`. Overridden by explicit `--mtu-upper-bound`. |
+| `--quic-idle-timeout-ms <MS>` | — | `5000` | QUIC connection idle timeout (ms). |
+| `--quic-keep-alive-ms <MS>` | — | `1000` | QUIC keep-alive interval (ms). |
 | `--ping-interval-ms <MS>` | — | `2000` | RTT ping and heartbeat interval (ms). |
 | `--session-ttl-secs <SECS>` | — | `600` | Idle KV session eviction TTL (seconds). |
 | `--generate-tokens <N>` | — | `32` | Demo token count (`0` disables startup demo). |
