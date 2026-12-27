@@ -21,14 +21,39 @@ const HEALTHY_UPTIME_RESET: Duration = Duration::from_secs(60);
 const MAX_CONSECUTIVE_RAPID_CRASHES: u32 = 5;
 const GRACEFUL_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ChildCommandSpec {
     pub gpu_ordinal: usize,
     pub gpu_name: String,
     pub data_dir: PathBuf,
     pub listen_addr: SocketAddr,
     pub args: Vec<String>,
-    pub env: Vec<(String, String)>,
+    pub env: Vec<(String, zeroize::Zeroizing<String>)>,
+}
+
+impl std::fmt::Debug for ChildCommandSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_env: Vec<(&str, &str)> = self
+            .env
+            .iter()
+            .map(|(k, v)| {
+                let val = if k.contains("SECRET") || k.contains("KEY") || k.contains("TOKEN") {
+                    "[REDACTED]"
+                } else {
+                    v.as_str()
+                };
+                (k.as_str(), val)
+            })
+            .collect();
+        f.debug_struct("ChildCommandSpec")
+            .field("gpu_ordinal", &self.gpu_ordinal)
+            .field("gpu_name", &self.gpu_name)
+            .field("data_dir", &self.data_dir)
+            .field("listen_addr", &self.listen_addr)
+            .field("args", &self.args)
+            .field("env", &redacted_env)
+            .finish()
+    }
 }
 
 #[async_trait]
@@ -84,7 +109,7 @@ impl ChildProcessSpawner for TokioChildSpawner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         for (k, v) in &spec.env {
-            cmd.env(k, v);
+            cmd.env(k, v.as_str());
         }
 
         let mut child = cmd.spawn()?;
@@ -249,8 +274,14 @@ pub fn build_child_command_spec(
     args.push("contribute".to_string());
 
     let mut env = vec![
-        ("CUDA_DEVICE_ORDER".to_string(), "PCI_BUS_ID".to_string()),
-        ("CUDA_VISIBLE_DEVICES".to_string(), gpu_idx.to_string()),
+        (
+            "CUDA_DEVICE_ORDER".to_string(),
+            zeroize::Zeroizing::new("PCI_BUS_ID".to_string()),
+        ),
+        (
+            "CUDA_VISIBLE_DEVICES".to_string(),
+            zeroize::Zeroizing::new(gpu_idx.to_string()),
+        ),
     ];
     if config.cluster_secret_file.is_none() {
         if let Some(secret) = &config.cluster_secret {

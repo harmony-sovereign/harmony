@@ -248,6 +248,7 @@ fn cache_security(
         allow_symlinks: opts.allow_symlinks,
         containment_root: Some(cache_root.unwrap_or(cache_dir).to_path_buf()),
         require_checksums: opts.require_checksums,
+        gguf_storage_mode: compute_plane::GgufStorageMode::default(),
     }
 }
 

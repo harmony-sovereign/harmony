@@ -360,7 +360,7 @@ fn serve_security_and_lan_flags_parse() {
     ])
     .unwrap()
     .into();
-    assert_eq!(cfg.api_key.as_deref(), Some("secret"));
+    assert_eq!(cfg.api_key.as_deref().map(String::as_str), Some("secret"));
     assert_eq!(cfg.rate_limit_rpm, Some(120));
     assert!(!cfg.lan_discovery);
 
@@ -418,7 +418,10 @@ fn cluster_admission_and_dns_seed_flags_parse() {
     .unwrap()
     .into();
 
-    assert_eq!(cfg.cluster_secret.as_deref(), Some("topsecret"));
+    assert_eq!(
+        cfg.cluster_secret.as_deref().map(String::as_str),
+        Some("topsecret")
+    );
     assert_eq!(cfg.allowed_peers, vec!["peer-a", "peer-b"]);
     assert_eq!(
         cfg.allowed_peers_file.as_deref(),
@@ -435,8 +438,14 @@ fn test_api_key_falls_back_to_env_var_when_flag_omitted() {
     let explicit_override: Config = parse(&["serve", "--api-key", "flag-key"]).unwrap().into();
     std::env::remove_var("HARMONY_API_KEY");
 
-    assert_eq!(from_env.api_key.as_deref(), Some("env-bearer-key"));
-    assert_eq!(explicit_override.api_key.as_deref(), Some("flag-key"));
+    assert_eq!(
+        from_env.api_key.as_deref().map(String::as_str),
+        Some("env-bearer-key")
+    );
+    assert_eq!(
+        explicit_override.api_key.as_deref().map(String::as_str),
+        Some("flag-key")
+    );
 }
 
 #[test]
@@ -882,7 +891,10 @@ fn join_uri_and_no_anim_flags_parse_correctly() {
         cfg.bootstrap_peers,
         vec![format!("{peer}@192.168.1.10:7777")]
     );
-    assert_eq!(cfg.cluster_secret.as_deref(), Some("secret256bitkey"));
+    assert_eq!(
+        cfg.cluster_secret.as_deref().map(String::as_str),
+        Some("secret256bitkey")
+    );
     assert_eq!(cfg.join_uri_parse_error, None);
 
     let bad_join: Config = parse(&["--join", "http://bad-uri", "contribute"])
@@ -1031,7 +1043,10 @@ fn invite_subcommand_and_expiring_join_uri_parse_cleanly() {
     assert_eq!(joined_cfg.join_uri_parse_error, None);
     assert_eq!(joined_cfg.cluster_secret, None);
     assert_eq!(joined_cfg.invite_exp_sec, invite_uri.exp);
-    assert_eq!(joined_cfg.invite_sig, invite_uri.sig);
+    assert_eq!(
+        joined_cfg.invite_sig.as_deref().map(String::as_str),
+        invite_uri.sig.as_deref()
+    );
     assert_eq!(
         joined_cfg.bootstrap_peers,
         vec![format!("{peer}@10.0.0.5:7779")]
@@ -1600,4 +1615,35 @@ fn mtu_profile_flag_and_env_resolve_overlay_safe_bounds() {
     assert_eq!(explicit_cfg.mtu_upper_bound, 1400);
     std::env::remove_var("HARMONY_MTU_PROFILE");
     std::env::remove_var("HARMONY_MTU_UPPER_BOUND");
+}
+
+#[test]
+fn cli_honors_harmony_airgap_alias_no_mmap_and_redacts_secrets_in_debug() {
+    let _env = EnvGuard::acquire();
+    std::env::remove_var("HARMONY_AIR_GAPPED");
+    std::env::remove_var("HARMONY_AIRGAP");
+    std::env::remove_var("HARMONY_NO_MMAP");
+
+    std::env::set_var("HARMONY_AIRGAP", "1");
+    std::env::set_var("HARMONY_NO_MMAP", "true");
+    let cfg: Config = parse(&[
+        "--api-key",
+        "super-secret-api-key",
+        "--cluster-secret",
+        "super-secret-cluster-key",
+        "serve",
+    ])
+    .unwrap()
+    .into();
+    std::env::remove_var("HARMONY_AIRGAP");
+    std::env::remove_var("HARMONY_NO_MMAP");
+
+    assert!(cfg.air_gapped);
+    assert!(cfg.require_model_checksums);
+    assert!(cfg.no_mmap);
+
+    let dbg = format!("{cfg:?}");
+    assert!(!dbg.contains("super-secret-api-key"), "{dbg}");
+    assert!(!dbg.contains("super-secret-cluster-key"), "{dbg}");
+    assert!(dbg.contains("[REDACTED]"), "{dbg}");
 }

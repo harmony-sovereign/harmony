@@ -8,29 +8,32 @@ mod tests;
 
 pub use gguf_safe::{
     SafeGgufHeaderParser, ValidatedGgufHeader, ValidatedGgufTensor, MAX_GGUF_ARRAY_ELEMENTS,
-    MAX_GGUF_HEADER_BYTES, MAX_GGUF_METADATA_KV, MAX_GGUF_STRING_BYTES, MAX_GGUF_TENSORS,
+    MAX_GGUF_HEADER_BYTES, MAX_GGUF_METADATA_ALLOC_BYTES, MAX_GGUF_METADATA_KV,
+    MAX_GGUF_STRING_BYTES, MAX_GGUF_TENSORS,
 };
 pub use gguf_sharded::{discover_gguf_shards, GgufShardedWeights};
 
 use crate::candle_backend::{CResult, CandleConfig, CandleError, SafetensorsWeights, WeightSource};
 use crate::path_safety::{
     load_sha256sums_from_dir, validate_contained_file_with_security,
-    verify_file_checksum_against_manifest, ModelLoadSecurity,
+    verify_file_checksum_against_manifest, GgufStorageMode, ModelLoadSecurity,
 };
+use candle_core::quantized::GgmlDType;
 use candle_core::DType;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// On-disk model artifact layout.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ModelArtifactFormat {
+    #[default]
     SafetensorsSharded,
     GgufSingle,
     GgufSharded,
 }
 
 /// Format-accurate memory footprint profile used by slice placement and KV budgeting.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelMemoryProfile {
     pub format: ModelArtifactFormat,
     pub per_layer_weight_bytes: u64,
@@ -38,13 +41,37 @@ pub struct ModelMemoryProfile {
     pub tail_head_bytes: u64,
     pub kv_bytes_per_token_per_layer: u64,
     pub quantization_tag: String,
+    /// Exact per-layer weight byte totals for mixed-precision models (indexed by layer `0..n_layers`).
+    pub per_layer_weight_bytes_exact: Vec<u64>,
 }
 
 impl ModelMemoryProfile {
+    /// Exact weight bytes for `layer_idx` when mixed-precision per-layer metadata is available.
+    pub fn exact_layer_weight_bytes(&self, layer_idx: u16) -> Option<u64> {
+        self.per_layer_weight_bytes_exact
+            .get(usize::from(layer_idx))
+            .copied()
+    }
+
+    /// Exact weight bytes across `[start, end)` using per-layer totals when available.
+    pub fn exact_slice_weight_bytes(&self, start: u16, end: u16) -> u64 {
+        if !self.per_layer_weight_bytes_exact.is_empty() {
+            let mut sum = 0u64;
+            for idx in start..end {
+                let layer_bytes = self
+                    .exact_layer_weight_bytes(idx)
+                    .unwrap_or(self.per_layer_weight_bytes);
+                sum = sum.saturating_add(layer_bytes);
+            }
+            return sum;
+        }
+        u64::from(end.saturating_sub(start)).saturating_mul(self.per_layer_weight_bytes)
+    }
+
     /// Estimate the memory (in MiB, rounded up) required for a contiguous slice `[start, end)`.
     pub fn estimated_slice_mb(&self, start: u16, end: u16, n_layers: u16, kv_tokens: usize) -> u32 {
         let layers = u64::from(end.saturating_sub(start));
-        let weight_bytes = layers.saturating_mul(self.per_layer_weight_bytes);
+        let weight_bytes = self.exact_slice_weight_bytes(start, end);
         let stage0 = if start == 0 {
             self.stage0_embedding_bytes
         } else {
@@ -97,6 +124,7 @@ impl ModelMemoryProfile {
             tail_head_bytes: embed_bytes,
             kv_bytes_per_token_per_layer,
             quantization_tag: "F16".to_string(),
+            per_layer_weight_bytes_exact: Vec::new(),
         }
     }
 
@@ -129,6 +157,7 @@ impl ModelMemoryProfile {
             tail_head_bytes: embed_bytes,
             kv_bytes_per_token_per_layer,
             quantization_tag: format!("{dtype:?}"),
+            per_layer_weight_bytes_exact: Vec::new(),
         }
     }
 }
@@ -139,6 +168,14 @@ pub trait ModelFormatLoader: Send + Sync {
     fn probe_profile(&self) -> CResult<ModelMemoryProfile>;
     /// Open the underlying [`WeightSource`] while enforcing [`ModelLoadSecurity`].
     fn open_weight_source(&self, security: &ModelLoadSecurity) -> CResult<Arc<dyn WeightSource>>;
+}
+
+/// Extension trait for quantized weight backends (GGUF Q4_0/Q4_K/Q5_K/Q6_K/Q8_0).
+pub trait QuantizedWeightBackend: ModelFormatLoader {
+    /// Return the configured GGUF storage access mode (`AuditedMmap` vs `PureSafeReader`).
+    fn storage_mode(&self) -> GgufStorageMode;
+    /// Return the supported GGML quantized dtypes for this backend.
+    fn supported_ggml_dtypes(&self) -> &'static [GgmlDType];
 }
 
 /// [`ModelFormatLoader`] implementation for GGUF files and split-shard directories.
@@ -154,6 +191,32 @@ impl GgufModelLoader {
             path: path.into(),
             security,
         }
+    }
+}
+
+impl QuantizedWeightBackend for GgufModelLoader {
+    fn storage_mode(&self) -> GgufStorageMode {
+        self.security.gguf_storage_mode
+    }
+
+    fn supported_ggml_dtypes(&self) -> &'static [GgmlDType] {
+        &[
+            GgmlDType::Q4_0,
+            GgmlDType::Q4_1,
+            GgmlDType::Q5_0,
+            GgmlDType::Q5_1,
+            GgmlDType::Q8_0,
+            GgmlDType::Q8_1,
+            GgmlDType::Q2K,
+            GgmlDType::Q3K,
+            GgmlDType::Q4K,
+            GgmlDType::Q5K,
+            GgmlDType::Q6K,
+            GgmlDType::Q8K,
+            GgmlDType::F16,
+            GgmlDType::BF16,
+            GgmlDType::F32,
+        ]
     }
 }
 

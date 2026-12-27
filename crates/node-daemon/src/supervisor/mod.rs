@@ -147,6 +147,48 @@ pub(crate) async fn resolve_supervisor_model_geometry(config: &Config) -> Superv
     };
 
     if let Some(candle_path) = &config.candle_model {
+        let is_gguf_target = candle_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+            || (candle_path.is_dir()
+                && std::fs::read_dir(candle_path).ok().is_some_and(|rd| {
+                    rd.filter_map(|e| e.ok()).any(|e| {
+                        e.path()
+                            .extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+                    })
+                }));
+        if is_gguf_target {
+            let sec = compute_plane::ModelLoadSecurity {
+                allow_symlinks: config.allow_model_symlinks,
+                containment_root: config.hf_cache_dir.clone().or_else(|| {
+                    if candle_path.is_dir() {
+                        Some(candle_path.clone())
+                    } else {
+                        candle_path.parent().map(std::path::Path::to_path_buf)
+                    }
+                }),
+                require_checksums: config.require_model_checksums,
+                gguf_storage_mode: if config.no_mmap {
+                    compute_plane::GgufStorageMode::PureSafeReader
+                } else {
+                    compute_plane::GgufStorageMode::AuditedMmap
+                },
+            };
+            if let Ok((weights, cc)) =
+                compute_plane::GgufShardedWeights::open_with_security(candle_path, &sec)
+            {
+                let profile = weights.memory_profile(&cc);
+                geometry.total_layers = geometry.total_layers.or(Some(cc.n_layers));
+                geometry.layer_mem_mb = Some(profile.estimated_layer_mb(cc.max_positions));
+                geometry.stage0_overhead_mb =
+                    u32::try_from(profile.stage0_embedding_bytes.div_ceil(1024 * 1024))
+                        .unwrap_or(u32::MAX);
+                return geometry;
+            }
+        }
         let cfg_path = if candle_path.is_dir() {
             Some(candle_path.join("config.json"))
         } else {

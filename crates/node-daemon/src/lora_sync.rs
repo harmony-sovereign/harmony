@@ -293,6 +293,7 @@ pub fn load_adapters_from_dir_with_security(
         allow_symlinks: security.allow_symlinks,
         containment_root: Some(security.containment_root.clone().unwrap_or(canon_dir)),
         require_checksums: security.require_checksums,
+        gguf_storage_mode: security.gguf_storage_mode,
     };
     let dir_manifest =
         load_sha256sums_from_dir(dir, &dir_security).map_err(|e| anyhow::anyhow!(e.to_string()))?;

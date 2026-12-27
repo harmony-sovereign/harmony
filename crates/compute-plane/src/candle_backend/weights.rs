@@ -604,6 +604,7 @@ impl SafetensorsWeights {
             tail_head_bytes,
             kv_bytes_per_token_per_layer,
             quantization_tag: format!("{dominant_dtype:?}"),
+            per_layer_weight_bytes_exact: Vec::new(),
         }
     }
 }

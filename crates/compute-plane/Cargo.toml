@@ -33,6 +33,7 @@ tracing.workspace = true
 memmap2.workspace = true
 rayon.workspace = true
 sha2.workspace = true
+ed25519-dalek.workspace = true
 bytes.workspace = true
 half.workspace = true
 bytemuck.workspace = true

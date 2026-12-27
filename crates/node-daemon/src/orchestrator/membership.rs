@@ -218,6 +218,11 @@ impl Orchestrator {
                     ),
                     require_checksums: self.config.require_model_checksums
                         && (self.config.air_gapped || has_sha256sums),
+                    gguf_storage_mode: if self.config.no_mmap {
+                        compute_plane::GgufStorageMode::PureSafeReader
+                    } else {
+                        compute_plane::GgufStorageMode::AuditedMmap
+                    },
                 };
                 let kv_quant = self.config.kv_quant;
                 let lora_cache_mb = self.config.lora_cache_mb;

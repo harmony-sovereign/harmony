@@ -350,13 +350,16 @@ fn test_build_child_command_isolates_data_dir_shares_hf_cache_and_sets_pci_bus_i
     assert_eq!(spec1.data_dir, PathBuf::from("/tmp/harmony-state/gpu-1"));
     assert!(spec0
         .env
-        .contains(&("CUDA_DEVICE_ORDER".into(), "PCI_BUS_ID".into())));
+        .iter()
+        .any(|(k, v)| k == "CUDA_DEVICE_ORDER" && v.as_str() == "PCI_BUS_ID"));
     assert!(spec0
         .env
-        .contains(&("CUDA_VISIBLE_DEVICES".into(), "0".into())));
+        .iter()
+        .any(|(k, v)| k == "CUDA_VISIBLE_DEVICES" && v.as_str() == "0"));
     assert!(spec1
         .env
-        .contains(&("CUDA_VISIBLE_DEVICES".into(), "1".into())));
+        .iter()
+        .any(|(k, v)| k == "CUDA_VISIBLE_DEVICES" && v.as_str() == "1"));
     assert!(spec0.args.contains(&"--supervisor-child".into()));
     assert!(spec0.args.contains(&"/tmp/shared-hf-cache".into()));
     assert!(spec1.args.contains(&"--no-lan-discovery".into()));
@@ -589,7 +592,7 @@ fn test_build_child_command_passes_cluster_secret_via_env_not_argv() {
     .unwrap();
     let cfg = Config {
         mode: NodeMode::SwarmNode,
-        cluster_secret: Some("super-secret-token".into()),
+        cluster_secret: Some(zeroize::Zeroizing::new("super-secret-token".into())),
         ..Config::default()
     };
     let spec = build_child_command_spec(
@@ -609,7 +612,8 @@ fn test_build_child_command_passes_cluster_secret_via_env_not_argv() {
     );
     assert!(
         spec.env
-            .contains(&("HARMONY_CLUSTER_SECRET".into(), "super-secret-token".into())),
+            .iter()
+            .any(|(k, v)| { k == "HARMONY_CLUSTER_SECRET" && v.as_str() == "super-secret-token" }),
         "cluster secret must be passed via HARMONY_CLUSTER_SECRET env: {:?}",
         spec.env
     );
@@ -1019,6 +1023,63 @@ async fn resolve_supervisor_model_geometry_reads_candle_config_json_and_total_la
     let geom_fb = resolve_supervisor_model_geometry(&cfg_fallback).await;
     assert_eq!(geom_fb.total_layers, Some(32));
     assert_eq!(geom_fb.layer_mem_mb, None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn resolve_supervisor_model_geometry_reads_gguf_quantized_layer_sizes() {
+    use super::resolve_supervisor_model_geometry;
+    use crate::cli::Config;
+    use candle_core::quantized::{gguf_file, GgmlDType, QTensor};
+    use candle_core::{Device, Tensor};
+    use std::fs::File;
+
+    let dir = std::env::temp_dir().join(format!(
+        "harmony-sup-geom-gguf-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("model-q4.gguf");
+
+    let emb = Tensor::zeros((16, 32), candle_core::DType::F32, &Device::Cpu).unwrap();
+    let q_emb = QTensor::quantize(&emb, GgmlDType::Q4_0).unwrap();
+    let blk = Tensor::zeros((32, 32), candle_core::DType::F32, &Device::Cpu).unwrap();
+    let q_blk = QTensor::quantize(&blk, GgmlDType::Q4_0).unwrap();
+    let md = [
+        (
+            "general.architecture",
+            gguf_file::Value::String("llama".into()),
+        ),
+        ("llama.block_count", gguf_file::Value::U32(4)),
+        ("llama.embedding_length", gguf_file::Value::U32(32)),
+        ("llama.feed_forward_length", gguf_file::Value::U32(64)),
+        ("llama.attention.head_count", gguf_file::Value::U32(2)),
+        ("llama.attention.head_count_kv", gguf_file::Value::U32(2)),
+    ];
+    let md_refs: Vec<(&str, &gguf_file::Value)> = md.iter().map(|(k, v)| (*k, v)).collect();
+    gguf_file::write(
+        &mut File::create(&gguf_path).unwrap(),
+        &md_refs,
+        &[
+            ("token_embd.weight", &q_emb),
+            ("blk.0.attn_q.weight", &q_blk),
+        ],
+    )
+    .unwrap();
+
+    let cfg = Config {
+        candle_model: Some(gguf_path),
+        ..Config::default()
+    };
+    let geom = resolve_supervisor_model_geometry(&cfg).await;
+    assert_eq!(geom.total_layers, Some(4));
+    assert_eq!(geom.layer_mem_mb, Some(1));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

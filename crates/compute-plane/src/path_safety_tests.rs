@@ -146,3 +146,53 @@ fn sha256sums_manifest_parses_and_verifies_files() {
     assert!(parse_sha256sums_manifest(&format!("{digest}  ../escape.safetensors\n")).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn manifest_signature_verifier_validates_ed25519_and_rejects_tampered_manifest() {
+    use ed25519_dalek::{Signer, SigningKey};
+
+    let signing_key = SigningKey::from_bytes(&[7u8; 32]);
+    let verifying_key = signing_key.verifying_key();
+    let manifest_bytes =
+        b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  model.gguf\n";
+    let sig = signing_key.sign(manifest_bytes);
+
+    let verifier = ManifestSignatureVerifier::new(verifying_key);
+    assert!(verifier
+        .verify_bytes(manifest_bytes, &sig.to_bytes())
+        .is_ok());
+
+    let mut tampered = manifest_bytes.to_vec();
+    tampered[0] ^= 0xff;
+    assert!(verifier.verify_bytes(&tampered, &sig.to_bytes()).is_err());
+    assert!(verifier.verify_bytes(manifest_bytes, &[0u8; 10]).is_err());
+
+    let dir = temp_dir("sig");
+    let manifest_path = dir.join("SHA256SUMS");
+    let sig_path = dir.join("SHA256SUMS.sig");
+    std::fs::write(&manifest_path, manifest_bytes).unwrap();
+    std::fs::write(&sig_path, sig.to_bytes()).unwrap();
+    assert!(verifier
+        .verify_manifest_file(&manifest_path, &sig_path)
+        .is_ok());
+    std::fs::write(&manifest_path, &tampered).unwrap();
+    assert!(verifier
+        .verify_manifest_file(&manifest_path, &sig_path)
+        .is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn manifest_signature_verifier_from_bytes_and_missing_file_errors() {
+    use ed25519_dalek::SigningKey;
+
+    let signing_key = SigningKey::from_bytes(&[9u8; 32]);
+    let pk_bytes = signing_key.verifying_key().to_bytes();
+    let verifier = ManifestSignatureVerifier::from_bytes(&pk_bytes).unwrap();
+    let missing = PathBuf::from("/nonexistent-harmony-manifest-12345/SHA256SUMS");
+    let sig_missing = PathBuf::from("/nonexistent-harmony-manifest-12345/SHA256SUMS.sig");
+    assert!(verifier
+        .verify_manifest_file(&missing, &sig_missing)
+        .is_err());
+}

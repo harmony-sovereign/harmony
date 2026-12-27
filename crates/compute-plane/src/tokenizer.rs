@@ -286,7 +286,7 @@ impl HfJsonTokenizer {
     }
 }
 
-fn detect_chat_format(vocab: &HashMap<String, u32>) -> (ChatPromptFormat, Vec<u32>) {
+pub(crate) fn detect_chat_format(vocab: &HashMap<String, u32>) -> (ChatPromptFormat, Vec<u32>) {
     let get = |name: &str| vocab.get(name).copied();
 
     if let (Some(_im_start), Some(im_end)) = (get("<|im_start|>"), get("<|im_end|>")) {

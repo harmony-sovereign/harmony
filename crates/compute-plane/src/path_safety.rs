@@ -14,6 +14,16 @@ use std::path::{Path, PathBuf};
 /// Supported SHA-256 manifest filenames inside a model or adapter directory.
 pub const SHA256SUMS_FILENAMES: &[&str] = &["SHA256SUMS", "SHA256SUMS.txt"];
 
+/// Storage access mode for GGUF weight files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GgufStorageMode {
+    /// Header-validated read-only memory mapping (`memmap2::Mmap`).
+    #[default]
+    AuditedMmap,
+    /// Pure safe Rust `std::fs::File` seek+read without `unsafe` `mmap` (`--no-mmap`).
+    PureSafeReader,
+}
+
 /// Security policy governing local/cached model, tokenizer, and LoRA file opens.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelLoadSecurity {
@@ -23,6 +33,8 @@ pub struct ModelLoadSecurity {
     pub containment_root: Option<PathBuf>,
     /// Require a `SHA256SUMS` / `SHA256SUMS.txt` manifest and matching SHA-256 entry for every loaded file.
     pub require_checksums: bool,
+    /// GGUF file backing mode (`AuditedMmap` vs `PureSafeReader`).
+    pub gguf_storage_mode: GgufStorageMode,
 }
 
 impl ModelLoadSecurity {
@@ -42,6 +54,62 @@ impl ModelLoadSecurity {
     pub fn with_require_checksums(mut self, require: bool) -> Self {
         self.require_checksums = require;
         self
+    }
+
+    /// Configure the GGUF storage access mode (`AuditedMmap` or `PureSafeReader`).
+    pub fn with_gguf_storage_mode(mut self, mode: GgufStorageMode) -> Self {
+        self.gguf_storage_mode = mode;
+        self
+    }
+}
+
+/// Ed25519 signature verifier for `SHA256SUMS` manifests (`SHA256SUMS.sig`).
+#[derive(Debug, Clone)]
+pub struct ManifestSignatureVerifier {
+    verifying_key: ed25519_dalek::VerifyingKey,
+}
+
+impl ManifestSignatureVerifier {
+    /// Construct a verifier from a trusted Ed25519 public verifying key.
+    pub fn new(verifying_key: ed25519_dalek::VerifyingKey) -> Self {
+        Self { verifying_key }
+    }
+
+    /// Construct a verifier from a raw 32-byte Ed25519 public key.
+    pub fn from_bytes(bytes: &[u8; 32]) -> CResult<Self> {
+        let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(bytes).map_err(|e| {
+            CandleError::Weights(format!("invalid Ed25519 manifest public key: {e}"))
+        })?;
+        Ok(Self { verifying_key })
+    }
+
+    /// Verify raw `manifest_bytes` against a 64-byte Ed25519 signature.
+    pub fn verify_bytes(&self, manifest_bytes: &[u8], signature_bytes: &[u8]) -> CResult<()> {
+        use ed25519_dalek::Verifier;
+        let sig = ed25519_dalek::Signature::from_slice(signature_bytes).map_err(|e| {
+            CandleError::Weights(format!("invalid Ed25519 manifest signature: {e}"))
+        })?;
+        self.verifying_key
+            .verify(manifest_bytes, &sig)
+            .map_err(|e| {
+                CandleError::Weights(format!(
+                    "SHA256SUMS Ed25519 signature verification failed: {e}"
+                ))
+            })
+    }
+
+    /// Verify a `SHA256SUMS` file on disk against its detached `SHA256SUMS.sig` signature file.
+    pub fn verify_manifest_file(&self, manifest_path: &Path, sig_path: &Path) -> CResult<()> {
+        let manifest_bytes = std::fs::read(manifest_path).map_err(|e| {
+            CandleError::Weights(format!("reading manifest {}: {e}", manifest_path.display()))
+        })?;
+        let sig_bytes = std::fs::read(sig_path).map_err(|e| {
+            CandleError::Weights(format!(
+                "reading manifest signature {}: {e}",
+                sig_path.display()
+            ))
+        })?;
+        self.verify_bytes(&manifest_bytes, &sig_bytes)
     }
 }
 

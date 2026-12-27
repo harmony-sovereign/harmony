@@ -678,7 +678,7 @@ async fn non_loopback_rejects_public_default_cluster_secret_unless_opted_in() {
             layers: Some((0, 4)),
             total_layers: Some(4),
             listen_addr: "0.0.0.0:0".into(),
-            cluster_secret: Some(public_secret.into()),
+            cluster_secret: Some(zeroize::Zeroizing::new(public_secret.into())),
             probe_environment: false,
             generate_tokens: 0,
             ..Config::default()
@@ -696,7 +696,7 @@ async fn non_loopback_rejects_public_default_cluster_secret_unless_opted_in() {
             layers: Some((0, 4)),
             total_layers: Some(4),
             listen_addr: "0.0.0.0:0".into(),
-            cluster_secret: Some(public_secret.into()),
+            cluster_secret: Some(zeroize::Zeroizing::new(public_secret.into())),
             allow_unauthenticated_cluster: true,
             probe_environment: false,
             generate_tokens: 0,
@@ -711,7 +711,7 @@ async fn non_loopback_rejects_public_default_cluster_secret_unless_opted_in() {
             layers: Some((0, 4)),
             total_layers: Some(4),
             listen_addr: "127.0.0.1:0".into(),
-            cluster_secret: Some(public_secret.into()),
+            cluster_secret: Some(zeroize::Zeroizing::new(public_secret.into())),
             probe_environment: false,
             generate_tokens: 0,
             ..Config::default()

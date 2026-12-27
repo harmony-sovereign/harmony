@@ -28,6 +28,7 @@ pub mod offload;
 pub mod path_safety;
 pub mod speculation;
 pub mod tokenizer;
+pub mod tokenizer_gguf;
 pub mod turboquant;
 pub mod wire_codec;
 
@@ -51,7 +52,7 @@ pub use grammar::{GrammarConstrainedDrafter, JsonGrammarMasker, PrefixValidity, 
 pub use llama_backend::LlamaCppBackend;
 pub use loader::{
     GgufModelLoader, GgufShardedWeights, ModelArtifactFormat, ModelFormatLoader,
-    ModelMemoryProfile, SafeGgufHeaderParser, SafetensorsModelLoader,
+    ModelMemoryProfile, QuantizedWeightBackend, SafeGgufHeaderParser, SafetensorsModelLoader,
 };
 pub use lora::{LoraAdapterRegistry, LoraLinearDelta, LoraTarget};
 pub use path_safety::{
@@ -59,7 +60,7 @@ pub use path_safety::{
     parse_sha256sums_manifest, sha256_bytes_hex, sha256_file_hex,
     validate_contained_file_with_security, validate_contained_regular_file,
     validate_relative_filename, validate_single_model_file, verify_file_checksum_against_manifest,
-    ModelLoadSecurity, SHA256SUMS_FILENAMES,
+    GgufStorageMode, ManifestSignatureVerifier, ModelLoadSecurity, SHA256SUMS_FILENAMES,
 };
 pub use protocol::{DraftGenerator, InferenceEngine, QueryAnswerer};
 pub use speculation::{
@@ -69,6 +70,7 @@ pub use tokenizer::{
     load_tokenizer, load_tokenizer_with_security, sanitize_chat_control_tokens,
     ByteFallbackTokenizer, ChatPromptFormat, HfJsonTokenizer, SwarmTokenizer,
 };
+pub use tokenizer_gguf::{GgufEmbeddedTokenizer, SafeGgufVocabularyValidator};
 
 use thiserror::Error;
 

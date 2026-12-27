@@ -230,7 +230,7 @@ impl Orchestrator {
             }
         }
         let (sanitized_api_key, placeholder_api) =
-            scanner::sanitize_secret_option(config.api_key.take());
+            scanner::sanitize_secret_option(config.api_key.take().map(|z| z.to_string()));
         if placeholder_api {
             config.api_key_was_placeholder = true;
             warn!(
@@ -238,22 +238,22 @@ impl Orchestrator {
             );
         }
         config.api_key = if let Some(key) = sanitized_api_key {
-            Some(key)
+            Some(key.into())
         } else if let Some(path) = config.api_key_file.as_deref() {
-            Some(read_api_key_from_file(path).await?)
+            Some(read_api_key_from_file(path).await?.into())
         } else {
             None
         };
 
         let (sanitized_cluster_secret, placeholder_cluster) =
-            scanner::sanitize_secret_option(config.cluster_secret.take());
+            scanner::sanitize_secret_option(config.cluster_secret.take().map(|z| z.to_string()));
         if placeholder_cluster {
             config.cluster_secret_was_placeholder = true;
             warn!(
                 "ignoring placeholder HARMONY_CLUSTER_SECRET / --cluster-secret value; generating fresh 256-bit CSPRNG cluster secret"
             );
         }
-        config.cluster_secret = sanitized_cluster_secret;
+        config.cluster_secret = sanitized_cluster_secret.map(Into::into);
 
         let data_dir = scanner::resolve_data_dir(config.data_dir.as_deref());
         if config.serve_http && config.api_key.is_none() {
@@ -264,20 +264,20 @@ impl Orchestrator {
                     created = state.created,
                     "resolved 256-bit dashboard API token from node-profile.json"
                 );
-                config.api_key = Some(state.token);
+                config.api_key = Some(state.token.into());
                 config.initial_credentials_reveal = !state.credentials_revealed;
             } else if config.data_dir.is_some() {
                 if let Some(token) = scanner::load_api_token_from_profile(&data_dir)? {
                     let revealed = scanner::load_credentials_revealed(&data_dir)?;
-                    config.api_key = Some(token);
+                    config.api_key = Some(token.into());
                     config.initial_credentials_reveal = !revealed;
                 } else if config.api_key_was_placeholder {
                     let state = scanner::load_or_create_api_token_state(&data_dir)?;
-                    config.api_key = Some(state.token);
+                    config.api_key = Some(state.token.into());
                     config.initial_credentials_reveal = !state.credentials_revealed;
                 }
             } else if config.api_key_was_placeholder {
-                config.api_key = Some(scanner::generate_api_token()?);
+                config.api_key = Some(scanner::generate_api_token()?.into());
                 config.initial_credentials_reveal = true;
             }
         }
@@ -294,7 +294,7 @@ impl Orchestrator {
             && config
                 .cluster_secret
                 .as_deref()
-                .is_some_and(scanner::is_public_default_cluster_secret)
+                .is_some_and(|s| scanner::is_public_default_cluster_secret(s.as_str()))
         {
             bail!(
                 "Refusing to start on non-loopback address {} with a known public default cluster secret. Set a unique 256-bit secret (`openssl rand -hex 32`) via HARMONY_CLUSTER_SECRET / --cluster-secret / --cluster-secret-file, or pass --allow-unauthenticated-cluster for local-only testing.",
@@ -326,11 +326,11 @@ impl Orchestrator {
                 }
                 if config.probe_environment || config.data_dir.is_some() {
                     let state = scanner::load_or_create_cluster_secret_state(&data_dir)?;
-                    config.cluster_secret = Some(state.token);
+                    config.cluster_secret = Some(state.token.into());
                     config.cluster_secret_auto_generated = true;
                     config.initial_credentials_reveal |= !state.credentials_revealed;
                 } else {
-                    config.cluster_secret = Some(scanner::generate_cluster_secret()?);
+                    config.cluster_secret = Some(scanner::generate_cluster_secret()?.into());
                     config.cluster_secret_auto_generated = true;
                     config.initial_credentials_reveal = true;
                 }
@@ -338,7 +338,7 @@ impl Orchestrator {
                 if is_joining_node {
                     if config.probe_environment || config.data_dir.is_some() {
                         if let Some(saved) = scanner::load_cluster_secret_from_profile(&data_dir)? {
-                            config.cluster_secret = Some(saved);
+                            config.cluster_secret = Some(saved.into());
                         } else if !has_allowlist {
                             bail!(
                                 "Joining a swarm requires the seed node's 256-bit cluster secret. Pass --join swarm://<PEER_ID>@<HOST>:<PORT>?token=<KEY>, set HARMONY_CLUSTER_SECRET / --cluster-secret, or run 'harmony' and choose [2] Join an existing Swarm."
@@ -357,11 +357,11 @@ impl Orchestrator {
                             created = state.created,
                             "resolved 256-bit cluster admission secret"
                         );
-                        config.cluster_secret = Some(state.token);
+                        config.cluster_secret = Some(state.token.into());
                         config.cluster_secret_auto_generated = state.created;
                         config.initial_credentials_reveal |= !state.credentials_revealed;
                     } else {
-                        config.cluster_secret = Some(scanner::generate_cluster_secret()?);
+                        config.cluster_secret = Some(scanner::generate_cluster_secret()?.into());
                         config.cluster_secret_auto_generated = true;
                         config.initial_credentials_reveal = true;
                     }
@@ -536,6 +536,7 @@ impl Orchestrator {
                 allow_symlinks: config.allow_model_symlinks,
                 containment_root: Some(dir.clone()),
                 require_checksums: config.require_model_checksums,
+                gguf_storage_mode: compute_plane::GgufStorageMode::default(),
             };
             let loaded = tokio::task::spawn_blocking(move || {
                 load_adapters_from_dir_with_security(&dir, &lora_sec)
@@ -751,7 +752,7 @@ impl Orchestrator {
 
         let mut config = config;
         if config.cluster_secret.is_none() {
-            config.cluster_secret = cluster_secret.clone();
+            config.cluster_secret = cluster_secret.clone().map(Into::into);
         }
         let mut node = Self {
             config,
@@ -847,7 +848,7 @@ impl Orchestrator {
 
     /// Active HTTP gateway bearer token, when authentication is enabled.
     pub fn api_key(&self) -> Option<&str> {
-        self.config.api_key.as_deref()
+        self.config.api_key.as_deref().map(String::as_str)
     }
 
     /// Active cluster admission secret, when enabled.
@@ -1074,7 +1075,7 @@ impl Orchestrator {
             models,
             self.peer_id().clone(),
             (total > 0).then_some(total),
-            self.config.api_key.clone(),
+            self.config.api_key.as_deref().cloned(),
             self.config.rate_limit_rpm,
         )
         .with_knowledge_engine(self.embedder.clone(), self.knowledge.clone())

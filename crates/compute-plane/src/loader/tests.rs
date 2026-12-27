@@ -287,6 +287,7 @@ async fn split_shard_gguf_discovery_loads_and_computes_accurate_7b_profile() {
         tail_head_bytes: 306 * 1024 * 1024,
         kv_bytes_per_token_per_layer: 2 * 4 * 128 * 2,
         quantization_tag: "Q4_K".to_string(),
+        per_layer_weight_bytes_exact: Vec::new(),
     };
     let stage0_mb = profile_7b_q4.estimated_slice_mb(0, 14, 28, 2048);
     let stage1_mb = profile_7b_q4.estimated_slice_mb(14, 28, 28, 2048);
@@ -474,6 +475,174 @@ fn model_format_loaders_and_memory_profiles_cover_gguf_and_safetensors() {
         .unwrap();
     assert_eq!(empty_rows.dims(), &[0, cfg.hidden_size]);
     assert!(src_gg.load("missing.weight", &Device::Cpu).is_err());
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn push_gguf_str(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn push_gguf_str_kv(buf: &mut Vec<u8>, key: &str, val: &str) {
+    push_gguf_str(buf, key);
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    push_gguf_str(buf, val);
+}
+
+fn push_gguf_str_array_kv(buf: &mut Vec<u8>, key: &str, vals: &[&str]) {
+    push_gguf_str(buf, key);
+    buf.extend_from_slice(&9u32.to_le_bytes());
+    buf.extend_from_slice(&8u32.to_le_bytes());
+    buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+    for v in vals {
+        push_gguf_str(buf, v);
+    }
+}
+
+fn push_gguf_f32_array_kv(buf: &mut Vec<u8>, key: &str, vals: &[f32]) {
+    push_gguf_str(buf, key);
+    buf.extend_from_slice(&9u32.to_le_bytes());
+    buf.extend_from_slice(&6u32.to_le_bytes());
+    buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+    for &v in vals {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn push_gguf_i32_array_kv(buf: &mut Vec<u8>, key: &str, vals: &[i32]) {
+    push_gguf_str(buf, key);
+    buf.extend_from_slice(&9u32.to_le_bytes());
+    buf.extend_from_slice(&5u32.to_le_bytes());
+    buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+    for &v in vals {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+#[test]
+fn gguf_safe_rejects_malformed_byte_tokens_and_tokenizer_array_parity_mismatch() {
+    for bad_tok in ["<0x-1>", "<0x100>", "<0xZZ>", "<0x>", "<0x1>"] {
+        let mut extra = Vec::new();
+        push_gguf_str_array_kv(&mut extra, "tokenizer.ggml.tokens", &["<unk>", bad_tok]);
+        let raw = build_raw_gguf_header(3, 0, 1, &extra);
+        let len = raw.len() as u64;
+        let err = SafeGgufHeaderParser::validate_reader(&mut Cursor::new(raw), len)
+            .expect_err("malformed byte token must be rejected");
+        assert!(
+            err.to_string().contains("byte token"),
+            "unexpected error for {bad_tok}: {err}"
+        );
+    }
+
+    let mut extra_mismatch = Vec::new();
+    push_gguf_str_array_kv(&mut extra_mismatch, "tokenizer.ggml.tokens", &["a", "b"]);
+    push_gguf_f32_array_kv(&mut extra_mismatch, "tokenizer.ggml.scores", &[0.0]);
+    let raw_mismatch = build_raw_gguf_header(3, 0, 2, &extra_mismatch);
+    let len_mismatch = raw_mismatch.len() as u64;
+    assert!(
+        SafeGgufHeaderParser::validate_reader(&mut Cursor::new(raw_mismatch), len_mismatch)
+            .is_err()
+    );
+
+    let mut extra_tt_mismatch = Vec::new();
+    push_gguf_str_array_kv(&mut extra_tt_mismatch, "tokenizer.ggml.tokens", &["a", "b"]);
+    push_gguf_i32_array_kv(
+        &mut extra_tt_mismatch,
+        "tokenizer.ggml.token_type",
+        &[1, 1, 1],
+    );
+    let raw_tt = build_raw_gguf_header(3, 0, 2, &extra_tt_mismatch);
+    let len_tt = raw_tt.len() as u64;
+    assert!(SafeGgufHeaderParser::validate_reader(&mut Cursor::new(raw_tt), len_tt).is_err());
+
+    let mut extra_ok = Vec::new();
+    push_gguf_str_array_kv(&mut extra_ok, "tokenizer.ggml.tokens", &["<unk>", "<0x0A>"]);
+    push_gguf_f32_array_kv(&mut extra_ok, "tokenizer.ggml.scores", &[0.0, -1.0]);
+    push_gguf_i32_array_kv(&mut extra_ok, "tokenizer.ggml.token_type", &[2, 6]);
+    let mut raw_ok = build_raw_gguf_header(3, 0, 3, &extra_ok);
+    while !raw_ok.len().is_multiple_of(32) {
+        raw_ok.push(0);
+    }
+    let len_ok = raw_ok.len() as u64;
+    assert!(SafeGgufHeaderParser::validate_reader(&mut Cursor::new(raw_ok), len_ok).is_ok());
+}
+
+#[test]
+fn gguf_safe_enforces_cumulative_metadata_allocation_budget() {
+    let mut extra = Vec::new();
+    let big_str = "x".repeat(4096);
+    for i in 0..8 {
+        push_gguf_str_kv(&mut extra, &format!("k.{i}"), &big_str);
+    }
+    let mut raw = build_raw_gguf_header(3, 0, 8, &extra);
+    while !raw.len().is_multiple_of(32) {
+        raw.push(0);
+    }
+    let len = raw.len() as u64;
+    let err =
+        SafeGgufHeaderParser::validate_reader_with_budget(&mut Cursor::new(&raw), len, 16 * 1024)
+            .expect_err("metadata allocation exceeding budget must fail");
+    assert!(err.to_string().contains("budget"));
+    assert!(SafeGgufHeaderParser::validate_reader(&mut Cursor::new(&raw), len).is_ok());
+}
+
+#[test]
+fn gguf_sharded_supports_pure_safe_reader_for_q4_0_and_exact_mixed_precision_profile() {
+    let dir = temp_dir("q4-mixed");
+    let gguf_path = dir.join("mixed-q4.gguf");
+
+    let emb = Tensor::zeros((16, 32), candle_core::DType::F32, &Device::Cpu).unwrap();
+    let q_emb = QTensor::quantize(&emb, GgmlDType::Q4_0).unwrap();
+    let layer_w = Tensor::zeros((32, 32), candle_core::DType::F32, &Device::Cpu).unwrap();
+    let q_blk0 = QTensor::quantize(&layer_w, GgmlDType::Q8_0).unwrap();
+    let q_blk1 = QTensor::quantize(&layer_w, GgmlDType::Q4_0).unwrap();
+
+    let md = [
+        (
+            "general.architecture",
+            gguf_file::Value::String("llama".into()),
+        ),
+        ("llama.block_count", gguf_file::Value::U32(2)),
+        ("llama.embedding_length", gguf_file::Value::U32(32)),
+        ("llama.feed_forward_length", gguf_file::Value::U32(64)),
+        ("llama.attention.head_count", gguf_file::Value::U32(2)),
+        ("llama.attention.head_count_kv", gguf_file::Value::U32(2)),
+    ];
+    let md_refs: Vec<(&str, &gguf_file::Value)> = md.iter().map(|(k, v)| (*k, v)).collect();
+    gguf_file::write(
+        &mut File::create(&gguf_path).unwrap(),
+        &md_refs,
+        &[
+            ("token_embd.weight", &q_emb),
+            ("blk.0.attn_q.weight", &q_blk0),
+            ("blk.1.attn_q.weight", &q_blk1),
+        ],
+    )
+    .unwrap();
+
+    let safe_sec =
+        ModelLoadSecurity::default().with_gguf_storage_mode(GgufStorageMode::PureSafeReader);
+    let loader = GgufModelLoader::new(&gguf_path, safe_sec.clone());
+    assert_eq!(loader.storage_mode(), GgufStorageMode::PureSafeReader);
+    assert!(loader.supported_ggml_dtypes().contains(&GgmlDType::Q4_0));
+    assert!(loader.supported_ggml_dtypes().contains(&GgmlDType::Q4K));
+
+    let profile = loader.probe_profile().unwrap();
+    assert_eq!(profile.exact_layer_weight_bytes(0), Some(32 * 34));
+    assert_eq!(profile.exact_layer_weight_bytes(1), Some(32 * 18));
+    assert_eq!(profile.exact_slice_weight_bytes(0, 2), 32 * 34 + 32 * 18);
+
+    let src = loader.open_weight_source(&safe_sec).unwrap();
+    let rows = src
+        .load_embedding_rows("token_embd.weight", &[0, 3], &Device::Cpu)
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows.dims(), &[2, 32]);
+    let qmm = src
+        .load_qmatmul("blk.1.attn_q.weight", &Device::Cpu)
+        .unwrap();
+    assert!(qmm.is_some());
 
     let _ = std::fs::remove_dir_all(dir);
 }

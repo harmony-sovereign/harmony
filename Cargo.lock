@@ -841,6 +841,7 @@ dependencies = [
  "bytes",
  "candle-core",
  "candle-nn",
+ "ed25519-dalek",
  "half",
  "llama-cpp-2",
  "memmap2",
@@ -2070,6 +2071,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

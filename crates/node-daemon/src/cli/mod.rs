@@ -430,6 +430,11 @@ pub struct CliArgs {
     #[arg(long, action = ArgAction::SetTrue, global = true)]
     pub require_model_checksums: bool,
 
+    /// Disable `mmap` for GGUF weight loading and use pure safe `std::fs::File`
+    /// seek+read (`PureSafeReader`) instead (also `HARMONY_NO_MMAP`).
+    #[arg(long, action = ArgAction::SetTrue, global = true)]
+    pub no_mmap: bool,
+
     /// Layers in the model being served. Optional in client mode: inferred
     /// from registered peers when omitted.
     #[arg(long)]
@@ -852,9 +857,11 @@ pub struct CliArgs {
 }
 
 impl CliArgs {
-    /// True when `--air-gapped` or `HARMONY_AIR_GAPPED` is active.
+    /// True when `--air-gapped`, `HARMONY_AIR_GAPPED`, or `HARMONY_AIRGAP` is active.
     pub fn effective_air_gapped(&self) -> bool {
-        self.air_gapped || config::env_flag_is_true("HARMONY_AIR_GAPPED")
+        self.air_gapped
+            || config::env_flag_is_true("HARMONY_AIR_GAPPED")
+            || config::env_flag_is_true("HARMONY_AIRGAP")
     }
 
     /// True when invoked with no subcommand and no operational overrides,

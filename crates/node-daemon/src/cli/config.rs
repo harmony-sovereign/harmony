@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use tracing::warn;
 
 /// Validated runtime configuration.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     pub mode: NodeMode,
     pub layers: Option<(u16, u16)>,
@@ -47,6 +47,7 @@ pub struct Config {
     pub hf_cache_dir: Option<PathBuf>,
     pub allow_model_symlinks: bool,
     pub require_model_checksums: bool,
+    pub no_mmap: bool,
     pub auto_assign_layers: bool,
     pub total_layers: Option<u16>,
     pub lan_discovery: bool,
@@ -89,7 +90,7 @@ pub struct Config {
     pub max_sub_queries: usize,
     pub rlm_max_concurrency: Option<usize>,
     pub rlm_script: Option<PathBuf>,
-    pub api_key: Option<String>,
+    pub api_key: Option<zeroize::Zeroizing<String>>,
     pub api_key_file: Option<PathBuf>,
     pub api_key_was_placeholder: bool,
     pub initial_credentials_reveal: bool,
@@ -103,12 +104,12 @@ pub struct Config {
     /// Allowed browser `Origin` URLs for CORS (`Vec::new()` denies cross-origin browser reads).
     pub cors_allow_origins: Vec<String>,
     pub audit_log_path: Option<PathBuf>,
-    pub cluster_secret: Option<String>,
+    pub cluster_secret: Option<zeroize::Zeroizing<String>>,
     pub cluster_secret_was_placeholder: bool,
     pub cluster_secret_auto_generated: bool,
     pub cluster_secret_file: Option<PathBuf>,
     pub invite_exp_sec: Option<u64>,
-    pub invite_sig: Option<String>,
+    pub invite_sig: Option<zeroize::Zeroizing<String>>,
     pub allow_unauthenticated_cluster: bool,
     pub join_uri_parse_error: Option<String>,
     pub allowed_peers: Vec<String>,
@@ -302,6 +303,7 @@ impl Default for Config {
             hf_cache_dir: None,
             allow_model_symlinks: false,
             require_model_checksums: false,
+            no_mmap: false,
             auto_assign_layers: false,
             total_layers: None,
             lan_discovery: false,
@@ -640,17 +642,19 @@ impl From<CliArgs> for Config {
                     })
             })
             .unwrap_or_else(|| mtu_profile.mtu_upper_bound());
-        let (api_key, api_key_was_placeholder) =
+        let (api_key_raw, api_key_was_placeholder) =
             sanitize_secret_option(a.api_key.or_else(|| std::env::var("HARMONY_API_KEY").ok()));
+        let api_key = api_key_raw.map(zeroize::Zeroizing::new);
         if api_key_was_placeholder {
             warn!(
                 "ignoring placeholder HARMONY_API_KEY / --api-key value; a fresh 256-bit CSPRNG token will be generated"
             );
         }
-        let (mut cluster_secret, mut cluster_secret_was_placeholder) = sanitize_secret_option(
+        let (cluster_secret_raw, mut cluster_secret_was_placeholder) = sanitize_secret_option(
             a.cluster_secret
                 .or_else(|| std::env::var("HARMONY_CLUSTER_SECRET").ok()),
         );
+        let mut cluster_secret = cluster_secret_raw.map(zeroize::Zeroizing::new);
         if cluster_secret_was_placeholder {
             warn!(
                 "ignoring placeholder HARMONY_CLUSTER_SECRET / --cluster-secret value; a fresh 256-bit CSPRNG cluster secret will be generated"
@@ -670,9 +674,9 @@ impl From<CliArgs> for Config {
                     if cluster_secret.is_none() {
                         if let (Some(exp), Some(sig)) = (parsed.exp, parsed.sig) {
                             invite_exp_sec = Some(exp);
-                            invite_sig = Some(sig);
+                            invite_sig = Some(zeroize::Zeroizing::new(sig));
                         } else if !parsed.token.is_empty() {
-                            cluster_secret = Some(parsed.token);
+                            cluster_secret = Some(zeroize::Zeroizing::new(parsed.token));
                             cluster_secret_was_placeholder = false;
                         }
                     }
@@ -735,7 +739,9 @@ impl From<CliArgs> for Config {
             allow_model_symlinks: a.allow_model_symlinks
                 || env_flag_is_true("HARMONY_ALLOW_MODEL_SYMLINKS"),
             require_model_checksums: a.require_model_checksums
-                || env_flag_is_true("HARMONY_REQUIRE_MODEL_CHECKSUMS"),
+                || env_flag_is_true("HARMONY_REQUIRE_MODEL_CHECKSUMS")
+                || air_gapped,
+            no_mmap: a.no_mmap || env_flag_is_true("HARMONY_NO_MMAP"),
             auto_assign_layers,
             total_layers: a.total_layers,
             lan_discovery,
@@ -930,5 +936,35 @@ impl From<CliArgs> for Config {
             }),
             supervisor_child: a.supervisor_child,
         }
+    }
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("mode", &self.mode)
+            .field("layers", &self.layers)
+            .field("listen_addr", &self.listen_addr)
+            .field("bootstrap_peers", &self.bootstrap_peers)
+            .field("air_gapped", &self.air_gapped)
+            .field("require_model_checksums", &self.require_model_checksums)
+            .field("allow_model_symlinks", &self.allow_model_symlinks)
+            .field("no_mmap", &self.no_mmap)
+            .field("candle_model", &self.candle_model)
+            .field("hf_model", &self.hf_model)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("api_key_file", &self.api_key_file)
+            .field(
+                "cluster_secret",
+                &self.cluster_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("cluster_secret_file", &self.cluster_secret_file)
+            .field(
+                "invite_sig",
+                &self.invite_sig.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("serve_http", &self.serve_http)
+            .field("http_listen_addr", &self.http_listen_addr)
+            .finish_non_exhaustive()
     }
 }

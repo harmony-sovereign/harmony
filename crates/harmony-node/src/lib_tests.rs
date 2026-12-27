@@ -72,3 +72,13 @@ async fn test_builder_non_loopback_requires_cluster_secret_or_explicit_opt_in() 
         .await
         .expect("shutdown authenticated");
 }
+
+#[test]
+fn test_swarm_node_builder_redacts_cluster_secret_in_debug() {
+    let builder = SwarmNodeBuilder::new()
+        .listen_addr(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .cluster_secret("top-secret-node-token");
+    let dbg = format!("{builder:?}");
+    assert!(!dbg.contains("top-secret-node-token"), "{dbg}");
+    assert!(dbg.contains("[REDACTED]"), "{dbg}");
+}

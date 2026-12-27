@@ -5,19 +5,25 @@ use super::{ModelArtifactFormat, ModelMemoryProfile};
 use crate::candle_backend::{CResult, CandleConfig, CandleError, Layout, WeightSource};
 use crate::path_safety::{
     is_valid_gguf_filename, load_sha256sums_from_dir, validate_contained_file_with_security,
-    validate_single_model_file, verify_file_checksum_against_manifest, ModelLoadSecurity,
+    validate_single_model_file, verify_file_checksum_against_manifest, GgufStorageMode,
+    ModelLoadSecurity,
 };
 use candle_core::quantized::{gguf_file, QMatMul};
 use candle_core::{Device, Shape, Tensor};
 use memmap2::Mmap;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::Cursor;
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+enum GgufBacking {
+    Mmap(Arc<Mmap>),
+    SafeFile(Arc<Mutex<File>>),
+}
 
 struct GgufShard {
-    mmap: Arc<Mmap>,
+    backing: GgufBacking,
     header: ValidatedGgufHeader,
     content: gguf_file::Content,
 }
@@ -187,15 +193,27 @@ impl GgufShardedWeights {
             let mut file = File::open(shard_path)?;
             let file_len = file.metadata()?.len();
             let header = SafeGgufHeaderParser::validate_reader(&mut file, file_len)?;
-            // SAFETY: read-only mapping of an immutable, header-validated GGUF shard.
-            let mmap = Arc::new(unsafe { Mmap::map(&file)? });
-            let mut cursor = Cursor::new(&mmap[..]);
-            let content = gguf_file::Content::read(&mut cursor)?;
+            let (backing, content) = match security.gguf_storage_mode {
+                GgufStorageMode::AuditedMmap => {
+                    // SAFETY: read-only mapping of an immutable, header-validated GGUF shard.
+                    let mmap = Arc::new(unsafe { Mmap::map(&file)? });
+                    let mut cursor = Cursor::new(&mmap[..]);
+                    let content = gguf_file::Content::read(&mut cursor)?;
+                    (GgufBacking::Mmap(mmap), content)
+                }
+                GgufStorageMode::PureSafeReader => {
+                    file.seek(SeekFrom::Start(0))?;
+                    let mut reader = BufReader::new(file);
+                    let content = gguf_file::Content::read(&mut reader)?;
+                    let file = reader.into_inner();
+                    (GgufBacking::SafeFile(Arc::new(Mutex::new(file))), content)
+                }
+            };
             for name in content.tensor_infos.keys() {
                 tensor_to_shard.entry(name.clone()).or_insert(shard_idx);
             }
             shards.push(GgufShard {
-                mmap,
+                backing,
                 header,
                 content,
             });
@@ -217,18 +235,19 @@ impl GgufShardedWeights {
 
     /// Compute a format-accurate [`ModelMemoryProfile`] from the validated GGUF tensor table.
     pub fn memory_profile(&self, cfg: &CandleConfig) -> ModelMemoryProfile {
-        let mut per_layer_bytes = 0u64;
+        let mut layer_totals: BTreeMap<u16, u64> = BTreeMap::new();
+        let mut dtype_bytes: BTreeMap<String, u64> = BTreeMap::new();
         let mut stage0_embedding_bytes = 0u64;
         let mut tail_head_bytes = 0u64;
-        let mut quant_tag: Option<String> = None;
 
         for shard in &self.shards {
             for t in &shard.header.tensors {
-                if t.name.starts_with("blk.0.") {
-                    per_layer_bytes = per_layer_bytes.saturating_add(t.byte_len);
-                    if t.name == "blk.0.attn_q.weight" {
-                        quant_tag = Some(format!("{:?}", t.ggml_dtype));
-                    }
+                if let Some(layer_idx) = parse_blk_layer_index(&t.name) {
+                    let entry = layer_totals.entry(layer_idx).or_insert(0);
+                    *entry = entry.saturating_add(t.byte_len);
+                    let tag = format!("{:?}", t.ggml_dtype);
+                    let dtype_entry = dtype_bytes.entry(tag).or_insert(0);
+                    *dtype_entry = dtype_entry.saturating_add(t.byte_len);
                 } else if t.name == "token_embd.weight" {
                     stage0_embedding_bytes = t.byte_len;
                 } else if t.name == "output.weight" || t.name == "output_norm.weight" {
@@ -239,11 +258,30 @@ impl GgufShardedWeights {
         if tail_head_bytes == 0 {
             tail_head_bytes = stage0_embedding_bytes;
         }
-        if per_layer_bytes == 0 {
-            per_layer_bytes = u64::try_from(cfg.layer_params())
-                .unwrap_or(u64::MAX)
-                .saturating_mul(2);
+        let mut per_layer_weight_bytes_exact = Vec::with_capacity(usize::from(cfg.n_layers));
+        if !layer_totals.is_empty() {
+            let fallback_layer = layer_totals.values().copied().max().unwrap_or(0);
+            for idx in 0..cfg.n_layers {
+                per_layer_weight_bytes_exact
+                    .push(layer_totals.get(&idx).copied().unwrap_or(fallback_layer));
+            }
         }
+        let per_layer_bytes = if !per_layer_weight_bytes_exact.is_empty() {
+            per_layer_weight_bytes_exact
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(0)
+        } else {
+            u64::try_from(cfg.layer_params())
+                .unwrap_or(u64::MAX)
+                .saturating_mul(2)
+        };
+        let quant_tag = dtype_bytes
+            .into_iter()
+            .max_by_key(|(_, bytes)| *bytes)
+            .map(|(tag, _)| tag)
+            .unwrap_or_else(|| "GGUF".to_string());
 
         let kv_bytes_per_token_per_layer = 2u64
             .saturating_mul(u64::try_from(cfg.n_kv_heads).unwrap_or(u64::MAX))
@@ -256,7 +294,8 @@ impl GgufShardedWeights {
             stage0_embedding_bytes,
             tail_head_bytes,
             kv_bytes_per_token_per_layer,
-            quantization_tag: quant_tag.unwrap_or_else(|| "GGUF".to_string()),
+            quantization_tag: quant_tag,
+            per_layer_weight_bytes_exact,
         }
     }
 
@@ -276,6 +315,68 @@ impl GgufShardedWeights {
     }
 }
 
+fn parse_blk_layer_index(name: &str) -> Option<u16> {
+    let rest = name.strip_prefix("blk.")?;
+    let (idx_str, _) = rest.split_once('.')?;
+    idx_str.parse::<u16>().ok()
+}
+
+fn read_qtensor_from_shard(
+    shard: &GgufShard,
+    name: &str,
+    device: &Device,
+) -> CResult<candle_core::quantized::QTensor> {
+    match &shard.backing {
+        GgufBacking::Mmap(mmap) => {
+            let mut cursor = Cursor::new(&mmap[..]);
+            Ok(shard.content.tensor(&mut cursor, name, device)?)
+        }
+        GgufBacking::SafeFile(file_mutex) => {
+            let mut file = file_mutex
+                .lock()
+                .map_err(|_| CandleError::Weights("gguf safe file mutex poisoned".into()))?;
+            let mut reader = BufReader::new(&mut *file);
+            Ok(shard.content.tensor(&mut reader, name, device)?)
+        }
+    }
+}
+
+fn read_shard_bytes(shard: &GgufShard, start: u64, len: usize) -> CResult<Vec<u8>> {
+    match &shard.backing {
+        GgufBacking::Mmap(mmap) => {
+            let start_usize = usize::try_from(start)
+                .map_err(|_| CandleError::Weights("gguf offset overflows usize".into()))?;
+            let end_usize = start_usize
+                .checked_add(len)
+                .ok_or_else(|| CandleError::Weights("gguf end offset overflows usize".into()))?;
+            let slice = mmap.get(start_usize..end_usize).ok_or_else(|| {
+                CandleError::Weights(format!(
+                    "extent [{start_usize}..{end_usize}) out of mmap bounds"
+                ))
+            })?;
+            Ok(slice.to_vec())
+        }
+        GgufBacking::SafeFile(file_mutex) => {
+            let end = start
+                .checked_add(len as u64)
+                .ok_or_else(|| CandleError::Weights("gguf end offset overflows u64".into()))?;
+            if end > shard.header.file_len {
+                return Err(CandleError::Weights(format!(
+                    "extent [{start}..{end}) out of file bounds {}",
+                    shard.header.file_len
+                )));
+            }
+            let mut file = file_mutex
+                .lock()
+                .map_err(|_| CandleError::Weights("gguf safe file mutex poisoned".into()))?;
+            file.seek(SeekFrom::Start(start))?;
+            let mut buf = vec![0u8; len];
+            file.read_exact(&mut buf)?;
+            Ok(buf)
+        }
+    }
+}
+
 impl WeightSource for GgufShardedWeights {
     fn layout(&self) -> Layout {
         Layout::Gguf
@@ -291,8 +392,7 @@ impl WeightSource for GgufShardedWeights {
             .get(name)
             .ok_or_else(|| CandleError::Weights(format!("no tensor named {name}")))?;
         let shard = &self.shards[idx];
-        let mut cursor = Cursor::new(&shard.mmap[..]);
-        let q = shard.content.tensor(&mut cursor, name, device)?;
+        let q = read_qtensor_from_shard(shard, name, device)?;
         Ok(q.dequantize(device)?)
     }
 
@@ -301,8 +401,7 @@ impl WeightSource for GgufShardedWeights {
             return Ok(None);
         };
         let shard = &self.shards[idx];
-        let mut cursor = Cursor::new(&shard.mmap[..]);
-        let q = shard.content.tensor(&mut cursor, name, device)?;
+        let q = read_qtensor_from_shard(shard, name, device)?;
         Ok(Some(QMatMul::from_qtensor(q)?))
     }
 
@@ -360,19 +459,8 @@ impl WeightSource for GgufShardedWeights {
             let row_start = base_start
                 .checked_add(row_offset)
                 .ok_or_else(|| CandleError::Weights("embedding row start overflow".into()))?;
-            let row_end = row_start
-                .checked_add(row_bytes as u64)
-                .ok_or_else(|| CandleError::Weights("embedding row end overflow".into()))?;
-            let start_usize = usize::try_from(row_start)
-                .map_err(|_| CandleError::Weights("embedding row start overflows usize".into()))?;
-            let end_usize = usize::try_from(row_end)
-                .map_err(|_| CandleError::Weights("embedding row end overflows usize".into()))?;
-            let slice = shard.mmap.get(start_usize..end_usize).ok_or_else(|| {
-                CandleError::Weights(format!(
-                    "embedding row {row} extent [{row_start}..{row_end}) out of mmap bounds"
-                ))
-            })?;
-            packed.extend_from_slice(slice);
+            let bytes = read_shard_bytes(shard, row_start, row_bytes)?;
+            packed.extend_from_slice(&bytes);
         }
 
         let synth = gguf_file::TensorInfo {

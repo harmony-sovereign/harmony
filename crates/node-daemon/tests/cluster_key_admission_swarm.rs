@@ -178,7 +178,7 @@ async fn seed_auto_generates_256_bit_key_admits_2nd_and_3rd_nodes_and_rejects_mi
         total_layers: Some(TOTAL_LAYERS),
         listen_addr: "127.0.0.1:0".into(),
         bootstrap_peers: vec![seed_spec.clone()],
-        cluster_secret: Some(secret.clone()),
+        cluster_secret: Some(secret.clone().into()),
         data_dir: Some(w3_dir.clone()),
         probe_environment: true,
         ..Config::default()
@@ -218,7 +218,7 @@ async fn seed_auto_generates_256_bit_key_admits_2nd_and_3rd_nodes_and_rejects_mi
         total_layers: Some(TOTAL_LAYERS),
         listen_addr: "127.0.0.1:0".into(),
         bootstrap_peers: vec![seed_spec],
-        cluster_secret: Some(wrong_secret),
+        cluster_secret: Some(wrong_secret.into()),
         data_dir: Some(bad_dir.clone()),
         probe_environment: true,
         ..Config::default()

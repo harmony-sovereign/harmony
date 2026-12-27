@@ -12,6 +12,8 @@ pub const MAX_GGUF_METADATA_KV: u64 = 8_192;
 pub const MAX_GGUF_STRING_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum total GGUF header size (magic + metadata + tensor table) in bytes.
 pub const MAX_GGUF_HEADER_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum cumulative heap allocation permitted for GGUF metadata keys, strings, and arrays.
+pub const MAX_GGUF_METADATA_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum number of elements in any GGUF metadata array.
 pub const MAX_GGUF_ARRAY_ELEMENTS: u64 = 1_048_576;
 
@@ -52,6 +54,15 @@ impl SafeGgufHeaderParser {
     pub fn validate_reader<R: Read + Seek>(
         r: &mut R,
         file_len: u64,
+    ) -> CResult<ValidatedGgufHeader> {
+        Self::validate_reader_with_budget(r, file_len, MAX_GGUF_METADATA_ALLOC_BYTES)
+    }
+
+    /// Validate a GGUF stream with an explicit cumulative metadata allocation budget in bytes.
+    pub fn validate_reader_with_budget<R: Read + Seek>(
+        r: &mut R,
+        file_len: u64,
+        max_metadata_alloc_bytes: u64,
     ) -> CResult<ValidatedGgufHeader> {
         let gguf_err = |msg: String| CandleError::Weights(format!("invalid GGUF header: {msg}"));
         r.seek(SeekFrom::Start(0))?;
@@ -99,8 +110,18 @@ impl SafeGgufHeaderParser {
         }
 
         let mut alignment = DEFAULT_ALIGNMENT;
+        let mut meta_alloc_bytes = 0u64;
+        let mut vocab_tokens_len: Option<u64> = None;
+        let mut vocab_scores_len: Option<u64> = None;
+        let mut vocab_token_type_len: Option<u64> = None;
+
         for _ in 0..metadata_kv_count {
             let key = read_bounded_string(r, header_limit)?;
+            charge_meta_alloc(
+                &mut meta_alloc_bytes,
+                key.len() as u64,
+                max_metadata_alloc_bytes,
+            )?;
             let vtype = read_u32(r)?;
             if key == "general.alignment" {
                 let parsed = read_alignment_value(r, vtype)?;
@@ -110,10 +131,63 @@ impl SafeGgufHeaderParser {
                     )));
                 }
                 alignment = parsed;
+            } else if key == "tokenizer.ggml.tokens" {
+                let count = validate_gguf_string_array_and_byte_tokens(
+                    r,
+                    vtype,
+                    header_limit,
+                    &mut meta_alloc_bytes,
+                    max_metadata_alloc_bytes,
+                )?;
+                vocab_tokens_len = Some(count);
+            } else if key == "tokenizer.ggml.scores" {
+                let count = validate_gguf_primitive_array(
+                    r,
+                    vtype,
+                    6,
+                    "tokenizer.ggml.scores",
+                    header_limit,
+                    &mut meta_alloc_bytes,
+                    max_metadata_alloc_bytes,
+                )?;
+                vocab_scores_len = Some(count);
+            } else if key == "tokenizer.ggml.token_type" {
+                let count = validate_gguf_int_array(
+                    r,
+                    vtype,
+                    "tokenizer.ggml.token_type",
+                    header_limit,
+                    &mut meta_alloc_bytes,
+                    max_metadata_alloc_bytes,
+                )?;
+                vocab_token_type_len = Some(count);
             } else {
-                skip_metadata_value(r, vtype, 0, header_limit)?;
+                skip_metadata_value(
+                    r,
+                    vtype,
+                    0,
+                    header_limit,
+                    &mut meta_alloc_bytes,
+                    max_metadata_alloc_bytes,
+                )?;
             }
             check_header_pos(r, header_limit)?;
+        }
+        if let Some(tok_len) = vocab_tokens_len {
+            if let Some(scores_len) = vocab_scores_len {
+                if scores_len != tok_len {
+                    return Err(gguf_err(format!(
+                        "tokenizer.ggml array parity mismatch: tokens={tok_len}, scores={scores_len}"
+                    )));
+                }
+            }
+            if let Some(tt_len) = vocab_token_type_len {
+                if tt_len != tok_len {
+                    return Err(gguf_err(format!(
+                        "tokenizer.ggml array parity mismatch: tokens={tok_len}, token_type={tt_len}"
+                    )));
+                }
+            }
         }
 
         let mut tensors = Vec::with_capacity(usize::try_from(tensor_count).unwrap_or(0));
@@ -335,11 +409,150 @@ impl SafeGgufHeaderParser {
             }
         }
 
+        fn charge_meta_alloc(used: &mut u64, bytes: u64, budget: u64) -> CResult<()> {
+            let next = used.checked_add(bytes).ok_or_else(|| {
+                CandleError::Weights(
+                    "invalid GGUF header: metadata allocation arithmetic overflow".into(),
+                )
+            })?;
+            if next > budget {
+                return Err(CandleError::Weights(format!(
+                    "invalid GGUF header: cumulative metadata allocation {next} exceeds budget {budget}"
+                )));
+            }
+            *used = next;
+            Ok(())
+        }
+
+        fn validate_gguf_string_array_and_byte_tokens<R: Read + Seek>(
+            r: &mut R,
+            vtype: u32,
+            header_limit: u64,
+            meta_alloc: &mut u64,
+            budget: u64,
+        ) -> CResult<u64> {
+            if vtype != 9 {
+                return Err(CandleError::Weights(format!(
+                    "invalid GGUF header: tokenizer.ggml.tokens has type {vtype}, expected array (9)"
+                )));
+            }
+            let elem_type = read_u32(r)?;
+            if elem_type != 8 {
+                return Err(CandleError::Weights(format!(
+                    "invalid GGUF header: tokenizer.ggml.tokens element type {elem_type}, expected string (8)"
+                )));
+            }
+            let count = read_u64(r)?;
+            if count > MAX_GGUF_ARRAY_ELEMENTS {
+                return Err(CandleError::Weights(format!(
+                    "invalid GGUF header: array count {count} exceeds cap {MAX_GGUF_ARRAY_ELEMENTS}"
+                )));
+            }
+            let min_total = count.checked_mul(8).ok_or_else(|| {
+                CandleError::Weights("invalid GGUF header: array size overflow".into())
+            })?;
+            let pos = check_header_pos(r, header_limit)?;
+            if min_total > header_limit.saturating_sub(pos) {
+                return Err(CandleError::Weights(
+                    "invalid GGUF header: array elements exceed header bounds".into(),
+                ));
+            }
+            for _ in 0..count {
+                let tok = read_bounded_string(r, header_limit)?;
+                charge_meta_alloc(meta_alloc, (tok.len() as u64).saturating_add(24), budget)?;
+                crate::tokenizer_gguf::SafeGgufVocabularyValidator::validate_byte_token(&tok)
+                    .map_err(|e| CandleError::Weights(format!("invalid GGUF header: {e}")))?;
+            }
+            Ok(count)
+        }
+
+        fn validate_gguf_primitive_array<R: Read + Seek>(
+            r: &mut R,
+            vtype: u32,
+            expected_elem_type: u32,
+            key: &str,
+            header_limit: u64,
+            meta_alloc: &mut u64,
+            budget: u64,
+        ) -> CResult<u64> {
+            if vtype != 9 {
+                return Err(CandleError::Weights(format!(
+                    "invalid GGUF header: {key} has type {vtype}, expected array (9)"
+                )));
+            }
+            let elem_type = read_u32(r)?;
+            if elem_type != expected_elem_type {
+                return Err(CandleError::Weights(format!(
+                    "invalid GGUF header: {key} element type {elem_type}, expected {expected_elem_type}"
+                )));
+            }
+            let count = read_u64(r)?;
+            if count > MAX_GGUF_ARRAY_ELEMENTS {
+                return Err(CandleError::Weights(format!(
+                    "invalid GGUF header: array count {count} exceeds cap {MAX_GGUF_ARRAY_ELEMENTS}"
+                )));
+            }
+            let elem_sz = primitive_value_size(elem_type).unwrap_or(4);
+            let total = count.checked_mul(elem_sz).ok_or_else(|| {
+                CandleError::Weights("invalid GGUF header: array byte size overflow".into())
+            })?;
+            charge_meta_alloc(meta_alloc, total, budget)?;
+            let pos = check_header_pos(r, header_limit)?;
+            if total > header_limit.saturating_sub(pos) {
+                return Err(CandleError::Weights(
+                    "invalid GGUF header: array exceeds header bounds".into(),
+                ));
+            }
+            r.seek(SeekFrom::Current(total as i64))?;
+            Ok(count)
+        }
+
+        fn validate_gguf_int_array<R: Read + Seek>(
+            r: &mut R,
+            vtype: u32,
+            key: &str,
+            header_limit: u64,
+            meta_alloc: &mut u64,
+            budget: u64,
+        ) -> CResult<u64> {
+            if vtype != 9 {
+                return Err(CandleError::Weights(format!(
+                    "invalid GGUF header: {key} has type {vtype}, expected array (9)"
+                )));
+            }
+            let elem_type = read_u32(r)?;
+            if !matches!(elem_type, 4 | 5) {
+                return Err(CandleError::Weights(format!(
+                    "invalid GGUF header: {key} element type {elem_type}, expected i32/u32"
+                )));
+            }
+            let count = read_u64(r)?;
+            if count > MAX_GGUF_ARRAY_ELEMENTS {
+                return Err(CandleError::Weights(format!(
+                    "invalid GGUF header: array count {count} exceeds cap {MAX_GGUF_ARRAY_ELEMENTS}"
+                )));
+            }
+            let total = count.checked_mul(4).ok_or_else(|| {
+                CandleError::Weights("invalid GGUF header: array byte size overflow".into())
+            })?;
+            charge_meta_alloc(meta_alloc, total, budget)?;
+            let pos = check_header_pos(r, header_limit)?;
+            if total > header_limit.saturating_sub(pos) {
+                return Err(CandleError::Weights(
+                    "invalid GGUF header: array exceeds header bounds".into(),
+                ));
+            }
+            r.seek(SeekFrom::Current(total as i64))?;
+            Ok(count)
+        }
+
         fn skip_metadata_value<R: Read + Seek>(
             r: &mut R,
             vtype: u32,
             depth: usize,
             header_limit: u64,
+            meta_alloc: &mut u64,
+            budget: u64,
         ) -> CResult<()> {
             if depth > MAX_GGUF_VALUE_DEPTH {
                 return Err(CandleError::Weights(format!(
@@ -347,6 +560,7 @@ impl SafeGgufHeaderParser {
         )));
             }
             if let Some(sz) = primitive_value_size(vtype) {
+                charge_meta_alloc(meta_alloc, sz, budget)?;
                 let pos = check_header_pos(r, header_limit)?;
                 if sz > header_limit.saturating_sub(pos) {
                     return Err(CandleError::Weights(
@@ -364,6 +578,7 @@ impl SafeGgufHeaderParser {
                     "invalid GGUF header: string length {len} exceeds cap {MAX_GGUF_STRING_BYTES}"
                 )));
                     }
+                    charge_meta_alloc(meta_alloc, len, budget)?;
                     let pos = check_header_pos(r, header_limit)?;
                     if len > header_limit.saturating_sub(pos) {
                         return Err(CandleError::Weights(
@@ -387,6 +602,7 @@ impl SafeGgufHeaderParser {
                                 "invalid GGUF header: array byte size overflow".into(),
                             )
                         })?;
+                        charge_meta_alloc(meta_alloc, total, budget)?;
                         let pos = check_header_pos(r, header_limit)?;
                         if total > header_limit.saturating_sub(pos) {
                             return Err(CandleError::Weights(
@@ -415,7 +631,14 @@ impl SafeGgufHeaderParser {
                         ));
                     }
                     for _ in 0..count {
-                        skip_metadata_value(r, elem_type, depth + 1, header_limit)?;
+                        skip_metadata_value(
+                            r,
+                            elem_type,
+                            depth + 1,
+                            header_limit,
+                            meta_alloc,
+                            budget,
+                        )?;
                     }
                     Ok(())
                 }

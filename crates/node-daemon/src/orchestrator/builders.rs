@@ -247,6 +247,11 @@ pub(super) fn draft_model_load_security(
         allow_symlinks: config.allow_model_symlinks,
         containment_root,
         require_checksums: config.require_model_checksums,
+        gguf_storage_mode: if config.no_mmap {
+            compute_plane::GgufStorageMode::PureSafeReader
+        } else {
+            compute_plane::GgufStorageMode::AuditedMmap
+        },
     }
 }
 
@@ -264,6 +269,11 @@ pub(super) fn model_load_security(config: &Config) -> ModelLoadSecurity {
         allow_symlinks: config.allow_model_symlinks,
         containment_root,
         require_checksums: config.require_model_checksums,
+        gguf_storage_mode: if config.no_mmap {
+            compute_plane::GgufStorageMode::PureSafeReader
+        } else {
+            compute_plane::GgufStorageMode::AuditedMmap
+        },
     }
 }
 
@@ -584,9 +594,14 @@ impl Orchestrator {
             allow_symlinks: config.allow_model_symlinks,
             containment_root: config.hf_cache_dir.clone(),
             require_checksums: config.require_model_checksums,
+            gguf_storage_mode: if config.no_mmap {
+                compute_plane::GgufStorageMode::PureSafeReader
+            } else {
+                compute_plane::GgufStorageMode::AuditedMmap
+            },
         };
         let (tokenizer, used_custom) = tokio::task::spawn_blocking(move || {
-            let resolve_adjacent = |model_path: std::path::PathBuf| -> Option<std::path::PathBuf> {
+            let resolve_adjacent = |model_path: &std::path::Path| -> Option<std::path::PathBuf> {
                 let candidate = if model_path.is_dir() {
                     model_path.join("tokenizer.json")
                 } else {
@@ -597,10 +612,26 @@ impl Orchestrator {
                     .then_some(candidate)
             };
             let resolved = explicit
-                .or_else(|| candle_hint.and_then(resolve_adjacent))
-                .or_else(|| draft_hint.and_then(resolve_adjacent));
-            let is_custom = resolved.is_some();
-            load_tokenizer_with_security(resolved.as_deref(), &tok_security).map(|t| (t, is_custom))
+                .or_else(|| candle_hint.as_deref().and_then(resolve_adjacent))
+                .or_else(|| draft_hint.as_deref().and_then(resolve_adjacent));
+            if resolved.is_some() {
+                return load_tokenizer_with_security(resolved.as_deref(), &tok_security)
+                    .map(|t| (t, true));
+            }
+            if let Some(gguf_candidate) = candle_hint.as_deref().filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+            }) {
+                if let Ok(embedded) = compute_plane::GgufEmbeddedTokenizer::from_gguf_path(
+                    gguf_candidate,
+                    &tok_security,
+                ) {
+                    let arc: Arc<dyn SwarmTokenizer> = Arc::new(embedded);
+                    return Ok((arc, true));
+                }
+            }
+            load_tokenizer_with_security(None, &tok_security).map(|t| (t, false))
         })
         .await
         .context("tokenizer loading task panicked")?

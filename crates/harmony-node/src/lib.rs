@@ -288,11 +288,32 @@ pub struct SwarmNodeBuilder {
     listen_addr: SocketAddr,
     bootstrap_peers: Vec<String>,
     dns_seeds: Vec<String>,
-    cluster_secret: Option<String>,
+    cluster_secret: Option<zeroize::Zeroizing<String>>,
     allow_unauthenticated_cluster: bool,
     knowledge_dir: Option<PathBuf>,
     in_memory_docs: Vec<(String, String)>,
     embedder: Option<Arc<dyn EmbeddingProvider>>,
+}
+
+impl std::fmt::Debug for SwarmNodeBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SwarmNodeBuilder")
+            .field("listen_addr", &self.listen_addr)
+            .field("bootstrap_peers", &self.bootstrap_peers)
+            .field("dns_seeds", &self.dns_seeds)
+            .field(
+                "cluster_secret",
+                &self.cluster_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "allow_unauthenticated_cluster",
+                &self.allow_unauthenticated_cluster,
+            )
+            .field("knowledge_dir", &self.knowledge_dir)
+            .field("in_memory_docs_len", &self.in_memory_docs.len())
+            .field("has_embedder", &self.embedder.is_some())
+            .finish()
+    }
 }
 
 impl Default for SwarmNodeBuilder {
@@ -338,7 +359,7 @@ impl SwarmNodeBuilder {
     pub fn cluster_secret(mut self, secret: impl Into<String>) -> Self {
         let trimmed = secret.into().trim().to_string();
         if !trimmed.is_empty() {
-            self.cluster_secret = Some(trimmed);
+            self.cluster_secret = Some(zeroize::Zeroizing::new(trimmed));
         }
         self
     }
@@ -415,7 +436,7 @@ impl SwarmNodeBuilder {
             admission: self
                 .cluster_secret
                 .as_deref()
-                .map(AdmissionConfig::from_secret),
+                .map(|s| AdmissionConfig::from_secret(s.as_str())),
             dns_seeds: self.dns_seeds,
             ..NetworkConfig::default()
         };

@@ -1466,7 +1466,7 @@ async fn test_modelless_gateway_status_aggregates_worker_turboquant_kv_stage_for
 
     let mut w0_cfg = node_config(NodeMode::SwarmNode, Some((0, 14)));
     w0_cfg.total_layers = Some(28);
-    w0_cfg.cluster_secret = Some("cluster-sec".into());
+    w0_cfg.cluster_secret = Some("cluster-sec".to_string().into());
     w0_cfg.kv_quant = KvQuantMode::TurboQuant;
     let w0 = Orchestrator::start_with_engine(
         w0_cfg,
@@ -1481,7 +1481,7 @@ async fn test_modelless_gateway_status_aggregates_worker_turboquant_kv_stage_for
 
     let mut w1_cfg = node_config(NodeMode::SwarmNode, Some((14, 28)));
     w1_cfg.total_layers = Some(28);
-    w1_cfg.cluster_secret = Some("cluster-sec".into());
+    w1_cfg.cluster_secret = Some("cluster-sec".to_string().into());
     w1_cfg.kv_quant = KvQuantMode::TurboQuant;
     w1_cfg.bootstrap_peers = vec![format!("{}@{}", w0.peer_id(), w0.local_addr().unwrap())];
     let w1 = Orchestrator::start_with_engine(
@@ -1498,8 +1498,8 @@ async fn test_modelless_gateway_status_aggregates_worker_turboquant_kv_stage_for
     let mut gw_cfg = node_config(NodeMode::Client, None);
     gw_cfg.total_layers = Some(28);
     gw_cfg.serve_http = true;
-    gw_cfg.api_key = Some("gw-key".into());
-    gw_cfg.cluster_secret = Some("cluster-sec".into());
+    gw_cfg.api_key = Some("gw-key".to_string().into());
+    gw_cfg.cluster_secret = Some("cluster-sec".to_string().into());
     gw_cfg.bootstrap_peers = vec![format!("{}@{}", w0.peer_id(), w0.local_addr().unwrap())];
     let gw = Orchestrator::start(gw_cfg).await.expect("gw");
 
@@ -2263,8 +2263,8 @@ async fn test_placeholder_secrets_ignored_and_one_time_reveal_enforced_across_re
         total_layers: Some(TOTAL_LAYERS),
         serve_http: true,
         http_listen_addr: http_addr_1.to_string(),
-        api_key: Some("your_api_key_here".into()),
-        cluster_secret: Some("change-me-in-production".into()),
+        api_key: Some("your_api_key_here".to_string().into()),
+        cluster_secret: Some("change-me-in-production".to_string().into()),
         data_dir: Some(temp_dir.clone()),
         probe_environment: true,
         generate_tokens: 0,
