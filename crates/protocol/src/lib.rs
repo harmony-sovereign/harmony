@@ -29,8 +29,8 @@ pub use traits::*;
 pub use turboquant::*;
 pub use types::*;
 pub use wire_quant::{
-    negotiate_hop_wire_dtype, NegotiatedHopWire, ResolvedWirePrecision, WireQuantMode,
-    DEFAULT_WIRE_QUANT,
+    negotiate_hop_wire_dtype, NegotiatedHopWire, PeerWireCapabilities, ResolvedWirePrecision,
+    WireCodecNegotiator, WireQuantDirective, WireQuantMode, DEFAULT_WIRE_QUANT,
 };
 
 #[cfg(test)]

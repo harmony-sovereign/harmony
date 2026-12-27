@@ -240,7 +240,7 @@ pub struct PipelineHop {
 }
 
 /// Per-stage compute, network transit, and wire quantization telemetry carried on [`ForwardResponse`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StageHopTelemetry {
     pub peer_id: PeerId,
     pub layer_range: LayerRange,
@@ -251,6 +251,21 @@ pub struct StageHopTelemetry {
     pub outbound_wire_dtype: Option<WireDType>,
     /// Outbound activation payload wire bytes sent from this stage.
     pub outbound_wire_bytes: u64,
+    /// Cumulative QUIC lost/retransmitted packets observed on this hop's link.
+    #[serde(default)]
+    pub retransmits: u64,
+    /// Live QUIC packet-loss rate (`0.0..=1.0`) observed on this hop's link.
+    #[serde(default)]
+    pub loss_rate: f32,
+    /// Effective QUIC path MTU (`0` if unknown).
+    #[serde(default)]
+    pub effective_mtu: u16,
+    /// Last-step host-to-device DMA transfer time (ms) for RAM-offloaded layers.
+    #[serde(default)]
+    pub offload_h2d_ms: f32,
+    /// Number of layers staged in host system RAM on this stage.
+    #[serde(default)]
+    pub ram_offloaded_layers: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

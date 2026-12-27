@@ -29,6 +29,8 @@ pub use registry::{
 pub use router::{PipelineRouter, StageAssignment};
 pub use secret_fs::{ensure_secret_parent_dir, open_secret_append_file, write_secret_file_atomic};
 pub use transport::{
-    load_or_create_identity_dir, load_or_create_identity_file, QuicTransport, RequestHandler,
-    TransportConfig, TransportError,
+    classify_transport_error, jittered_retry_delay, load_or_create_identity_dir,
+    load_or_create_identity_file, MtuProfile, PeerPathSnapshot, PeerTlsAcl, QuicTransport,
+    RequestHandler, StreamClass, TransportConfig, TransportError, TransportFaultClass,
+    BLACKHOLE_FLOOR_MTU, TRANSIENT_RETRY_BACKOFFS_MS,
 };

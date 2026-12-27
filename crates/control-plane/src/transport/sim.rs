@@ -4,7 +4,7 @@
 use super::{lock, TransportConfig};
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -47,14 +47,38 @@ impl WanSim {
     }
 }
 
-/// UDP socket wrapper that can be told to go silent: while `blackhole` is set
-/// every outgoing datagram is discarded and every incoming one is read and
-/// dropped. To the rest of the swarm that is a crashed process or a cut cable:
-/// no packets and, crucially, no `CONNECTION_CLOSE`.
+/// UDP socket wrapper that can be told to go silent or inject deterministic
+/// packet loss and overlay MTU truncation for chaos and Wi-Fi impairment tests.
 #[derive(Debug)]
 pub(super) struct FaultySocket {
     pub(super) inner: Arc<dyn quinn::AsyncUdpSocket>,
     pub(super) blackhole: Arc<AtomicBool>,
+    pub(super) packet_loss_pct: Arc<AtomicU8>,
+    pub(super) mtu_cap: Arc<AtomicU16>,
+    pub(super) rng: Mutex<u64>,
+}
+
+impl FaultySocket {
+    fn should_drop(&self, payload_len: usize) -> bool {
+        if self.blackhole.load(Ordering::Relaxed) {
+            return true;
+        }
+        let mtu = self.mtu_cap.load(Ordering::Relaxed);
+        if mtu >= 1200 && payload_len > mtu as usize {
+            return true;
+        }
+        let loss_pct = self.packet_loss_pct.load(Ordering::Relaxed);
+        if loss_pct == 0 {
+            return false;
+        }
+        let mut state = lock(&self.rng);
+        let mut x = *state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *state = x;
+        ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) % 100) < u64::from(loss_pct)
+    }
 }
 
 impl quinn::AsyncUdpSocket for FaultySocket {
@@ -63,7 +87,8 @@ impl quinn::AsyncUdpSocket for FaultySocket {
     }
 
     fn try_send(&self, transmit: &quinn::udp::Transmit) -> std::io::Result<()> {
-        if self.blackhole.load(Ordering::Relaxed) {
+        let datagram_len = transmit.segment_size.unwrap_or(transmit.contents.len());
+        if self.should_drop(datagram_len) {
             return Ok(());
         }
         self.inner.try_send(transmit)

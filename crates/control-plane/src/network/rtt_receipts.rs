@@ -22,7 +22,7 @@ pub(super) struct PendingWorkReceipt {
     pub(super) timestamp_ms: u64,
 }
 
-/// Smoothed RTT and RFC-6298 jitter for one peer.
+/// Smoothed RTT, RFC-6298 jitter, and QUIC link-quality stats for one peer.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RttStats {
     pub(super) latest: Duration,
@@ -30,6 +30,12 @@ pub(super) struct RttStats {
     pub(super) jitter: Duration,
     pub(super) samples: u64,
     pub(super) consecutive_failures: u32,
+    pub(super) loss_rate: f32,
+    pub(super) retransmit_rate: f32,
+    pub(super) estimated_bw_mbps: f64,
+    pub(super) effective_mtu: u16,
+    pub(super) lost_packets: u64,
+    pub(super) sent_packets: u64,
 }
 
 pub(super) fn spawn_receipt_worker(
@@ -207,6 +213,7 @@ impl ControlPlaneNetwork {
     }
 
     pub(super) fn record_rtt(&self, peer: &str, rtt: Duration) {
+        let link_stat = self.transport.peer_link_stat(peer);
         if let Ok(mut rtts) = self.rtts.write() {
             let stats = rtts.entry(peer.to_string()).or_insert(RttStats {
                 latest: rtt,
@@ -214,6 +221,12 @@ impl ControlPlaneNetwork {
                 jitter: Duration::ZERO,
                 samples: 0,
                 consecutive_failures: 0,
+                loss_rate: 0.0,
+                retransmit_rate: 0.0,
+                estimated_bw_mbps: 0.0,
+                effective_mtu: 0,
+                lost_packets: 0,
+                sent_packets: 0,
             });
             stats.latest = rtt;
             if stats.samples == 0 {
@@ -226,10 +239,38 @@ impl ControlPlaneNetwork {
             }
             stats.samples += 1;
             stats.consecutive_failures = 0;
+            if let Some(snap) = link_stat {
+                stats.loss_rate = snap.loss_rate;
+                stats.retransmit_rate = snap.retransmit_rate;
+                stats.estimated_bw_mbps = snap.estimated_bw_mbps;
+                stats.effective_mtu = snap.current_mtu;
+                stats.lost_packets = snap.lost_packets;
+                stats.sent_packets = snap.sent_packets;
+            }
             let effective = stats.ewma + stats.jitter.mul_f64(1.5);
             self.registry
                 .update_rtt_with_jitter(peer, stats.ewma, effective);
         }
+    }
+
+    /// Combined QUIC path + RTT snapshot for `peer`, if measured.
+    pub fn peer_path_snapshot(&self, peer: &str) -> Option<crate::transport::PeerPathSnapshot> {
+        if let Some(snap) = self.transport.peer_link_stat(peer) {
+            return Some(snap);
+        }
+        let rtts = self.rtts.read().ok()?;
+        let s = rtts.get(peer)?;
+        Some(crate::transport::PeerPathSnapshot {
+            rtt_ms: s.ewma.as_secs_f64() * 1000.0,
+            jitter_ms: s.jitter.as_secs_f64() * 1000.0,
+            loss_rate: s.loss_rate,
+            retransmit_rate: s.retransmit_rate,
+            congestion_events: 0,
+            current_mtu: s.effective_mtu,
+            estimated_bw_mbps: s.estimated_bw_mbps,
+            lost_packets: s.lost_packets,
+            sent_packets: s.sent_packets,
+        })
     }
 
     /// Smoothed jitter (mean deviation) to `peer` in milliseconds, if measured.
@@ -250,6 +291,12 @@ impl ControlPlaneNetwork {
                     jitter: Duration::ZERO,
                     samples: 0,
                     consecutive_failures: 0,
+                    loss_rate: 0.0,
+                    retransmit_rate: 0.0,
+                    estimated_bw_mbps: 0.0,
+                    effective_mtu: 0,
+                    lost_packets: 0,
+                    sent_packets: 0,
                 });
                 stats.consecutive_failures += 1;
                 stats.consecutive_failures

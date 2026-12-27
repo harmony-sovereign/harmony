@@ -58,7 +58,15 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use zeroize::Zeroizing;
 
-type StageTelemetryTotals = std::collections::HashMap<(String, String), (f64, f64)>;
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct StageTelemetryTotal {
+    pub(super) compute_secs: f64,
+    pub(super) net_secs: f64,
+    pub(super) offload_h2d_ms: f32,
+    pub(super) ram_offloaded_layers: u16,
+}
+
+type StageTelemetryTotals = std::collections::HashMap<(String, String), StageTelemetryTotal>;
 
 /// Shared gateway runtime state backing the Axum router.
 #[derive(Clone)]
@@ -586,9 +594,11 @@ impl HttpApiState {
             for stage in &completion.stages {
                 let entry = totals
                     .entry((stage.peer_id.clone(), stage.layer_range.clone()))
-                    .or_insert((0.0, 0.0));
-                entry.0 += (stage.compute_ms / 1000.0).max(0.0);
-                entry.1 += (stage.network_rtt_ms / 1000.0).max(0.0);
+                    .or_default();
+                entry.compute_secs += (stage.compute_ms / 1000.0).max(0.0);
+                entry.net_secs += (stage.network_rtt_ms / 1000.0).max(0.0);
+                entry.offload_h2d_ms = stage.offload_h2d_ms;
+                entry.ram_offloaded_layers = stage.ram_offloaded_layers;
             }
         }
     }

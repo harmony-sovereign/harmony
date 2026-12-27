@@ -344,8 +344,13 @@ async fn requests_to_a_departed_peer_fail_fast_without_redialing() {
 
 #[tokio::test]
 async fn silent_crash_is_detected_by_the_idle_timeout() {
-    let server = node(TransportConfig::default());
-    let client = node(TransportConfig::default());
+    let fast_idle = TransportConfig {
+        max_idle_timeout: Duration::from_millis(1200),
+        keep_alive_interval: Duration::from_millis(250),
+        ..TransportConfig::default()
+    };
+    let server = node(fast_idle.clone());
+    let client = node(fast_idle);
     let peer = client
         .connect(server.local_addr().unwrap(), None)
         .await
@@ -1163,4 +1168,118 @@ fn test_validate_mtu_upper_bound_rejects_above_max_udp_payload() {
         matches!(err, TransportError::Bind(_)),
         "expected TransportError::Bind, got {err:?}"
     );
+}
+
+#[tokio::test]
+async fn wifi_impairment_10pct_loss_25ms_jitter_1280_mtu_preserves_control_and_activations() {
+    use protocol::{
+        ForwardRequest, ForwardResponse, LayerRange, SequenceOffset, SessionId, TensorPayload,
+    };
+
+    struct MixedHandler;
+
+    #[async_trait]
+    impl RequestHandler for MixedHandler {
+        async fn handle(&self, _from: &PeerId, request: Message) -> Message {
+            match request {
+                Message::Ping(p) => Message::Pong(Pong { nonce: p.nonce }),
+                Message::ForwardRequest(req) => Message::ForwardResponse(ForwardResponse {
+                    session_id: req.session_id,
+                    sequence_offset: req.sequence_offset,
+                    layer_range: req.layer_range,
+                    activations: req.activations,
+                    compute_micros: 5,
+                    verification: None,
+                    early_exit: None,
+                    stage_kv_stored_bytes: 0,
+                    stage_kv_fp16_bytes: 0,
+                    stage_telemetry: Vec::new(),
+                }),
+                other => other,
+            }
+        }
+    }
+
+    let server_cfg = TransportConfig {
+        mtu_discovery_upper_bound: MtuProfile::VpnOverlay.mtu_upper_bound(),
+        simulated_rtt_ms: 25,
+        simulated_jitter_ms: 25,
+        ..TransportConfig::default()
+    };
+    let client_cfg = server_cfg.clone();
+
+    let server = QuicTransport::bind(loopback(), server_cfg, Arc::new(MixedHandler)).unwrap();
+    let client = QuicTransport::bind(loopback(), client_cfg, Arc::new(Echo)).unwrap();
+    let peer = client
+        .connect(server.local_addr().unwrap(), None)
+        .await
+        .unwrap();
+
+    // Inject 10% packet loss and 1280-byte overlay MTU cap on the client socket.
+    client.set_fault_injection(10, 1280);
+
+    // Run concurrent Activation bursts and Control pings; neither must panic or drop the session.
+    let big_payload = TensorPayload::from_f16(vec![1, 16, 128], &vec![0.5_f32; 16 * 128]);
+    let act_req = Message::ForwardRequest(ForwardRequest {
+        session_id: SessionId(7),
+        sequence_offset: SequenceOffset(0),
+        layer_range: LayerRange { start: 0, end: 8 },
+        activations: big_payload,
+        remaining_hops: Vec::new(),
+        verify_draft_tokens: None,
+        discard_output: false,
+        repetition_penalty: 1.0,
+        penalty_tokens: Vec::new(),
+        draft_id: None,
+        draft_probs: Vec::new(),
+        adapter_id: None,
+        early_exit_threshold: 1.0,
+        grammar: None,
+        prompt_token_len: 16,
+        wire_dtype: Some(protocol::WireDType::F16),
+    });
+
+    let act_resp = client.request(&peer, &act_req).await.unwrap();
+    assert!(matches!(act_resp, Message::ForwardResponse(_)));
+
+    for nonce in 0..5u64 {
+        let pong = client
+            .request(&peer, &Message::Ping(Ping { nonce }))
+            .await
+            .unwrap();
+        assert_eq!(pong, Message::Pong(Pong { nonce }));
+    }
+    assert!(client.is_connected(&peer));
+
+    client.shutdown().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn quic_transport_peer_link_stats_samples_live_connection() {
+    let server = node(TransportConfig::default());
+    let client = node(TransportConfig::default());
+    let peer = client
+        .connect(server.local_addr().unwrap(), None)
+        .await
+        .unwrap();
+
+    for nonce in 0..3u64 {
+        let _ = client
+            .request(&peer, &Message::Ping(Ping { nonce }))
+            .await
+            .unwrap();
+    }
+    client.refresh_peer_link_stats();
+
+    let stats = client.peer_link_stats();
+    let snap = stats.get(&peer).expect("peer path snapshot present");
+    assert!(snap.sent_packets > 0);
+    assert!(snap.current_mtu >= MIN_QUIC_MTU_UPPER_BOUND);
+    assert!(snap.rtt_ms >= 0.0 && snap.rtt_ms.is_finite());
+    assert!(snap.estimated_bw_mbps > 0.0 && snap.estimated_bw_mbps.is_finite());
+    assert_eq!(client.peer_link_stat(&peer), Some(*snap));
+
+    client.shutdown().await;
+    server.shutdown().await;
 }

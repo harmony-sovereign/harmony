@@ -20,6 +20,11 @@ fn test_min_latency_path_solver_prefers_colocated_and_low_jitter_route() {
             available_vram_mb: 8192,
             available_ram_mb: 16384,
             compute_score: 1.0,
+            loss_rate: 0.0,
+            retransmit_rate: 0.0,
+            effective_mtu: 1452,
+            ram_offloaded_layers: 0,
+            predicted_h2d_ms_per_step: 0.0,
         },
         CandidateStageNode {
             peer_id: "lan-b0".into(),
@@ -34,6 +39,11 @@ fn test_min_latency_path_solver_prefers_colocated_and_low_jitter_route() {
             available_vram_mb: 8192,
             available_ram_mb: 16384,
             compute_score: 1.0,
+            loss_rate: 0.0,
+            retransmit_rate: 0.0,
+            effective_mtu: 1452,
+            ram_offloaded_layers: 0,
+            predicted_h2d_ms_per_step: 0.0,
         },
         CandidateStageNode {
             peer_id: "lan-b1".into(),
@@ -48,6 +58,11 @@ fn test_min_latency_path_solver_prefers_colocated_and_low_jitter_route() {
             available_vram_mb: 8192,
             available_ram_mb: 16384,
             compute_score: 1.0,
+            loss_rate: 0.0,
+            retransmit_rate: 0.0,
+            effective_mtu: 1452,
+            ram_offloaded_layers: 0,
+            predicted_h2d_ms_per_step: 0.0,
         },
         // High-jitter replica of 14..28 with slightly lower mean RTT (11ms) but 18ms jitter!
         CandidateStageNode {
@@ -63,6 +78,11 @@ fn test_min_latency_path_solver_prefers_colocated_and_low_jitter_route() {
             available_vram_mb: 8192,
             available_ram_mb: 16384,
             compute_score: 1.0,
+            loss_rate: 0.0,
+            retransmit_rate: 0.0,
+            effective_mtu: 1452,
+            ram_offloaded_layers: 0,
+            predicted_h2d_ms_per_step: 0.0,
         },
     ];
 
@@ -103,6 +123,11 @@ fn test_queue_aware_solver_fans_out_to_idle_replica_when_primary_has_queue_depth
             available_vram_mb: 8192,
             available_ram_mb: 16384,
             compute_score: 1.0,
+            loss_rate: 0.0,
+            retransmit_rate: 0.0,
+            effective_mtu: 1452,
+            ram_offloaded_layers: 0,
+            predicted_h2d_ms_per_step: 0.0,
         },
         CandidateStageNode {
             peer_id: "replica-b".into(),
@@ -117,6 +142,11 @@ fn test_queue_aware_solver_fans_out_to_idle_replica_when_primary_has_queue_depth
             available_vram_mb: 8192,
             available_ram_mb: 16384,
             compute_score: 1.0,
+            loss_rate: 0.0,
+            retransmit_rate: 0.0,
+            effective_mtu: 1452,
+            ram_offloaded_layers: 0,
+            predicted_h2d_ms_per_step: 0.0,
         },
         CandidateStageNode {
             peer_id: "stage-1".into(),
@@ -131,6 +161,11 @@ fn test_queue_aware_solver_fans_out_to_idle_replica_when_primary_has_queue_depth
             available_vram_mb: 8192,
             available_ram_mb: 16384,
             compute_score: 1.0,
+            loss_rate: 0.0,
+            retransmit_rate: 0.0,
+            effective_mtu: 1452,
+            ram_offloaded_layers: 0,
+            predicted_h2d_ms_per_step: 0.0,
         },
     ];
 
@@ -172,6 +207,11 @@ fn make_candidate(
         available_vram_mb,
         available_ram_mb: 14336,
         compute_score: 1.0,
+        loss_rate: 0.0,
+        retransmit_rate: 0.0,
+        effective_mtu: 1452,
+        ram_offloaded_layers: 0,
+        predicted_h2d_ms_per_step: 0.0,
     }
 }
 
@@ -333,4 +373,31 @@ fn gpu_only_policy_rejects_cpu_spillover_with_clear_error() {
         err.to_string().contains("GpuOnly") || err.to_string().contains("GPU"),
         "unexpected error: {err}"
     );
+}
+
+#[test]
+fn link_loss_and_ram_offload_penalties_steer_planner_to_clean_vram_replica() {
+    let mut lossy_wifi = make_candidate("wifi-lossy", 0, 14, 2.0, "192.168.0.10:7777", 8192);
+    lossy_wifi.loss_rate = 0.12;
+    lossy_wifi.retransmit_rate = 0.10;
+    lossy_wifi.effective_mtu = 1280;
+
+    let clean_lan = make_candidate("lan-clean", 0, 14, 5.0, "192.168.0.11:7777", 8192);
+    let tail = make_candidate("tail", 14, 28, 2.0, "192.168.0.11:7778", 8192);
+
+    let solved_link =
+        solve_min_latency_pipeline(&[lossy_wifi, clean_lan, tail.clone()], 28).expect("valid");
+    assert_eq!(solved_link.peer_ids, vec!["lan-clean", "tail"]);
+
+    let mut ram_heavy = make_candidate("ram-offload", 0, 14, 2.0, "192.168.0.12:7777", 8192);
+    ram_heavy.ram_offloaded_layers = 10;
+    ram_heavy.predicted_h2d_ms_per_step = 20.0;
+    ram_heavy.rolling_tok_per_sec = 40.0;
+
+    let mut vram_only = make_candidate("vram-only", 0, 14, 4.0, "192.168.0.13:7777", 8192);
+    vram_only.rolling_tok_per_sec = 40.0;
+
+    let solved_offload =
+        solve_min_latency_pipeline(&[ram_heavy, vram_only, tail], 28).expect("valid");
+    assert_eq!(solved_offload.peer_ids, vec!["vram-only", "tail"]);
 }

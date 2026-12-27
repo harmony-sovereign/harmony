@@ -182,6 +182,7 @@ def parse_sse_capture(
         ),
         "wire_quant": telemetry.get("wire_quant") or wire_quant,
         "wire_bytes": _parse_optional_int(telemetry.get("wire_bytes")),
+        "retransmits": _parse_optional_int(telemetry.get("retransmits")),
         "preview": "".join(content_parts).replace("\n", " ")[:80],
     }
 
@@ -281,6 +282,14 @@ def _fmt_opt(val: float | None, decimals: int = 2) -> str:
     return f"{val:.{decimals}f}" if val is not None else "-"
 
 
+def _percentile(values: list[float], pct: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = min(max(int(math.ceil((pct / 100.0) * len(ordered))) - 1, 0), len(ordered) - 1)
+    return ordered[idx]
+
+
 def format_baseline_comparison(
     records: Iterable[Mapping[str, Any]],
     baselines: Mapping[int, float] | None = None,
@@ -300,16 +309,18 @@ def format_baseline_comparison(
 
     out: list[str] = [
         "### Cold Pipeline Runs (`X-Harmony-Cache: MISS`) vs. Historical Baselines (`27.157s` / `18.393s` / `14.921s`)",
-        "| Prompt | Runs | Header TTFB (s) | 1st-Token TTFT (s) | Mean Total (s) | Median Total (s) | Baseline (s) | Delta (s) | Speedup (%) | Tokens | Cold Tok/s | Compute/Net (ms) | Hops (Cross-Host) | Wire Quant |",
-        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|",
+        "| Prompt | Runs | Header TTFB (s) | p50 TTFT (s) | p95 TTFT (s) | Mean Total (s) | Median Total (s) | Baseline (s) | Delta (s) | Speedup (%) | Tokens | Cold Tok/s | Compute/Net (ms) | Wire Bytes | Hops (Cross-Host) | Retransmits | Wire Quant |",
+        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---|---:|---|",
     ]
     for pid in sorted(cold_by_prompt):
         runs = cold_by_prompt[pid]
         totals = [float(r["total_s"]) for r in runs]
+        ttfts = [float(r["first_token_ttft_s"]) for r in runs]
         mean_total = statistics.fmean(totals)
         med_total = statistics.median(totals)
         mean_hdr = statistics.fmean(float(r["header_ttfb_s"]) for r in runs)
-        mean_ttft = statistics.fmean(float(r["first_token_ttft_s"]) for r in runs)
+        p50_ttft = _percentile(ttfts, 50.0)
+        p95_ttft = _percentile(ttfts, 95.0)
         mean_toks = round(statistics.fmean(float(r["tokens"]) for r in runs))
         tps_vals = [float(r["cold_decode_tps"]) for r in runs if r.get("cold_decode_tps") is not None]
         tps_str = f"{statistics.fmean(tps_vals):.2f}" if tps_vals else "-"
@@ -322,12 +333,14 @@ def format_baseline_comparison(
             base_str, delta_str, spd_str = "-", "-", "-"
         last = runs[-1]
         comp_net = f"{_fmt_opt(last.get('compute_ms'), 1)} / {_fmt_opt(last.get('network_ms'), 1)}"
+        wire_bytes = str(last.get("wire_bytes")) if last.get("wire_bytes") is not None else "-"
         hops = f"{last.get('stage_hops') if last.get('stage_hops') is not None else '-'} ({last.get('cross_host_hops') if last.get('cross_host_hops') is not None else '-'})"
+        retx = str(last.get("retransmits")) if last.get("retransmits") is not None else "-"
         wq = str(last.get("wire_quant") or "-")
         out.append(
-            f"| {pid} | {len(runs)} | {mean_hdr:.3f} | {mean_ttft:.3f} | {mean_total:.3f} | "
+            f"| {pid} | {len(runs)} | {mean_hdr:.3f} | {p50_ttft:.3f} | {p95_ttft:.3f} | {mean_total:.3f} | "
             f"{med_total:.3f} | {base_str} | {delta_str} | {spd_str} | {mean_toks} | {tps_str} | "
-            f"{comp_net} | {hops} | {wq} |"
+            f"{comp_net} | {wire_bytes} | {hops} | {retx} | {wq} |"
         )
 
     out.extend(
@@ -352,12 +365,49 @@ def format_baseline_comparison(
     return "\n".join(out)
 
 
+def format_ab_wire_quant_comparison(records: Iterable[Mapping[str, Any]]) -> str:
+    """Format A/B comparison across wire_quant modes (fp16 vs. aswt-int8)."""
+    by_mode: dict[str, list[Mapping[str, Any]]] = {}
+    for rec in records:
+        res = rec.get("result") or {}
+        if res.get("is_cached"):
+            continue
+        mode = str(rec.get("wire_quant") or res.get("wire_quant") or "unknown")
+        by_mode.setdefault(mode, []).append(res)
+
+    out: list[str] = [
+        "### A/B Wire Quantization Summary (`fp16` vs. `aswt-int8`)",
+        "| Wire Quant | Runs | p50 TTFT (s) | p95 TTFT (s) | Compute (ms) | Network (ms) | Wire Bytes | Cold Tok/s | Hops (Cross-Host) | Retransmits |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---|---:|",
+    ]
+    for mode in sorted(by_mode):
+        runs = by_mode[mode]
+        ttfts = [float(r.get("first_token_ttft_s") or 0.0) for r in runs]
+        comp_vals = [float(r["compute_ms"]) for r in runs if r.get("compute_ms") is not None]
+        net_vals = [float(r["network_ms"]) for r in runs if r.get("network_ms") is not None]
+        wb_vals = [int(r["wire_bytes"]) for r in runs if r.get("wire_bytes") is not None]
+        tps_vals = [float(r["cold_decode_tps"]) for r in runs if r.get("cold_decode_tps") is not None]
+        retx_vals = [int(r["retransmits"]) for r in runs if r.get("retransmits") is not None]
+        last = runs[-1]
+        hops = f"{last.get('stage_hops') if last.get('stage_hops') is not None else '-'} ({last.get('cross_host_hops') if last.get('cross_host_hops') is not None else '-'})"
+        out.append(
+            f"| {mode} | {len(runs)} | {_percentile(ttfts, 50.0):.3f} | {_percentile(ttfts, 95.0):.3f} | "
+            f"{_fmt_opt(statistics.fmean(comp_vals) if comp_vals else None, 1)} | "
+            f"{_fmt_opt(statistics.fmean(net_vals) if net_vals else None, 1)} | "
+            f"{round(statistics.fmean(wb_vals)) if wb_vals else '-'} | "
+            f"{_fmt_opt(statistics.fmean(tps_vals) if tps_vals else None, 2)} | "
+            f"{hops} | {sum(retx_vals) if retx_vals else '-'} |"
+        )
+    return "\n".join(out)
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint supporting --stream-capture, --summarize, and --build-request."""
     parser = argparse.ArgumentParser(description="Harmony SSE benchmark parser")
     parser.add_argument("--stream-capture", action="store_true")
     parser.add_argument("--headers-file", type=Path)
     parser.add_argument("--summarize", action="store_true")
+    parser.add_argument("--ab-wire-quant", action="store_true")
     parser.add_argument("--results-file", type=Path)
     parser.add_argument("--baselines", type=str, default=None)
     parser.add_argument("--build-request", action="store_true")
@@ -411,6 +461,9 @@ def main(argv: list[str] | None = None) -> int:
             if line.strip()
         ]
         print(format_baseline_comparison(records, parse_baselines_env(args.baselines)))
+        if args.ab_wire_quant:
+            print("")
+            print(format_ab_wire_quant_comparison(records))
         return 0
 
     parser.print_help()

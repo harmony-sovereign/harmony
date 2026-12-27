@@ -33,6 +33,8 @@ fn node_config(mode: NodeMode) -> Config {
         listen_addr: "127.0.0.1:0".into(),
         ping_interval_ms: 100,
         quic_timeout_ms: 2000,
+        quic_idle_timeout_ms: 1000,
+        quic_keep_alive_ms: 200,
         probe_environment: false,
         contribute_ram_gb: Some(1.0),
         layer_mem_mb: 16,

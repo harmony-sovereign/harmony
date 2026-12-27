@@ -8,6 +8,7 @@
 
 pub mod audit;
 pub mod kv_compass;
+pub mod link_quality;
 pub mod path_solver;
 pub mod pd_scheduler;
 pub mod prefill;
@@ -16,6 +17,9 @@ pub mod speculative;
 
 pub use audit::{compare_activations, AuditComparison, DEFAULT_COSINE_TOLERANCE};
 pub use kv_compass::{select_stage_zero_replica, KvCompassSelection, StageZeroReplica};
+pub use link_quality::{
+    link_penalty_ms, LinkHealthSample, LinkHealthSnapshot, LinkQualityEstimator,
+};
 pub use path_solver::{
     queue_aware_replica_score_ms, solve_min_latency_pipeline,
     solve_min_latency_pipeline_with_policy, CandidateStageNode, JitterEstimator, PathSolverPolicy,

@@ -322,6 +322,18 @@ pub(super) async fn status(
             } else {
                 extracted_host
             };
+            let path_snap = state.net.peer_path_snapshot(&p.peer_id);
+            let (offload_h2d_ms, ram_offloaded_layers) = state
+                .stage_telemetry_totals
+                .lock()
+                .ok()
+                .and_then(|totals| {
+                    totals
+                        .iter()
+                        .find(|((pid, _), _)| pid == &p.peer_id)
+                        .map(|(_, t)| (t.offload_h2d_ms, t.ram_offloaded_layers))
+                })
+                .unwrap_or((0.0, 0));
             json!({
                 "peer_id": p.peer_id,
                 "is_local": p.peer_id == state.local_peer_id,
@@ -331,6 +343,11 @@ pub(super) async fn status(
                 "health_status": health_state_label(health),
                 "layer_range": {"start": p.layer_range.start, "end": p.layer_range.end},
                 "rtt_ms": info.rtt_ms,
+                "retransmits": path_snap.map_or(0, |s| s.lost_packets),
+                "loss_rate": path_snap.map_or(0.0, |s| s.loss_rate),
+                "effective_mtu": path_snap.map_or(0, |s| s.current_mtu),
+                "offload_h2d_ms": offload_h2d_ms,
+                "ram_offloaded_layers": ram_offloaded_layers,
                 "forward_steps": forward_steps,
                 "forwarded_tokens": rep.forwarded_tokens,
                 "verified_tokens": verified_tokens,
@@ -694,6 +711,50 @@ pub(super) async fn metrics(
         }
     }
 
+    out.push_str("# HELP harmony_peer_loss_rate Latest QUIC packet-loss rate per peer (0..1).\n");
+    out.push_str("# TYPE harmony_peer_loss_rate gauge\n");
+    for peer in &peers {
+        let loss_rate = state
+            .net
+            .peer_path_snapshot(&peer.peer_id)
+            .map_or(0.0, |s| s.loss_rate);
+        out.push_str(&format!(
+            "harmony_peer_loss_rate{{peer_id=\"{}\"}} {:.6}\n",
+            prometheus_escape(&peer.peer_id),
+            loss_rate
+        ));
+    }
+
+    out.push_str(
+        "# HELP harmony_peer_retransmits_total Cumulative QUIC lost/retransmitted packets per peer.\n",
+    );
+    out.push_str("# TYPE harmony_peer_retransmits_total counter\n");
+    for peer in &peers {
+        let retransmits = state
+            .net
+            .peer_path_snapshot(&peer.peer_id)
+            .map_or(0, |s| s.lost_packets);
+        out.push_str(&format!(
+            "harmony_peer_retransmits_total{{peer_id=\"{}\"}} {}\n",
+            prometheus_escape(&peer.peer_id),
+            retransmits
+        ));
+    }
+
+    out.push_str("# HELP harmony_peer_effective_mtu Latest QUIC path effective MTU per peer.\n");
+    out.push_str("# TYPE harmony_peer_effective_mtu gauge\n");
+    for peer in &peers {
+        let effective_mtu = state
+            .net
+            .peer_path_snapshot(&peer.peer_id)
+            .map_or(0, |s| s.current_mtu);
+        out.push_str(&format!(
+            "harmony_peer_effective_mtu{{peer_id=\"{}\"}} {}\n",
+            prometheus_escape(&peer.peer_id),
+            effective_mtu
+        ));
+    }
+
     out.push_str(
         "# HELP harmony_requests_total Total authorized OpenAI-compatible API requests.\n",
     );
@@ -885,39 +946,50 @@ pub(super) async fn metrics(
         wire_snap.fp16_fallbacks
     ));
 
-    let mut stage_totals: std::collections::BTreeMap<(String, String), (f64, f64)> = state
-        .stage_telemetry_totals
-        .lock()
-        .map(|g| g.iter().map(|(k, v)| (k.clone(), *v)).collect())
-        .unwrap_or_default();
+    let mut stage_totals: std::collections::BTreeMap<(String, String), super::StageTelemetryTotal> =
+        state
+            .stage_telemetry_totals
+            .lock()
+            .map(|g| g.iter().map(|(k, v)| (k.clone(), *v)).collect())
+            .unwrap_or_default();
     for stage in &stages {
         let lr = format!("[{}..{})", stage.layer_range.start, stage.layer_range.end);
-        stage_totals
-            .entry((stage.peer_id.clone(), lr))
-            .or_insert((0.0, 0.0));
+        stage_totals.entry((stage.peer_id.clone(), lr)).or_default();
     }
     out.push_str(
         "# HELP harmony_stage_compute_seconds_total Cumulative stage compute latency in seconds.\n",
     );
     out.push_str("# TYPE harmony_stage_compute_seconds_total counter\n");
-    for ((peer_id, lr), (compute_secs, _)) in &stage_totals {
+    for ((peer_id, lr), t) in &stage_totals {
         out.push_str(&format!(
             "harmony_stage_compute_seconds_total{{peer_id=\"{}\",layer_range=\"{}\"}} {:.6}\n",
             prometheus_escape(peer_id),
             prometheus_escape(lr),
-            compute_secs
+            t.compute_secs
         ));
     }
     out.push_str(
         "# HELP harmony_stage_network_rtt_seconds_total Cumulative stage network transit RTT in seconds.\n",
     );
     out.push_str("# TYPE harmony_stage_network_rtt_seconds_total counter\n");
-    for ((peer_id, lr), (_, net_secs)) in &stage_totals {
+    for ((peer_id, lr), t) in &stage_totals {
         out.push_str(&format!(
             "harmony_stage_network_rtt_seconds_total{{peer_id=\"{}\",layer_range=\"{}\"}} {:.6}\n",
             prometheus_escape(peer_id),
             prometheus_escape(lr),
-            net_secs
+            t.net_secs
+        ));
+    }
+    out.push_str(
+        "# HELP harmony_ram_offloaded_layers Number of layers staged in host system RAM per stage.\n",
+    );
+    out.push_str("# TYPE harmony_ram_offloaded_layers gauge\n");
+    for ((peer_id, lr), t) in &stage_totals {
+        out.push_str(&format!(
+            "harmony_ram_offloaded_layers{{peer_id=\"{}\",layer_range=\"{}\"}} {}\n",
+            prometheus_escape(peer_id),
+            prometheus_escape(lr),
+            t.ram_offloaded_layers
         ));
     }
     let cross_host_hops = state.last_cross_host_hops.load(Ordering::Relaxed);

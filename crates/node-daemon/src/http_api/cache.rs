@@ -50,6 +50,16 @@ pub struct StageTelemetrySummary {
     pub wire_bytes: u64,
     pub compute_class: String,
     pub host_ip: Option<String>,
+    #[serde(default)]
+    pub retransmits: u64,
+    #[serde(default)]
+    pub loss_rate: f32,
+    #[serde(default)]
+    pub effective_mtu: u16,
+    #[serde(default)]
+    pub offload_h2d_ms: f32,
+    #[serde(default)]
+    pub ram_offloaded_layers: u16,
 }
 
 /// Cached completion payload shared across exact, semantic, and singleflight tiers.
@@ -566,6 +576,9 @@ pub(super) fn telemetry_json(
     cache_hit: CacheHitKind,
     queue_tier: QueueTier,
 ) -> Value {
+    let retransmits: u64 = c.stages.iter().map(|s| s.retransmits).sum();
+    let ram_offloaded_layers: u16 = c.stages.iter().map(|s| s.ram_offloaded_layers).sum();
+    let offload_h2d_ms: f32 = c.stages.iter().map(|s| s.offload_h2d_ms).sum();
     json!({
         "ttft_ms": c.ttft_ms,
         "total_latency_ms": c.total_latency_ms,
@@ -577,6 +590,9 @@ pub(super) fn telemetry_json(
         "cross_host_hops": c.cross_host_hops,
         "wire_quant": c.wire_quant,
         "wire_bytes": c.wire_bytes,
+        "retransmits": retransmits,
+        "ram_offloaded_layers": ram_offloaded_layers,
+        "offload_h2d_ms": offload_h2d_ms,
         "stages": c.stages,
         "kv_quant_mode": c.kv_quant_mode,
         "kv_compression_ratio": c.kv_compression_ratio,

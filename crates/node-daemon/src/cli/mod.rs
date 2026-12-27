@@ -326,6 +326,10 @@ pub struct CliArgs {
     #[arg(long, value_parser = parse_mtu_upper_bound, value_name = "BYTES", global = true)]
     pub mtu_upper_bound: Option<u16>,
 
+    /// Network MTU profile (`lan`, `wifi`, or `vpn-overlay`; also `HARMONY_MTU_PROFILE`, default: `lan`).
+    #[arg(long, value_name = "PROFILE", global = true)]
+    pub mtu_profile: Option<control_plane::MtuProfile>,
+
     /// Per-hop QUIC request timeout in milliseconds.
     #[arg(long, default_value_t = 5000)]
     pub quic_timeout_ms: u32,
@@ -335,11 +339,11 @@ pub struct CliArgs {
     pub stage_timeout_secs: Option<u64>,
 
     /// QUIC idle timeout in milliseconds.
-    #[arg(long, default_value_t = 1200)]
+    #[arg(long, default_value_t = 5000)]
     pub quic_idle_timeout_ms: u32,
 
     /// QUIC keep-alive interval in milliseconds.
-    #[arg(long, default_value_t = 250)]
+    #[arg(long, default_value_t = 1000)]
     pub quic_keep_alive_ms: u32,
 
     /// Speculative decoding draft length K.

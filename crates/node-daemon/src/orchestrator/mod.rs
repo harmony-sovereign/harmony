@@ -1032,6 +1032,7 @@ impl Orchestrator {
             probe_timeout: defaults.probe_timeout.max(wan),
             stage_timeout: self.config.stage_timeout_secs.map(Duration::from_secs),
             spillover_policy: self.config.spillover_policy,
+            mtu_profile: self.config.mtu_profile,
             ..defaults
         }
     }

@@ -123,6 +123,8 @@ pub struct ClientConfig {
     pub stage_timeout: Option<Duration>,
     /// Policy governing whether CPU-only workers may participate in the active hot path.
     pub spillover_policy: protocol::SpilloverPolicy,
+    /// Network MTU profile (`lan`, `wifi`, or `vpn-overlay`).
+    pub mtu_profile: control_plane::MtuProfile,
 }
 
 impl Default for ClientConfig {
@@ -160,6 +162,7 @@ impl Default for ClientConfig {
             recovery_wait: Duration::from_secs(3),
             stage_timeout: None,
             spillover_policy: protocol::SpilloverPolicy::GpuPreferred,
+            mtu_profile: control_plane::MtuProfile::Lan,
         }
     }
 }
@@ -252,6 +255,11 @@ pub struct AggregatedStageTelemetry {
     pub wire_bytes: u64,
     pub compute_class: protocol::ComputeClass,
     pub host_ip: Option<String>,
+    pub retransmits: u64,
+    pub loss_rate: f32,
+    pub effective_mtu: u16,
+    pub offload_h2d_ms: f32,
+    pub ram_offloaded_layers: u16,
 }
 
 impl GenerationReport {
@@ -615,6 +623,13 @@ impl StageTelemetryAccumulator {
                     existing.wire_dtype = hop.outbound_wire_dtype;
                 }
                 existing.wire_bytes = existing.wire_bytes.saturating_add(hop.outbound_wire_bytes);
+                existing.retransmits = existing.retransmits.max(hop.retransmits);
+                existing.loss_rate = hop.loss_rate;
+                if hop.effective_mtu > 0 {
+                    existing.effective_mtu = hop.effective_mtu;
+                }
+                existing.offload_h2d_ms = hop.offload_h2d_ms;
+                existing.ram_offloaded_layers = hop.ram_offloaded_layers;
             } else {
                 self.stages.push(AggregatedStageTelemetry {
                     peer_id: hop.peer_id.clone(),
@@ -626,6 +641,11 @@ impl StageTelemetryAccumulator {
                     wire_bytes: hop.outbound_wire_bytes,
                     compute_class,
                     host_ip,
+                    retransmits: hop.retransmits,
+                    loss_rate: hop.loss_rate,
+                    effective_mtu: hop.effective_mtu,
+                    offload_h2d_ms: hop.offload_h2d_ms,
+                    ram_offloaded_layers: hop.ram_offloaded_layers,
                 });
             }
         }
@@ -735,7 +755,9 @@ impl SwarmClient {
             Some(self.cfg.wire_dtype)
         } else if self.cfg.wire_quant_explicit {
             match self.cfg.wire_quant_mode {
-                protocol::WireQuantMode::Fp16 => Some(WireDType::F16),
+                // Gateway advisory `PreferMode(Fp16)` must not force `F16` onto downstream
+                // worker-to-worker hops; only `--wire-dtype` (`wire_dtype_explicit`) forces.
+                protocol::WireQuantMode::Fp16 | protocol::WireQuantMode::Auto => None,
                 protocol::WireQuantMode::Int8 => {
                     let fell_back = route.iter().any(|peer| {
                         protocol::negotiate_hop_wire_dtype(
@@ -754,7 +776,6 @@ impl SwarmClient {
                         Some(WireDType::Int8PerToken)
                     }
                 }
-                protocol::WireQuantMode::Auto => None,
             }
         } else if route.first().is_some_and(|s| s.token_input) {
             Some(self.cfg.wire_dtype)
@@ -971,21 +992,35 @@ impl SwarmClient {
                     && info.capability.layer_range.start < total_layers
             })
             .map(|info| {
-                let ewma_rtt_ms = info
-                    .rtt_ms
+                let path_snap = self.net.peer_path_snapshot(&info.capability.peer_id);
+                let ewma_rtt_ms = path_snap
+                    .map(|s| s.rtt_ms)
+                    .filter(|v| *v > 0.0 && v.is_finite())
+                    .or(info.rtt_ms)
                     .unwrap_or_else(|| f64::from(info.capability.rtt_bucket_ms.max(1)));
-                let jitter_ms = self
-                    .net
-                    .peer_rtt(&info.capability.peer_id)
-                    .map_or(0.0, |(latest, ewma)| {
-                        (latest.as_secs_f64() - ewma.as_secs_f64()).abs() * 1000.0
+                let jitter_ms = path_snap
+                    .map(|s| s.jitter_ms)
+                    .filter(|v| v.is_finite())
+                    .unwrap_or_else(|| {
+                        self.net
+                            .peer_rtt(&info.capability.peer_id)
+                            .map_or(0.0, |(latest, ewma)| {
+                                (latest.as_secs_f64() - ewma.as_secs_f64()).abs() * 1000.0
+                            })
                     });
+                let bandwidth_mbps = path_snap
+                    .map(|s| s.estimated_bw_mbps)
+                    .filter(|v| *v > 0.0 && v.is_finite())
+                    .unwrap_or(100.0);
+                let (loss_rate, retransmit_rate, effective_mtu) = path_snap
+                    .map(|s| (s.loss_rate, s.retransmit_rate, s.current_mtu))
+                    .unwrap_or((0.0, 0.0, 0));
                 latency_engine::CandidateStageNode {
                     peer_id: info.capability.peer_id.clone(),
                     layer_range: info.capability.layer_range,
                     ewma_rtt_ms,
                     jitter_ms,
-                    bandwidth_mbps: 100.0,
+                    bandwidth_mbps,
                     active_sessions: info.load.active_sessions,
                     listen_addr: info.capability.listen_addr.clone(),
                     queue_depth: self
@@ -996,6 +1031,11 @@ impl SwarmClient {
                     available_vram_mb: info.capability.available_vram_mb,
                     available_ram_mb: info.capability.available_ram_mb,
                     compute_score: info.capability.compute_score,
+                    loss_rate,
+                    retransmit_rate,
+                    effective_mtu,
+                    ram_offloaded_layers: 0,
+                    predicted_h2d_ms_per_step: 0.0,
                 }
             })
             .collect();

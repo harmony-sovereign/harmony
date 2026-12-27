@@ -318,3 +318,74 @@ async fn aswt_int8_and_fp16_prefill_23_tokens_chained_and_relayed_succeed_withou
         w.shutdown().await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_fp16_policy_does_not_override_worker_to_worker_aswt_int8_hops() {
+    let cfg = tiny_cfg();
+    let total = cfg.n_layers;
+    let split = total / 2;
+
+    let mut w0_cfg = node_cfg(NodeMode::SwarmNode, Some((0, split)), total);
+    w0_cfg.wire_quant_mode = protocol::WireQuantMode::Int8;
+    w0_cfg.wire_quant_explicit = true;
+    w0_cfg.ping_interval_ms = 60_000;
+    let e0: Box<dyn InferenceEngine> =
+        Box::new(CandleSliceBackend::from_tiny_config(cfg.clone(), SEED).expect("tiny"));
+    let w0 = Orchestrator::start_with_engine(w0_cfg, e0, EngineKind::Candle)
+        .await
+        .expect("start w0");
+
+    let mut w1_cfg = node_cfg(NodeMode::SwarmNode, Some((split, total)), total);
+    w1_cfg.wire_quant_mode = protocol::WireQuantMode::Int8;
+    w1_cfg.wire_quant_explicit = true;
+    w1_cfg.ping_interval_ms = 60_000;
+    w1_cfg.bootstrap_peers = vec![pinned(&w0)];
+    let e1: Box<dyn InferenceEngine> =
+        Box::new(CandleSliceBackend::from_tiny_config(cfg.clone(), SEED).expect("tiny"));
+    let w1 = Orchestrator::start_with_engine(w1_cfg, e1, EngineKind::Candle)
+        .await
+        .expect("start w1");
+
+    // Gateway configured with HARMONY_WIRE_QUANT=fp16 (wire_quant_explicit=true, wire_dtype_explicit=false).
+    let mut gw_cfg = node_cfg(NodeMode::Client, None, total);
+    gw_cfg.wire_quant_mode = protocol::WireQuantMode::Fp16;
+    gw_cfg.wire_quant_explicit = true;
+    gw_cfg.wire_dtype_explicit = false;
+    gw_cfg.ping_interval_ms = 60_000;
+    gw_cfg.bootstrap_peers = vec![pinned(&w0), pinned(&w1)];
+    let gw = Orchestrator::start(gw_cfg).await.expect("start gateway");
+    let drafter = CandleDrafter::from_tiny_config(cfg.clone(), SEED).expect("drafter");
+
+    let cli = gw.client_with(|c| {
+        c.wire_quant_mode = protocol::WireQuantMode::Fp16;
+        c.wire_quant_explicit = true;
+        c.wire_dtype_explicit = false;
+        c.direct_chaining = true;
+        c.prefill_chunk = 64;
+        c.repetition_penalty = 1.0;
+        c.stop_tokens.clear();
+        c.draft_k = 2;
+    });
+    let GenerationTarget::Pipeline(route) = cli
+        .wait_for_target(Duration::from_secs(5))
+        .await
+        .expect("pipeline")
+    else {
+        panic!("expected tensor pipeline");
+    };
+    let report = cli
+        .generate_pipeline(&route, SessionId(5555), &[1, 2, 3, 4], 3, &drafter)
+        .await
+        .expect("generation with gateway fp16 + worker aswt-int8 succeeds");
+    assert_eq!(report.tokens.len(), 3);
+    // Worker 0 -> Worker 1 hop must use aswt-int8 (Int8PerToken), not Fp16!
+    assert_eq!(
+        report.stage_metrics[0].wire_dtype,
+        Some(protocol::WireDType::Int8PerToken),
+        "worker-to-worker hop must negotiate Int8PerToken despite gateway HARMONY_WIRE_QUANT=fp16"
+    );
+
+    gw.shutdown().await;
+    w1.shutdown().await;
+    w0.shutdown().await;
+}

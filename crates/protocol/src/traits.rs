@@ -127,6 +127,11 @@ pub trait InferenceEngine: Send + Sync {
         KvMemoryStats::default()
     }
 
+    /// Report live RAM-offload telemetry `(ram_offloaded_layers, last_step_h2d_ms)`.
+    fn offload_telemetry_snapshot(&self) -> (u16, f32) {
+        (0, 0.0)
+    }
+
     /// Whether this engine prefers `Fp16` over `Int8` on `<= 15 ms` LAN hops
     /// (true for full-scale models whose `hidden_size > 256`).
     fn prefers_lan_fp16(&self) -> bool {

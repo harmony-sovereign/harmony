@@ -796,3 +796,87 @@ async fn generation_report_separates_per_stage_compute_ms_from_network_rtt_ms_an
     net0.shutdown().await;
     net1.shutdown().await;
 }
+
+#[test]
+fn wifi_and_int8_align_prefill_chunk_and_gateway_fp16_does_not_force_workers() {
+    use super::pipeline::effective_prefill_chunk;
+
+    let cfg = ClientConfig {
+        mtu_profile: control_plane::MtuProfile::Wifi,
+        ..ClientConfig::default()
+    };
+    let gpu0 = PeerCapability {
+        available_vram_mb: 6144,
+        token_input: true,
+        ..stage("gpu-0", 0, 16)
+    };
+    let gpu1 = PeerCapability {
+        available_vram_mb: 8192,
+        ..stage("gpu-1", 16, 32)
+    };
+    let wifi_chunk = effective_prefill_chunk(&cfg, &[gpu0.clone(), gpu1.clone()], 256);
+    assert!((32..=128).contains(&wifi_chunk), "got {wifi_chunk}");
+
+    // Gateway with HARMONY_WIRE_QUANT=fp16 (wire_quant_explicit=true, wire_dtype_explicit=false)
+    // must NOT stamp Some(F16) onto ForwardRequest.wire_dtype.
+    struct NoopHandler;
+    #[async_trait::async_trait]
+    impl control_plane::RequestHandler for NoopHandler {
+        async fn handle(
+            &self,
+            _from: &protocol::PeerId,
+            _msg: protocol::Message,
+        ) -> protocol::Message {
+            protocol::Message::Ack(protocol::Ack)
+        }
+    }
+
+    let gw_net = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        control_plane::ControlPlaneNetwork::start(
+            control_plane::NetworkConfig {
+                listen_addr: "127.0.0.1:0".parse().unwrap(),
+                plan: control_plane::LayerPlan {
+                    total_layers: 32,
+                    layer_mem_mb: 16,
+                    max_slice_layers: 32,
+                    vocab_fingerprint: 1,
+                },
+                ..control_plane::NetworkConfig::default()
+            },
+            Arc::new(NoopHandler),
+        )
+        .await
+        .unwrap()
+    });
+    let gw_client = SwarmClient::new(
+        gw_net.clone(),
+        ClientConfig {
+            wire_quant_mode: protocol::WireQuantMode::Fp16,
+            wire_quant_explicit: true,
+            wire_dtype_explicit: false,
+            ..ClientConfig::default()
+        },
+        None,
+    );
+    assert_eq!(
+        gw_client.effective_request_wire_dtype(&[gpu0.clone(), gpu1.clone()]),
+        None
+    );
+
+    let forced_client = SwarmClient::new(
+        gw_net.clone(),
+        ClientConfig {
+            wire_dtype: protocol::WireDType::F16,
+            wire_dtype_explicit: true,
+            ..ClientConfig::default()
+        },
+        None,
+    );
+    assert_eq!(
+        forced_client.effective_request_wire_dtype(&[gpu0, gpu1]),
+        Some(protocol::WireDType::F16)
+    );
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(gw_net.shutdown());
+}

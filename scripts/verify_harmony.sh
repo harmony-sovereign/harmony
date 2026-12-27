@@ -13,6 +13,7 @@ WARM_RUNS="${HARMONY_WARM_RUNS:-1}"
 CACHE_MODE="${HARMONY_CACHE_MODE:-both}"
 USE_NONCE="${HARMONY_USE_NONCE:-0}"
 BASELINES="${HARMONY_BASELINES:-27.157,18.393,14.921}"
+AB_WIRE_QUANT=0
 DRY_RUN=0
 
 while [[ $# -gt 0 ]]; do
@@ -33,6 +34,10 @@ while [[ $# -gt 0 ]]; do
       USE_NONCE=1
       shift
       ;;
+    --ab-wire-quant)
+      AB_WIRE_QUANT=1
+      shift
+      ;;
     *)
       echo "Unknown argument: $1" >&2
       exit 2
@@ -47,7 +52,7 @@ PROMPTS=(
 )
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
-  echo "DRY_RUN gateway=${GATEWAY_URL} model=${MODEL} cache_mode=${CACHE_MODE} cold_runs=${COLD_RUNS} warm_runs=${WARM_RUNS} use_nonce=${USE_NONCE} baselines=${BASELINES}"
+  echo "DRY_RUN gateway=${GATEWAY_URL} model=${MODEL} cache_mode=${CACHE_MODE} cold_runs=${COLD_RUNS} warm_runs=${WARM_RUNS} use_nonce=${USE_NONCE} ab_wire_quant=${AB_WIRE_QUANT} baselines=${BASELINES}"
   python3 "$PARSER_PY" --build-request --model "$MODEL" --prompt "${PROMPTS[0]}" --mode cold $([[ "$USE_NONCE" == "1" ]] && echo "--use-nonce") >/dev/null
   exit 0
 fi
@@ -118,4 +123,8 @@ if [[ "$CACHE_MODE" == "both" || "$CACHE_MODE" == "warm" ]]; then
 fi
 
 echo ""
-python3 "$PARSER_PY" --summarize --results-file "$RESULTS_FILE" --baselines "$BASELINES"
+if [[ "$AB_WIRE_QUANT" -eq 1 ]]; then
+  python3 "$PARSER_PY" --summarize --ab-wire-quant --results-file "$RESULTS_FILE" --baselines "$BASELINES"
+else
+  python3 "$PARSER_PY" --summarize --results-file "$RESULTS_FILE" --baselines "$BASELINES"
+fi

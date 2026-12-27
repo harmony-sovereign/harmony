@@ -275,15 +275,18 @@ impl NodeHandler {
         {
             return self.default_wire_dtype;
         }
+        let directive = match explicit_wire_dtype {
+            Some(dt) => protocol::WireQuantDirective::ForceDType(dt),
+            None => protocol::WireQuantDirective::InheritPeerPolicy,
+        };
         let Some(net) = self.network() else {
-            return protocol::negotiate_hop_wire_dtype(
+            let caps = protocol::PeerWireCapabilities::default();
+            return protocol::WireCodecNegotiator::resolve_hop(
+                directive,
                 self.wire_quant_mode,
-                explicit_wire_dtype,
-                None,
-                None,
-                false,
-            )
-            .dtype;
+                &caps,
+                0.0,
+            );
         };
         let target_cap = net.registry().capability_of(target_peer);
         let local_addr = net.local_addr().ok();
@@ -298,12 +301,16 @@ impl NodeHandler {
         } else {
             net.registry().rtt_ms(target_peer)
         };
-        let negotiated = protocol::negotiate_hop_wire_dtype(
-            self.wire_quant_mode,
-            explicit_wire_dtype,
+        let caps = protocol::PeerWireCapabilities::from_capability(
             target_cap.as_ref(),
             peer_rtt_ms,
             is_same_host,
+        );
+        let negotiated = protocol::WireCodecNegotiator::resolve_hop_detailed(
+            directive,
+            self.wire_quant_mode,
+            &caps,
+            0.0,
         );
         if negotiated.fell_back_to_fp16 {
             net.transport().record_aswt_fp16_fallback();
@@ -829,7 +836,13 @@ impl NodeHandler {
             }
             _ => None,
         };
-        let local_kv = state.engine.lock().await.kv_memory_stats();
+        let (local_kv, (ram_offloaded_layers, offload_h2d_ms)) = {
+            let engine = state.engine.lock().await;
+            (
+                engine.kv_memory_stats(),
+                engine.offload_telemetry_snapshot(),
+            )
+        };
         drop(state);
         if !terminal {
             let params = crate::early_exit_handler::EarlyExitParams {
@@ -874,6 +887,11 @@ impl NodeHandler {
                 downstream_network_micros: 0,
                 outbound_wire_dtype: None,
                 outbound_wire_bytes: 0,
+                retransmits: 0,
+                loss_rate: 0.0,
+                effective_mtu: 0,
+                offload_h2d_ms,
+                ram_offloaded_layers,
             };
             let reply = Message::ForwardResponse(ForwardResponse {
                 session_id,
@@ -934,6 +952,13 @@ impl NodeHandler {
             DataType::Int8 { .. } | DataType::Int8PerToken => Some(WireDType::Int8PerToken),
             _ => None,
         };
+        let link_stat = self
+            .network()
+            .and_then(|n| n.transport().peer_link_stat(target_peer));
+        let (hop_retransmits, hop_loss_rate, hop_effective_mtu) = link_stat
+            .map_or((0, 0.0, 0), |s| {
+                (s.lost_packets, s.loss_rate, s.current_mtu)
+            });
         if remaining_hops.is_empty() {
             let stage_hop = protocol::StageHopTelemetry {
                 peer_id: local_peer_id,
@@ -942,6 +967,11 @@ impl NodeHandler {
                 downstream_network_micros: 0,
                 outbound_wire_dtype,
                 outbound_wire_bytes,
+                retransmits: hop_retransmits,
+                loss_rate: hop_loss_rate,
+                effective_mtu: hop_effective_mtu,
+                offload_h2d_ms,
+                ram_offloaded_layers,
             };
             let reply = Message::ForwardResponse(ForwardResponse {
                 session_id,
@@ -1008,6 +1038,11 @@ impl NodeHandler {
                 downstream_network_micros,
                 outbound_wire_dtype,
                 outbound_wire_bytes,
+                retransmits: hop_retransmits,
+                loss_rate: hop_loss_rate,
+                effective_mtu: hop_effective_mtu,
+                offload_h2d_ms,
+                ram_offloaded_layers,
             });
             merged.append(&mut resp.stage_telemetry);
             resp.stage_telemetry = merged;

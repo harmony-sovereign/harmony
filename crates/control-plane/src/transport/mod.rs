@@ -13,9 +13,17 @@
 //!   dialed us can be called back over the same connection.
 
 pub mod rejection;
+pub mod scheduler;
 mod sim;
 mod socket;
+pub mod stats;
 mod tls;
+
+pub use scheduler::{
+    classify_transport_error, jittered_retry_delay, MtuProfile, StreamClass, TransportFaultClass,
+    BLACKHOLE_FLOOR_MTU, TRANSIENT_RETRY_BACKOFFS_MS,
+};
+pub use stats::PeerPathSnapshot;
 
 #[cfg(test)]
 mod tests;
@@ -31,10 +39,11 @@ use protocol::{
     AswtWireSnapshot, AswtWireTelemetry, Message, MessageType, PeerId, ProtocolError, RpcError,
     RpcErrorCode,
 };
+use scheduler::PriorityStreamPools;
 use sim::{FaultySocket, WanSim};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use thiserror::Error;
@@ -42,9 +51,6 @@ use tls::{build_identity, peer_id_of, SERVER_NAME};
 pub use tls::{load_or_create_identity_dir, load_or_create_identity_file, PeerTlsAcl};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
-
-/// Warm bidirectional streams retained per peer connection for zero-setup RPC reuse.
-const MAX_POOLED_STREAMS_PER_PEER: usize = 16;
 
 /// Safe cross-platform DPLPMTUD upper bound (1500 Ethernet/Wi-Fi MTU minus IPv4/IPv6,
 /// UDP, and VXLAN/PPPoE overhead), preventing 5100-byte initial probes from triggering
@@ -95,6 +101,13 @@ pub enum TransportError {
     Remote { code: RpcErrorCode, message: String },
     #[error("transport is shut down")]
     Closed,
+}
+
+impl TransportError {
+    /// Classify this error for transient-retry vs. codec-downgrade vs. hard-failover handling.
+    pub fn fault_class(&self) -> TransportFaultClass {
+        classify_transport_error(self)
+    }
 }
 
 impl From<RpcError> for TransportError {
@@ -169,8 +182,8 @@ impl Default for TransportConfig {
             request_timeout: Duration::from_secs(5),
             handler_timeout: Duration::from_secs(30),
             redial_timeout: Duration::from_millis(500),
-            max_idle_timeout: Duration::from_millis(1200),
-            keep_alive_interval: Duration::from_millis(250),
+            max_idle_timeout: Duration::from_millis(5000),
+            keep_alive_interval: Duration::from_millis(1000),
             max_concurrent_streams: 256,
             enable_bbr: true,
             stream_receive_window_bytes: 8 * 1024 * 1024,
@@ -225,7 +238,7 @@ pub(super) fn tls_err(e: impl std::fmt::Display) -> TransportError {
     TransportError::Tls(e.to_string())
 }
 
-type IdleStreamPool = Arc<Mutex<Vec<(quinn::SendStream, quinn::RecvStream)>>>;
+type IdleStreamPool = Arc<Mutex<PriorityStreamPools>>;
 
 struct PeerLink {
     /// Dial address, known only for outbound connections (enables re-dial).
@@ -311,9 +324,29 @@ struct Shared {
     bytes_received: AtomicU64,
     reused_streams: AtomicU64,
     aswt_telemetry: AswtWireTelemetry,
+    path_tracker: Mutex<stats::PathStatsTracker>,
+    path_stats: Mutex<HashMap<PeerId, PeerPathSnapshot>>,
 }
 
 impl Shared {
+    fn sample_path_stats(&self) {
+        let conns: Vec<(PeerId, quinn::Connection)> = lock(&self.pool)
+            .iter()
+            .filter(|(_, link)| link.conn.close_reason().is_none())
+            .map(|(peer, link)| (peer.clone(), link.conn.clone()))
+            .collect();
+        let active_peers: Vec<PeerId> = conns.iter().map(|(p, _)| p.clone()).collect();
+        let mut tracker = lock(&self.path_tracker);
+        let mut next_map = HashMap::with_capacity(conns.len());
+        for (peer, conn) in conns {
+            let input = stats::PathStatsInput::from_quinn(&conn.stats());
+            let snap = tracker.record_sample(&peer, input);
+            next_map.insert(peer, snap);
+        }
+        tracker.retain_peers(&active_peers);
+        drop(tracker);
+        *lock(&self.path_stats) = next_map;
+    }
     fn record_aswt_outbound(&self, msg: &Message) {
         match msg {
             Message::ForwardRequest(r) => self.aswt_telemetry.record_outbound(&r.activations),
@@ -350,7 +383,7 @@ impl Shared {
             PeerLink {
                 addr,
                 conn: conn.clone(),
-                idle_streams: Arc::new(Mutex::new(Vec::new())),
+                idle_streams: Arc::new(Mutex::new(PriorityStreamPools::default())),
             },
         );
         drop(pool);
@@ -579,7 +612,10 @@ pub struct QuicTransport {
     shared: Arc<Shared>,
     client_cfg: quinn::ClientConfig,
     accept_task: Mutex<Option<JoinHandle<()>>>,
+    stats_task: Mutex<Option<JoinHandle<()>>>,
     blackhole: Arc<AtomicBool>,
+    packet_loss_pct: Arc<AtomicU8>,
+    mtu_cap: Arc<AtomicU16>,
 }
 
 impl QuicTransport {
@@ -627,9 +663,14 @@ impl QuicTransport {
         let inner: Arc<dyn quinn::AsyncUdpSocket> =
             runtime.wrap_udp_socket(udp).map_err(bind_err)?;
         let blackhole = Arc::new(AtomicBool::new(false));
+        let packet_loss_pct = Arc::new(AtomicU8::new(0));
+        let mtu_cap = Arc::new(AtomicU16::new(0));
         let socket = Arc::new(FaultySocket {
             inner,
             blackhole: blackhole.clone(),
+            packet_loss_pct: packet_loss_pct.clone(),
+            mtu_cap: mtu_cap.clone(),
+            rng: Mutex::new(0x9E37_79B9_7F4A_7C15),
         });
         let mut endpoint_cfg = quinn::EndpointConfig::default();
         if cfg.mtu_discovery_upper_bound >= 1200 {
@@ -657,6 +698,8 @@ impl QuicTransport {
             bytes_received: AtomicU64::new(0),
             reused_streams: AtomicU64::new(0),
             aswt_telemetry: AswtWireTelemetry::default(),
+            path_tracker: Mutex::new(stats::PathStatsTracker::default()),
+            path_stats: Mutex::new(HashMap::new()),
         });
 
         let accept_endpoint = endpoint.clone();
@@ -693,14 +736,35 @@ impl QuicTransport {
             }
         });
 
+        let stats_shared = shared.clone();
+        let stats_task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(500));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                stats_shared.sample_path_stats();
+            }
+        });
+
         Ok(Self {
             wan: WanSim::from_config(&shared.cfg),
             endpoint,
             shared,
             client_cfg: identity.client,
             accept_task: Mutex::new(Some(accept_task)),
+            stats_task: Mutex::new(Some(stats_task)),
             blackhole,
+            packet_loss_pct,
+            mtu_cap,
         })
+    }
+
+    /// Fault injection: configure deterministic outbound packet loss (`0..=100%`)
+    /// and an optional overlay MTU cap (`>= 1200`, or `0` to disable) for chaos tests.
+    pub fn set_fault_injection(&self, loss_pct: u8, mtu_cap: u16) {
+        self.packet_loss_pct
+            .store(loss_pct.min(100), Ordering::Relaxed);
+        self.mtu_cap.store(mtu_cap, Ordering::Relaxed);
     }
 
     /// Fault injection: make this endpoint go completely silent, as a crashed
@@ -875,6 +939,7 @@ impl QuicTransport {
         msg: &Message,
         timeout: Duration,
     ) -> TransportResult<Message> {
+        let stream_class = StreamClass::for_message(msg);
         let chunks = encode_frame_chunks(msg)?;
         let sent_len: usize = chunks.iter().map(Bytes::len).sum();
         let exchange = async {
@@ -882,11 +947,17 @@ impl QuicTransport {
                 tokio::time::sleep(wan.leg()).await;
             }
             // A pooled stream or connection can be superseded or closed between pooling and use;
-            // retry once only when Attempt::Retry proves no bytes could have been delivered.
-            let mut result = self.exchange_once(peer, &chunks, true).await;
-            if matches!(result, Err(Attempt::Retry(_))) {
-                debug!(peer = %short(peer), "retrying request on a fresh stream/connection");
-                result = self.exchange_once(peer, &chunks, false).await;
+            // retry on fresh stream/connection when Attempt::Retry proves no bytes were delivered.
+            let mut result = self.exchange_once(peer, &chunks, stream_class, true).await;
+            if let Err(Attempt::Retry(first_err)) = result {
+                debug!(peer = %short(peer), ?stream_class, "retrying request on a fresh stream/connection");
+                tokio::time::sleep(jittered_retry_delay(0, sent_len as u64)).await;
+                result = match self.exchange_once(peer, &chunks, stream_class, false).await {
+                    Err(Attempt::Fatal(TransportError::NoConnection(_))) => {
+                        Err(Attempt::Fatal(first_err))
+                    }
+                    other => other,
+                };
             }
             let body = result.map_err(Attempt::into_error)?;
             if let Some(wan) = &self.wan {
@@ -919,11 +990,12 @@ impl QuicTransport {
         &self,
         peer: &str,
         chunks: &[Bytes],
+        stream_class: StreamClass,
         allow_pooled_stream: bool,
     ) -> Result<Bytes, Attempt> {
         let (conn, stream_pool) = self.connection_for(peer).await.map_err(Attempt::Fatal)?;
         let pooled = if allow_pooled_stream {
-            lock(&stream_pool).pop()
+            lock(&stream_pool).pop(stream_class)
         } else {
             None
         };
@@ -935,6 +1007,7 @@ impl QuicTransport {
                     .open_bi()
                     .await
                     .map_err(|e| Attempt::Retry(io_err(e)))?;
+                let _ = s.set_priority(stream_class.priority());
                 (s, r, false)
             }
         };
@@ -952,6 +1025,9 @@ impl QuicTransport {
             Ok(None) => {
                 return Err(Attempt::Fatal(io_err("remote closed stream without reply")));
             }
+            Err(e) if was_reused && e.fault_class() == TransportFaultClass::TransientTransport => {
+                return Err(Attempt::Retry(e));
+            }
             Err(e) => return Err(Attempt::Fatal(e)),
         };
 
@@ -959,8 +1035,8 @@ impl QuicTransport {
             self.shared.reused_streams.fetch_add(1, Ordering::Relaxed);
         }
         let mut guard = lock(&stream_pool);
-        if guard.len() < MAX_POOLED_STREAMS_PER_PEER && conn.close_reason().is_none() {
-            guard.push((send, recv));
+        if conn.close_reason().is_none() {
+            guard.push(stream_class, send, recv);
         }
         Ok(body)
     }
@@ -1002,10 +1078,29 @@ impl QuicTransport {
         }
     }
 
+    /// Latest per-peer QUIC path telemetry snapshots (`quinn::Connection::stats()`).
+    /// Non-blocking: reads the latest 500ms background sampler snapshot.
+    pub fn peer_link_stats(&self) -> HashMap<PeerId, PeerPathSnapshot> {
+        lock(&self.shared.path_stats).clone()
+    }
+
+    /// Latest QUIC path telemetry snapshot for a single `peer`, if available.
+    pub fn peer_link_stat(&self, peer: &str) -> Option<PeerPathSnapshot> {
+        lock(&self.shared.path_stats).get(peer).copied()
+    }
+
+    /// Force an immediate path-stats sample across all live pooled connections.
+    pub fn refresh_peer_link_stats(&self) {
+        self.shared.sample_path_stats();
+    }
+
     /// Close every connection and stop accepting. Idempotent.
     pub async fn shutdown(&self) {
         self.endpoint.close(0u32.into(), b"shutdown");
         lock(&self.shared.pool).clear();
+        if let Some(task) = lock(&self.stats_task).take() {
+            task.abort();
+        }
         let task = lock(&self.accept_task).take();
         if let Some(task) = task {
             let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
@@ -1016,6 +1111,9 @@ impl QuicTransport {
 
 impl Drop for QuicTransport {
     fn drop(&mut self) {
+        if let Some(task) = lock(&self.stats_task).take() {
+            task.abort();
+        }
         self.endpoint.close(0u32.into(), b"dropped");
     }
 }

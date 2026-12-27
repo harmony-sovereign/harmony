@@ -89,7 +89,7 @@ fn defaults_match_documented_values() {
             c.quic_keep_alive_ms,
             c.session_ttl_secs
         ),
-        (5000, 1200, 250, 600)
+        (5000, 5000, 1000, 600)
     );
     assert_eq!(c.stage_timeout_secs, None);
 
@@ -1568,4 +1568,36 @@ fn test_vram_ram_offload_cli_flags_and_env_parsing() {
     assert_eq!(from_env.vram_budget_mb, Some(3500));
     assert_eq!(from_env.ram_offload_mb, 4096);
     assert_eq!(from_env.kv_vram_reserve_mb, Some(256));
+}
+
+#[test]
+fn mtu_profile_flag_and_env_resolve_overlay_safe_bounds() {
+    let _env = EnvGuard::acquire();
+    std::env::remove_var("HARMONY_MTU_PROFILE");
+    std::env::remove_var("HARMONY_MTU_UPPER_BOUND");
+
+    let wifi_cfg: Config = parse(&["--mtu-profile", "wifi", "contribute"])
+        .unwrap()
+        .into();
+    assert_eq!(wifi_cfg.mtu_profile, control_plane::MtuProfile::Wifi);
+    assert_eq!(wifi_cfg.mtu_upper_bound, 1360);
+
+    let vpn_cfg: Config = parse(&["--mtu-profile", "vpn-overlay", "contribute"])
+        .unwrap()
+        .into();
+    assert_eq!(vpn_cfg.mtu_profile, control_plane::MtuProfile::VpnOverlay);
+    assert_eq!(vpn_cfg.mtu_upper_bound, 1280);
+
+    std::env::set_var("HARMONY_MTU_PROFILE", "vpn-overlay");
+    let env_cfg: Config = parse(&["contribute"]).unwrap().into();
+    assert_eq!(env_cfg.mtu_profile, control_plane::MtuProfile::VpnOverlay);
+    assert_eq!(env_cfg.mtu_upper_bound, 1280);
+
+    // Explicit --mtu-upper-bound overrides --mtu-profile.
+    let explicit_cfg: Config = parse(&["--mtu-upper-bound", "1400", "contribute"])
+        .unwrap()
+        .into();
+    assert_eq!(explicit_cfg.mtu_upper_bound, 1400);
+    std::env::remove_var("HARMONY_MTU_PROFILE");
+    std::env::remove_var("HARMONY_MTU_UPPER_BOUND");
 }

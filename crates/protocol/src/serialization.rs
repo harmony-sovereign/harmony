@@ -42,6 +42,14 @@ fn codec_with_limit(max_len: usize) -> impl Options {
         .with_limit(max_len as u64)
 }
 
+fn codec_allowing_trailing_with_limit(max_len: usize) -> impl Options {
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_little_endian()
+        .allow_trailing_bytes()
+        .with_limit(max_len as u64)
+}
+
 fn codec() -> impl Options {
     codec_with_limit(MAX_FRAME_LEN)
 }
@@ -67,6 +75,24 @@ fn de_bin_ctrl_with_limit<T: DeserializeOwned>(
             ProtocolError::Serialization(msg)
         }
     })
+}
+
+fn de_bin_ctrl_tolerant_with_limit<T: DeserializeOwned>(
+    tag: MessageType,
+    payload: &[u8],
+    max_len: usize,
+) -> Result<T> {
+    match de_bin_ctrl_with_limit(tag, payload, max_len) {
+        Ok(val) => Ok(val),
+        Err(ProtocolError::Serialization(ref msg))
+            if msg.contains("Slice had bytes remaining after deserialization") =>
+        {
+            codec_allowing_trailing_with_limit(max_len)
+                .deserialize(payload)
+                .map_err(|e| ProtocolError::Serialization(e.to_string()))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn ser_into<T: Serialize>(buf: &mut BytesMut, value: &T) -> Result<()> {
@@ -155,7 +181,60 @@ struct ForwardResponseControlOwned {
 }
 
 #[derive(Serialize)]
+struct StageHopTelemetryV5<'a> {
+    peer_id: &'a crate::PeerId,
+    layer_range: LayerRange,
+    compute_micros: u64,
+    downstream_network_micros: u64,
+    outbound_wire_dtype: Option<WireDType>,
+    outbound_wire_bytes: u64,
+}
+
+#[derive(Deserialize)]
+struct StageHopTelemetryV5Owned {
+    peer_id: crate::PeerId,
+    layer_range: LayerRange,
+    compute_micros: u64,
+    downstream_network_micros: u64,
+    outbound_wire_dtype: Option<WireDType>,
+    outbound_wire_bytes: u64,
+}
+
+impl From<StageHopTelemetryV5Owned> for StageHopTelemetry {
+    fn from(v: StageHopTelemetryV5Owned) -> Self {
+        Self {
+            peer_id: v.peer_id,
+            layer_range: v.layer_range,
+            compute_micros: v.compute_micros,
+            downstream_network_micros: v.downstream_network_micros,
+            outbound_wire_dtype: v.outbound_wire_dtype,
+            outbound_wire_bytes: v.outbound_wire_bytes,
+            retransmits: 0,
+            loss_rate: 0.0,
+            effective_mtu: 0,
+            offload_h2d_ms: 0.0,
+            ram_offloaded_layers: 0,
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct ForwardResponseControlV5Ext<'a> {
+    session_id: SessionId,
+    sequence_offset: SequenceOffset,
+    layer_range: LayerRange,
+    compute_micros: u64,
+    verification: &'a Option<VerificationResult>,
+    early_exit: Option<EarlyExitDecision>,
+    stage_kv_stored_bytes: u64,
+    stage_kv_fp16_bytes: u64,
+    scale_factors: &'a Option<Vec<f32>>,
+    block_size: Option<u16>,
+    stage_telemetry: Vec<StageHopTelemetryV5<'a>>,
+}
+
+#[derive(Serialize)]
+struct ForwardResponseControlV5Ext2<'a> {
     session_id: SessionId,
     sequence_offset: SequenceOffset,
     layer_range: LayerRange,
@@ -184,6 +263,21 @@ struct ForwardResponseLegacyOwned {
 
 #[derive(Deserialize)]
 struct ForwardResponseControlV5ExtOwned {
+    session_id: SessionId,
+    sequence_offset: SequenceOffset,
+    layer_range: LayerRange,
+    compute_micros: u64,
+    verification: Option<VerificationResult>,
+    early_exit: Option<EarlyExitDecision>,
+    stage_kv_stored_bytes: u64,
+    stage_kv_fp16_bytes: u64,
+    scale_factors: Option<Vec<f32>>,
+    block_size: Option<u16>,
+    stage_telemetry: Vec<StageHopTelemetryV5Owned>,
+}
+
+#[derive(Deserialize)]
+struct ForwardResponseControlV5Ext2Owned {
     session_id: SessionId,
     sequence_offset: SequenceOffset,
     layer_range: LayerRange,
@@ -322,8 +416,14 @@ pub fn encode_frame_chunks(msg: &Message) -> Result<Vec<Bytes>> {
                     resp.session_id,
                     &resp.activations,
                 )?
-            } else {
-                let ctrl = ForwardResponseControlV5Ext {
+            } else if resp.stage_telemetry.iter().any(|s| {
+                s.retransmits != 0
+                    || s.loss_rate != 0.0
+                    || s.effective_mtu != 0
+                    || s.offload_h2d_ms != 0.0
+                    || s.ram_offloaded_layers != 0
+            }) {
+                let ctrl = ForwardResponseControlV5Ext2 {
                     session_id: resp.session_id,
                     sequence_offset: resp.sequence_offset,
                     layer_range: resp.layer_range,
@@ -335,6 +435,38 @@ pub fn encode_frame_chunks(msg: &Message) -> Result<Vec<Bytes>> {
                     scale_factors: &resp.activations.scale_factors,
                     block_size,
                     stage_telemetry: &resp.stage_telemetry,
+                };
+                encode_binary_activation_chunks(
+                    MessageType::ForwardResponseBin,
+                    &ctrl,
+                    resp.session_id,
+                    &resp.activations,
+                )?
+            } else {
+                let v5_hops: Vec<StageHopTelemetryV5<'_>> = resp
+                    .stage_telemetry
+                    .iter()
+                    .map(|s| StageHopTelemetryV5 {
+                        peer_id: &s.peer_id,
+                        layer_range: s.layer_range,
+                        compute_micros: s.compute_micros,
+                        downstream_network_micros: s.downstream_network_micros,
+                        outbound_wire_dtype: s.outbound_wire_dtype,
+                        outbound_wire_bytes: s.outbound_wire_bytes,
+                    })
+                    .collect();
+                let ctrl = ForwardResponseControlV5Ext {
+                    session_id: resp.session_id,
+                    sequence_offset: resp.sequence_offset,
+                    layer_range: resp.layer_range,
+                    compute_micros: resp.compute_micros,
+                    verification: &resp.verification,
+                    early_exit: resp.early_exit,
+                    stage_kv_stored_bytes: resp.stage_kv_stored_bytes,
+                    stage_kv_fp16_bytes: resp.stage_kv_fp16_bytes,
+                    scale_factors: &resp.activations.scale_factors,
+                    block_size,
+                    stage_telemetry: v5_hops,
                 };
                 encode_binary_activation_chunks(
                     MessageType::ForwardResponseBin,
@@ -550,7 +682,7 @@ pub fn decode_frame_body_bytes_with_limit(body: Bytes, max_len: usize) -> Result
     match kind {
         MessageType::ForwardRequestBin => {
             let (ctrl_end, hdr, data) = decode_binary_activation_parts(&body)?;
-            let ctrl: ForwardRequestControlOwned = de_bin_ctrl_with_limit(
+            let ctrl: ForwardRequestControlOwned = de_bin_ctrl_tolerant_with_limit(
                 MessageType::ForwardRequestBin,
                 &body[HEADER_BYTES + 4..ctrl_end],
                 effective_max,
@@ -597,7 +729,23 @@ pub fn decode_frame_body_bytes_with_limit(body: Bytes, max_len: usize) -> Result
                 scale_factors,
                 block_size,
                 stage_telemetry,
-            ) = if let Ok(ext) =
+            ) = if let Ok(ext2) =
+                de_with_limit::<ForwardResponseControlV5Ext2Owned>(ctrl_slice, effective_max)
+            {
+                (
+                    ext2.session_id,
+                    ext2.sequence_offset,
+                    ext2.layer_range,
+                    ext2.compute_micros,
+                    ext2.verification,
+                    ext2.early_exit,
+                    ext2.stage_kv_stored_bytes,
+                    ext2.stage_kv_fp16_bytes,
+                    ext2.scale_factors,
+                    ext2.block_size,
+                    ext2.stage_telemetry,
+                )
+            } else if let Ok(ext) =
                 de_with_limit::<ForwardResponseControlV5ExtOwned>(ctrl_slice, effective_max)
             {
                 (
@@ -611,7 +759,7 @@ pub fn decode_frame_body_bytes_with_limit(body: Bytes, max_len: usize) -> Result
                     ext.stage_kv_fp16_bytes,
                     ext.scale_factors,
                     ext.block_size,
-                    ext.stage_telemetry,
+                    ext.stage_telemetry.into_iter().map(Into::into).collect(),
                 )
             } else {
                 let legacy: ForwardResponseControlOwned = de_bin_ctrl_with_limit(
@@ -656,7 +804,7 @@ pub fn decode_frame_body_bytes_with_limit(body: Bytes, max_len: usize) -> Result
         }
         MessageType::VerifyBatchRequestBin => {
             let (ctrl_end, hdr, data) = decode_binary_activation_parts(&body)?;
-            let ctrl: VerifyBatchRequestControlOwned = de_bin_ctrl_with_limit(
+            let ctrl: VerifyBatchRequestControlOwned = de_bin_ctrl_tolerant_with_limit(
                 MessageType::VerifyBatchRequestBin,
                 &body[HEADER_BYTES + 4..ctrl_end],
                 effective_max,

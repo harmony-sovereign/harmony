@@ -26,6 +26,7 @@ pub struct Config {
     pub force_pipeline_stages: Option<u16>,
     pub udp_busy_poll_us: u32,
     pub mtu_upper_bound: u16,
+    pub mtu_profile: control_plane::MtuProfile,
     pub quic_timeout_ms: u32,
     pub stage_timeout_secs: Option<u64>,
     pub quic_idle_timeout_ms: u32,
@@ -280,10 +281,11 @@ impl Default for Config {
             force_pipeline_stages: None,
             udp_busy_poll_us: 50,
             mtu_upper_bound: 1452,
+            mtu_profile: control_plane::MtuProfile::Lan,
             quic_timeout_ms: 5000,
             stage_timeout_secs: None,
-            quic_idle_timeout_ms: 1200,
-            quic_keep_alive_ms: 250,
+            quic_idle_timeout_ms: 5000,
+            quic_keep_alive_ms: 1000,
             specu_draft_k: 5,
             specu_progressive: true,
             specu_max_lookahead: 8,
@@ -588,6 +590,26 @@ impl From<CliArgs> for Config {
                     .and_then(|v| v.trim().parse::<u32>().ok())
             })
             .unwrap_or(50);
+        let mtu_profile = a
+            .mtu_profile
+            .or_else(|| {
+                std::env::var("HARMONY_MTU_PROFILE")
+                    .ok()
+                    .and_then(|v| {
+                        let trimmed = v.trim();
+                        if trimmed.is_empty() {
+                            return None;
+                        }
+                        match trimmed.parse::<control_plane::MtuProfile>() {
+                            Ok(p) => Some(p),
+                            Err(err) => {
+                                warn!(error = %err, "ignoring invalid HARMONY_MTU_PROFILE; using default lan");
+                                None
+                            }
+                        }
+                    })
+            })
+            .unwrap_or_default();
         let mtu_upper_bound = a
             .mtu_upper_bound
             .or_else(|| {
@@ -603,21 +625,21 @@ impl From<CliArgs> for Config {
                             Ok(b) => {
                                 warn!(
                                     bound = b,
-                                    "ignoring invalid HARMONY_MTU_UPPER_BOUND (must be 0 or 1200..=65527); using default 1452"
+                                    "ignoring invalid HARMONY_MTU_UPPER_BOUND (must be 0 or 1200..=65527); using profile default"
                                 );
                                 None
                             }
                             Err(err) => {
                                 warn!(
                                     error = %err,
-                                    "ignoring unparseable HARMONY_MTU_UPPER_BOUND; using default 1452"
+                                    "ignoring unparseable HARMONY_MTU_UPPER_BOUND; using profile default"
                                 );
                                 None
                             }
                         }
                     })
             })
-            .unwrap_or(1452);
+            .unwrap_or_else(|| mtu_profile.mtu_upper_bound());
         let (api_key, api_key_was_placeholder) =
             sanitize_secret_option(a.api_key.or_else(|| std::env::var("HARMONY_API_KEY").ok()));
         if api_key_was_placeholder {
@@ -676,6 +698,7 @@ impl From<CliArgs> for Config {
             force_pipeline_stages,
             udp_busy_poll_us,
             mtu_upper_bound,
+            mtu_profile,
             quic_timeout_ms: a.quic_timeout_ms,
             stage_timeout_secs: a.stage_timeout_secs.or_else(|| {
                 std::env::var("HARMONY_STAGE_TIMEOUT_SECS")

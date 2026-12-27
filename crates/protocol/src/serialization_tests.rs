@@ -811,6 +811,11 @@ fn forward_response_bin_decodes_both_extended_stage_telemetry_and_legacy_v0_1_3_
         downstream_network_micros: 180,
         outbound_wire_dtype: Some(WireDType::Int8PerToken),
         outbound_wire_bytes: 1024,
+        retransmits: 0,
+        loss_rate: 0.0,
+        effective_mtu: 0,
+        offload_h2d_ms: 0.0,
+        ram_offloaded_layers: 0,
     };
     let hop1 = StageHopTelemetry {
         peer_id: "stage-1".into(),
@@ -819,6 +824,11 @@ fn forward_response_bin_decodes_both_extended_stage_telemetry_and_legacy_v0_1_3_
         downstream_network_micros: 0,
         outbound_wire_dtype: None,
         outbound_wire_bytes: 0,
+        retransmits: 0,
+        loss_rate: 0.0,
+        effective_mtu: 0,
+        offload_h2d_ms: 0.0,
+        ram_offloaded_layers: 0,
     };
     let extended = Message::ForwardResponse(ForwardResponse {
         session_id: SessionId(88),
@@ -1104,6 +1114,11 @@ fn aswt_int8_and_fp16_prefill_23_tokens_and_single_token_decode_round_trip() {
                     downstream_network_micros: 0,
                     outbound_wire_dtype: Some(wire_dtype),
                     outbound_wire_bytes: 512,
+                    retransmits: 3,
+                    loss_rate: 0.025,
+                    effective_mtu: 1360,
+                    offload_h2d_ms: 1.75,
+                    ram_offloaded_layers: 4,
                 }],
             });
             let resp_chunks = encode_frame_chunks(&fwd_resp).unwrap();
@@ -1188,4 +1203,107 @@ fn legacy_forward_response_tag17_decodes_without_stage_telemetry_and_trailing_by
             && msg.contains("peer binary"),
         "expected clear diagnostic for trailing bytes, got: {msg}"
     );
+}
+
+#[test]
+fn forward_request_bin_and_verify_batch_request_bin_tolerate_trailing_v5_extension_bytes() {
+    let raw_f16 = TensorPayload::from_f16(vec![1, 1, 2], &[1.0, -2.0]);
+    let hdr = ActivationHeader::from_payload(SessionId(42), &raw_f16).unwrap();
+
+    // ForwardRequestBin with trailing extension bytes appended to ForwardRequestControl.
+    let mut fwd_ctrl = codec()
+        .serialize(&ForwardRequestControl {
+            session_id: SessionId(42),
+            sequence_offset: SequenceOffset(7),
+            layer_range: LayerRange { start: 0, end: 8 },
+            remaining_hops: &[],
+            verify_draft_tokens: &None,
+            discard_output: false,
+            repetition_penalty: 1.0,
+            penalty_tokens: &[],
+            draft_id: None,
+            draft_probs: &[],
+            adapter_id: &None,
+            early_exit_threshold: 1.0,
+            grammar: &None,
+            prompt_token_len: 7,
+            wire_dtype: None,
+            scale_factors: &None,
+            block_size: None,
+        })
+        .unwrap();
+    // Simulate a newer v5 peer appending an optional trailing field.
+    fwd_ctrl.extend_from_slice(&[0x01, 0x2A, 0x00, 0x00, 0x00]);
+
+    let mut fwd_body = bytes::BytesMut::new();
+    fwd_body.put_u8(WIRE_VERSION);
+    fwd_body.put_u8(MessageType::ForwardRequestBin as u8);
+    fwd_body.put_u32_le(fwd_ctrl.len() as u32);
+    fwd_body.extend_from_slice(&fwd_ctrl);
+    hdr.encode_into(&mut fwd_body);
+    fwd_body.extend_from_slice(&raw_f16.data);
+
+    let decoded_fwd = decode_frame_body_bytes(fwd_body.freeze())
+        .expect("ForwardRequestBin must tolerate trailing v5 extension bytes");
+    match decoded_fwd {
+        Message::ForwardRequest(req) => {
+            assert_eq!(req.session_id, SessionId(42));
+            assert_eq!(req.sequence_offset, SequenceOffset(7));
+            assert_eq!(req.prompt_token_len, 7);
+            assert_eq!(req.activations.data, raw_f16.data);
+        }
+        other => panic!("expected ForwardRequest, got {other:?}"),
+    }
+
+    // VerifyBatchRequestBin with trailing extension bytes appended to VerifyBatchRequestControl.
+    let batch = SpeculativeBatch {
+        tokens: vec![11, 22],
+        session_id: SessionId(42),
+        sequence_offset: 7,
+    };
+    let mut verify_ctrl = codec()
+        .serialize(&VerifyBatchRequestControl {
+            batch: &batch,
+            repetition_penalty: 1.0,
+            penalty_tokens: &[],
+            adapter_id: &None,
+            grammar: &None,
+            prompt_token_len: 7,
+            scale_factors: &None,
+            block_size: None,
+        })
+        .unwrap();
+    verify_ctrl.extend_from_slice(&[0x01, 0x7F]);
+
+    let mut verify_body = bytes::BytesMut::new();
+    verify_body.put_u8(WIRE_VERSION);
+    verify_body.put_u8(MessageType::VerifyBatchRequestBin as u8);
+    verify_body.put_u32_le(verify_ctrl.len() as u32);
+    verify_body.extend_from_slice(&verify_ctrl);
+    hdr.encode_into(&mut verify_body);
+    verify_body.extend_from_slice(&raw_f16.data);
+
+    let decoded_verify = decode_frame_body_bytes(verify_body.freeze())
+        .expect("VerifyBatchRequestBin must tolerate trailing v5 extension bytes");
+    match decoded_verify {
+        Message::VerifyBatchRequest(req) => {
+            assert_eq!(req.batch, batch);
+            assert_eq!(req.prompt_token_len, 7);
+            assert_eq!(req.activations.data, raw_f16.data);
+        }
+        other => panic!("expected VerifyBatchRequest, got {other:?}"),
+    }
+
+    // Truncated control slice must still fail cleanly with Serialization error.
+    let mut truncated = bytes::BytesMut::new();
+    truncated.put_u8(WIRE_VERSION);
+    truncated.put_u8(MessageType::ForwardRequestBin as u8);
+    truncated.put_u32_le(4);
+    truncated.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+    hdr.encode_into(&mut truncated);
+    truncated.extend_from_slice(&raw_f16.data);
+    assert!(matches!(
+        decode_frame_body_bytes(truncated.freeze()),
+        Err(ProtocolError::Serialization(_))
+    ));
 }

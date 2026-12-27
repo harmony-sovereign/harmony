@@ -513,3 +513,51 @@ def test_edge_cases_and_error_paths(
     # main() with no action flags returns 1
     assert main([]) == 1
     _ = capsys.readouterr()
+
+
+def test_ab_wire_quant_and_retransmits_reporting(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from scripts.verify_harmony_parser import format_ab_wire_quant_comparison
+
+    parsed = parse_sse_capture(
+        [
+            _sse_chunk(
+                "ok",
+                usage={"completion_tokens": 16},
+                swarm_telemetry={
+                    "cache_hit": "none",
+                    "ttft_ms": 120.0,
+                    "compute_latency_ms": 80.0,
+                    "network_latency_ms": 12.0,
+                    "wire_quant": "aswt-int8",
+                    "wire_bytes": 4096,
+                    "stage_hops": 2,
+                    "cross_host_hops": 0,
+                    "retransmits": 3,
+                },
+            ),
+            "data: [DONE]",
+        ],
+        headers="X-Harmony-Cache: MISS",
+        header_ttfb_s=0.05,
+        first_delta_s=0.12,
+        total_s=0.45,
+    )
+    assert parsed["retransmits"] == 3
+
+    records = [
+        {"prompt": 1, "run": 1, "mode": "cold", "wire_quant": "fp16", "result": {**parsed, "wire_quant": "fp16", "wire_bytes": 8192, "retransmits": 5}},
+        {"prompt": 1, "run": 2, "mode": "cold", "wire_quant": "aswt-int8", "result": parsed},
+    ]
+    ab_md = format_ab_wire_quant_comparison(records)
+    assert "fp16" in ab_md
+    assert "aswt-int8" in ab_md
+    assert "p50 TTFT" in ab_md
+    assert "Retransmits" in ab_md
+
+    results_file = tmp_path / "results.jsonl"
+    results_file.write_text("\n".join(json.dumps(r) for r in records), encoding="utf-8")
+    rc = main(["--summarize", "--ab-wire-quant", "--results-file", str(results_file)])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "A/B Wire Quantization Summary" in out
+

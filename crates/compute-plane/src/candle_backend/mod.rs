@@ -661,6 +661,11 @@ impl InferenceEngine for CandleSliceBackend {
         lock(&self.inner).kv_memory_stats()
     }
 
+    fn offload_telemetry_snapshot(&self) -> (u16, f32) {
+        let t = lock(&self.inner).offload_telemetry;
+        (t.ram_offloaded_layers, t.last_step_h2d_ms)
+    }
+
     fn prefers_lan_fp16(&self) -> bool {
         self.cfg.hidden_size > 256
     }

@@ -1179,6 +1179,11 @@ async fn execute_swarm_generation_on_target(
                 protocol::ComputeClass::Cpu => "cpu".to_string(),
             },
             host_ip: s.host_ip.clone(),
+            retransmits: s.retransmits,
+            loss_rate: s.loss_rate,
+            effective_mtu: s.effective_mtu,
+            offload_h2d_ms: s.offload_h2d_ms,
+            ram_offloaded_layers: s.ram_offloaded_layers,
         })
         .collect();
 

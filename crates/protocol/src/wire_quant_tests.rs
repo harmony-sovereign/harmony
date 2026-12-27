@@ -248,3 +248,119 @@ fn negotiate_hop_wire_dtype_auto_keeps_fp16_on_same_host_and_selects_int8_on_lan
         }
     );
 }
+
+#[test]
+fn wire_codec_negotiator_separates_prefer_mode_from_force_dtype() {
+    let modern = cap_with_wire(1, true);
+    let legacy = cap_with_wire(0, true);
+    let modern_caps = PeerWireCapabilities::from_capability(Some(&modern), Some(2.0), false);
+    let loopback_caps = PeerWireCapabilities::from_capability(Some(&modern), Some(0.2), true);
+    let legacy_caps = PeerWireCapabilities::from_capability(Some(&legacy), Some(2.0), false);
+
+    // Gateway PreferMode(Fp16) does NOT override a worker's local_mode = Int8.
+    assert_eq!(
+        WireCodecNegotiator::resolve_hop(
+            WireQuantDirective::PreferMode(WireQuantMode::Fp16),
+            WireQuantMode::Int8,
+            &modern_caps,
+            0.0,
+        ),
+        WireDType::Int8PerToken
+    );
+
+    // InheritPeerPolicy defers to local_mode.
+    assert_eq!(
+        WireCodecNegotiator::resolve_hop(
+            WireQuantDirective::InheritPeerPolicy,
+            WireQuantMode::Int8,
+            &modern_caps,
+            0.0,
+        ),
+        WireDType::Int8PerToken
+    );
+    assert_eq!(
+        WireCodecNegotiator::resolve_hop(
+            WireQuantDirective::InheritPeerPolicy,
+            WireQuantMode::Fp16,
+            &modern_caps,
+            0.0,
+        ),
+        WireDType::F16
+    );
+
+    // ForceDType(--wire-dtype) overrides local_mode unconditionally for F16/F32/Bf16.
+    assert_eq!(
+        WireCodecNegotiator::resolve_hop(
+            WireQuantDirective::ForceDType(WireDType::F16),
+            WireQuantMode::Int8,
+            &modern_caps,
+            0.0,
+        ),
+        WireDType::F16
+    );
+    assert_eq!(
+        WireCodecNegotiator::resolve_hop(
+            WireQuantDirective::ForceDType(WireDType::Int8PerToken),
+            WireQuantMode::Fp16,
+            &modern_caps,
+            0.0,
+        ),
+        WireDType::Int8PerToken
+    );
+
+    // Legacy peer without ASWT v1 falls back to F16 even when Int8 is desired.
+    assert_eq!(
+        WireCodecNegotiator::resolve_hop(
+            WireQuantDirective::InheritPeerPolicy,
+            WireQuantMode::Int8,
+            &legacy_caps,
+            0.0,
+        ),
+        WireDType::F16
+    );
+
+    // Auto on sub-1ms loopback stays F16 when loss_rate is 0, but promotes to Int8 on packet loss.
+    assert_eq!(
+        WireCodecNegotiator::resolve_hop(
+            WireQuantDirective::InheritPeerPolicy,
+            WireQuantMode::Auto,
+            &loopback_caps,
+            0.0,
+        ),
+        WireDType::F16
+    );
+    assert_eq!(
+        WireCodecNegotiator::resolve_hop(
+            WireQuantDirective::InheritPeerPolicy,
+            WireQuantMode::Auto,
+            &loopback_caps,
+            0.05,
+        ),
+        WireDType::Int8PerToken
+    );
+}
+
+#[test]
+fn peer_wire_capabilities_none_defaults_to_modern_aswt() {
+    let caps = PeerWireCapabilities::from_capability(None, Some(1.5), false);
+    assert_eq!(caps.activation_wire_version, ACTIVATION_WIRE_VERSION);
+    assert!(caps.quantization_capable);
+    assert_eq!(
+        WireCodecNegotiator::resolve_hop(
+            WireQuantDirective::PreferMode(WireQuantMode::Int8),
+            WireQuantMode::Fp16,
+            &caps,
+            0.0,
+        ),
+        WireDType::F16
+    );
+    assert_eq!(
+        WireCodecNegotiator::resolve_hop(
+            WireQuantDirective::InheritPeerPolicy,
+            WireQuantMode::Int8,
+            &caps,
+            0.0,
+        ),
+        WireDType::Int8PerToken
+    );
+}

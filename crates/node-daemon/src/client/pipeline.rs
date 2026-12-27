@@ -52,7 +52,8 @@ pub(super) fn resolve_single_stage_timeout(
 }
 
 /// Choose prefill chunk size dynamically: `64` tokens for `>= 256`-token prompts when any real stage
-/// runs on CPU (so large RAG contexts never stall a single hop), and `128..=256` when GPU-backed.
+/// runs on CPU (so large RAG contexts never stall a single hop), `64` tokens on Wi-Fi/VPN overlays
+/// or `aswt-int8` bursts (`>= 128`-token prompts) for MTU-friendly framing, and `128..=256` otherwise.
 pub(super) fn effective_prefill_chunk(
     cfg: &ClientConfig,
     route: &[PeerCapability],
@@ -64,10 +65,36 @@ pub(super) fn effective_prefill_chunk(
     let has_cpu_candle_stage = route.first().is_some_and(|s| s.token_input)
         && route.iter().any(|s| s.available_vram_mb == 0);
     if has_cpu_candle_stage && prompt_len >= 256 {
-        CPU_PREFILL_CHUNK_TOKENS
-    } else {
-        cfg.prefill_chunk.clamp(128, 256)
+        return CPU_PREFILL_CHUNK_TOKENS;
     }
+    let wifi_or_int8 = cfg.mtu_profile != control_plane::MtuProfile::Lan
+        || cfg.wire_quant_mode == protocol::WireQuantMode::Int8;
+    if wifi_or_int8 && prompt_len >= 128 {
+        return CPU_PREFILL_CHUNK_TOKENS;
+    }
+    cfg.prefill_chunk.clamp(128, 256)
+}
+
+fn classify_anyhow_fault(err: &anyhow::Error) -> control_plane::TransportFaultClass {
+    for cause in err.chain() {
+        if let Some(te) = cause.downcast_ref::<control_plane::TransportError>() {
+            return te.fault_class();
+        }
+    }
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    if msg.contains("layer_mismatch") || msg.contains("layermismatch") {
+        return control_plane::TransportFaultClass::HardStageFailure;
+    }
+    if msg.contains("unsupported wire")
+        || msg.contains("codec")
+        || msg.contains("slice had bytes remaining")
+    {
+        return control_plane::TransportFaultClass::CodecMismatch;
+    }
+    if msg.contains("timed out") || msg.contains("stream i/o") || msg.contains("reset") {
+        return control_plane::TransportFaultClass::TransientTransport;
+    }
+    control_plane::TransportFaultClass::HardStageFailure
 }
 
 fn next_recovery_session_id(previous: SessionId) -> SessionId {
@@ -358,6 +385,11 @@ impl SwarmClient {
                     } else {
                         resp.activations.wire_bytes() as u64
                     },
+                    retransmits: 0,
+                    loss_rate: 0.0,
+                    effective_mtu: 0,
+                    offload_h2d_ms: 0.0,
+                    ram_offloaded_layers: 0,
                 });
             }
             if let Some(decision) = resp.early_exit {
@@ -1045,12 +1077,45 @@ impl SwarmClient {
             run,
         };
 
+        let mut transient_retries = 0usize;
+        let mut codec_downgraded = false;
         loop {
             match self.step(&mut st, target_tokens, drafter, on_commit).await {
                 Ok(true) => break,
-                Ok(false) => {}
+                Ok(false) => {
+                    transient_retries = 0;
+                }
                 Err(StepError::Fatal(e)) => return Err(e),
-                Err(StepError::Stage(e)) => self.recover(&mut st, e).await?,
+                Err(StepError::Stage(e)) => match classify_anyhow_fault(&e) {
+                    control_plane::TransportFaultClass::TransientTransport
+                        if transient_retries < control_plane::TRANSIENT_RETRY_BACKOFFS_MS.len() =>
+                    {
+                        let delay =
+                            control_plane::jittered_retry_delay(transient_retries, st.session.0);
+                        transient_retries += 1;
+                        warn!(
+                            attempt = transient_retries,
+                            delay_ms = delay.as_millis() as u64,
+                            session = st.session.0,
+                            cause = %format!("{e:#}"),
+                            "transient transport fault; retrying same hop while preserving session and KV cache"
+                        );
+                        tokio::time::sleep(delay).await;
+                    }
+                    control_plane::TransportFaultClass::CodecMismatch if !codec_downgraded => {
+                        codec_downgraded = true;
+                        self.net.transport().record_aswt_fp16_fallback();
+                        warn!(
+                            session = st.session.0,
+                            cause = %format!("{e:#}"),
+                            "wire codec mismatch detected; downgrading peer hop to fp16 without KV eviction"
+                        );
+                    }
+                    _ => {
+                        transient_retries = 0;
+                        self.recover(&mut st, e).await?;
+                    }
+                },
             }
         }
         if st.run.report.audits > 0 {

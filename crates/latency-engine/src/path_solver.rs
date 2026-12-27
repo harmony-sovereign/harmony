@@ -86,6 +86,16 @@ pub struct CandidateStageNode {
     pub available_ram_mb: u32,
     /// Relative hardware compute throughput score (`1.0` baseline).
     pub compute_score: f32,
+    /// Live QUIC path packet-loss rate (`0.0..=1.0`).
+    pub loss_rate: f32,
+    /// Live QUIC path retransmit ratio (`0.0..=1.0`).
+    pub retransmit_rate: f32,
+    /// Live QUIC path effective MTU (`0` = unknown).
+    pub effective_mtu: u16,
+    /// Number of layers staged in system RAM on this node (`0` = all VRAM).
+    pub ram_offloaded_layers: u16,
+    /// Predicted per-step H2D DMA transfer penalty (ms) for RAM-offloaded layers.
+    pub predicted_h2d_ms_per_step: f32,
 }
 
 impl CandidateStageNode {
@@ -194,8 +204,16 @@ fn inter_stage_hop_cost_ms(
 }
 
 fn estimated_stage_compute_ms(node: &CandidateStageNode) -> f64 {
+    let h2d_penalty_ms =
+        if node.predicted_h2d_ms_per_step.is_finite() && node.predicted_h2d_ms_per_step > 0.0 {
+            f64::from(node.predicted_h2d_ms_per_step)
+        } else if node.ram_offloaded_layers > 0 {
+            1.5 * f64::from(node.ram_offloaded_layers)
+        } else {
+            0.0
+        };
     if node.rolling_tok_per_sec > 0.1 && node.rolling_tok_per_sec.is_finite() {
-        return 1000.0 / f64::from(node.rolling_tok_per_sec);
+        return (1000.0 / f64::from(node.rolling_tok_per_sec)) + h2d_penalty_ms;
     }
     let layers = f64::from(node.layer_range.layer_count().max(1));
     let score = if node.compute_score > 0.0 && node.compute_score.is_finite() {
@@ -207,7 +225,7 @@ fn estimated_stage_compute_ms(node: &CandidateStageNode) -> f64 {
         ComputeClass::Gpu => 0.6,
         ComputeClass::Cpu => 8.5,
     };
-    (layers * per_layer_ms) / score
+    ((layers * per_layer_ms) / score) + h2d_penalty_ms
 }
 
 fn stage_node_cost_ms(node: &CandidateStageNode, is_first: bool, is_last: bool) -> f64 {
@@ -227,6 +245,11 @@ fn stage_node_cost_ms(node: &CandidateStageNode, is_first: bool, is_last: bool) 
     let base_compute_ms = estimated_stage_compute_ms(node);
     let jitter_penalty = 1.5 * node.jitter_ms.max(0.0);
     let load_penalty = 2.5 * f64::from(node.active_sessions);
+    let link_penalty = crate::link_quality::link_penalty_ms(
+        node.loss_rate,
+        node.retransmit_rate,
+        node.effective_mtu,
+    );
     // Approximate serialization time for a compressed activation frame (~64 KB)
     let bw_mbps = if node.bandwidth_mbps > 0.0 {
         node.bandwidth_mbps
@@ -234,7 +257,7 @@ fn stage_node_cost_ms(node: &CandidateStageNode, is_first: bool, is_last: bool) 
         100.0
     };
     let tx_ms = (0.512 / bw_mbps) * 1000.0 * 0.05;
-    queue_and_leg + base_compute_ms + jitter_penalty + load_penalty + tx_ms
+    queue_and_leg + base_compute_ms + jitter_penalty + load_penalty + link_penalty + tx_ms
 }
 
 /// Solve the globally minimum-latency contiguous pipeline covering `[0, total_layers)`

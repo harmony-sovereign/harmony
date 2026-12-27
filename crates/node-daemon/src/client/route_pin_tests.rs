@@ -65,6 +65,11 @@ fn make_peer_info(
         available_vram_mb: vram_mb,
         available_ram_mb: 16384,
         compute_score: if vram_mb > 0 { 4.0 } else { 1.0 },
+        loss_rate: 0.0,
+        retransmit_rate: 0.0,
+        effective_mtu: 1452,
+        ram_offloaded_layers: 0,
+        predicted_h2d_ms_per_step: 0.0,
     };
     (info, cand)
 }
@@ -122,7 +127,17 @@ fn pinned_route_resists_sub_hysteresis_rtt_jitter_across_gossip_refreshes() {
     let cands = vec![c_a0, c_b0, c_1];
     let challenger =
         solve_min_latency_pipeline_with_policy(&cands, 28, PathSolverPolicy::default()).unwrap();
-    let selected = cache.select_or_keep(&challenger, &infos, &cands, 28);
+    // Within 10s dwell, even a 29ms RTT jump on healthy gpu-a0 does not flap the pinned route;
+    // once dwell (>= 10s) elapses, the route switches cleanly to gpu-b0.
+    let kept_during_dwell = cache.select_or_keep(&challenger, &infos, &cands, 28);
+    assert_eq!(kept_during_dwell[0].peer_id.as_str(), "gpu-a0");
+    let selected = cache.select_or_keep_at(
+        &challenger,
+        &infos,
+        &cands,
+        28,
+        std::time::Instant::now() + std::time::Duration::from_secs(11),
+    );
     assert_eq!(selected[0].peer_id.as_str(), "gpu-b0");
 }
 
@@ -242,6 +257,7 @@ fn pinned_route_switches_on_queue_overload_and_honors_allow_cpu_policy() {
         latency_hysteresis_ms: 100.0,
         overload_queue_threshold: 2,
         spillover: SpilloverPolicy::GpuPreferred,
+        ..RoutePinPolicy::default()
     });
 
     let (i_a0, c_a0) = make_peer_info("gpu-a0", 0, 12, "192.168.0.10:9000", 6144, 1.0, 0, 80.0);
@@ -280,6 +296,7 @@ fn pinned_route_switches_on_queue_overload_and_honors_allow_cpu_policy() {
         latency_hysteresis_ms: 50.0,
         overload_queue_threshold: 2,
         spillover: SpilloverPolicy::AllowCpuHotPath,
+        ..RoutePinPolicy::default()
     });
     let (i_g0, c_g0) = make_peer_info("gpu-0", 0, 12, "192.168.0.10:9000", 6144, 1.0, 0, 80.0);
     let (i_cpu, c_cpu) = make_peer_info("cpu-0", 12, 28, "192.168.0.10:9001", 0, 1.0, 0, 80.0);
@@ -382,4 +399,78 @@ fn should_keep_pinned_handles_empty_missing_candidate_gpu_only_and_uncovered_edg
     let unresolved = cache.select_or_keep(&challenger, &[], &[], 28);
     assert!(unresolved.is_empty());
     assert!(cache.pinned_route().is_none());
+}
+
+#[test]
+fn pinned_route_enforces_anti_flap_dwell_and_cooldown_on_wifi_jitter() {
+    use std::time::{Duration, Instant};
+
+    let policy = RoutePinPolicy {
+        latency_hysteresis_ms: 5.0,
+        min_dwell: Duration::from_secs(10),
+        switch_cooldown: Duration::from_secs(12),
+        ..RoutePinPolicy::default()
+    };
+    let mut cache = PinnedRouteCache::new(policy);
+    let t0 = Instant::now();
+
+    let (i_a0, c_a0) = make_peer_info("gpu-a0", 0, 12, "192.168.0.10:9000", 6144, 1.0, 0, 80.0);
+    let (i_b0, c_b0) = make_peer_info("gpu-b0", 0, 12, "192.168.0.10:9001", 6144, 2.0, 0, 80.0);
+    let (i_1, c_1) = make_peer_info("gpu-1", 12, 28, "192.168.0.10:9002", 8192, 1.0, 0, 80.0);
+    let infos = vec![i_a0, i_b0, i_1];
+    let cands = vec![c_a0, c_b0, c_1];
+    let initial =
+        solve_min_latency_pipeline_with_policy(&cands, 28, PathSolverPolicy::default()).unwrap();
+    let p0 = cache.select_or_keep_at(&initial, &infos, &cands, 28, t0);
+    assert_eq!(p0[0].peer_id.as_str(), "gpu-a0");
+
+    // Transient Wi-Fi spike on gpu-a0 at t0 + 3s (< 10s dwell): must stay pinned to gpu-a0.
+    let (i_a0_sp, c_a0_sp) =
+        make_peer_info("gpu-a0", 0, 12, "192.168.0.10:9000", 6144, 40.0, 0, 80.0);
+    let (i_b0_ok, c_b0_ok) =
+        make_peer_info("gpu-b0", 0, 12, "192.168.0.10:9001", 6144, 1.0, 0, 80.0);
+    let (i_1_ok, c_1_ok) = make_peer_info("gpu-1", 12, 28, "192.168.0.10:9002", 8192, 1.0, 0, 80.0);
+    let infos_sp = vec![i_a0_sp, i_b0_ok, i_1_ok];
+    let cands_sp = vec![c_a0_sp, c_b0_ok, c_1_ok];
+    let chal =
+        solve_min_latency_pipeline_with_policy(&cands_sp, 28, PathSolverPolicy::default()).unwrap();
+    let p1 = cache.select_or_keep_at(&chal, &infos_sp, &cands_sp, 28, t0 + Duration::from_secs(3));
+    assert_eq!(p1[0].peer_id.as_str(), "gpu-a0");
+
+    // At t0 + 11s (>= 10s dwell): switches to gpu-b0 and arms 12s switch_cooldown.
+    let p2 = cache.select_or_keep_at(
+        &chal,
+        &infos_sp,
+        &cands_sp,
+        28,
+        t0 + Duration::from_secs(11),
+    );
+    assert_eq!(p2[0].peer_id.as_str(), "gpu-b0");
+
+    // At t0 + 21s (10s since switch, < 12s cooldown): even if gpu-b0 spikes to 20ms, cooldown holds gpu-b0.
+    let (i_b0_sp, c_b0_sp) =
+        make_peer_info("gpu-b0", 0, 12, "192.168.0.10:9001", 6144, 20.0, 0, 80.0);
+    let infos_rec = vec![infos[0].clone(), i_b0_sp, infos[2].clone()];
+    let cands_rec = vec![cands[0].clone(), c_b0_sp, cands[2].clone()];
+    let rec_chal =
+        solve_min_latency_pipeline_with_policy(&cands_rec, 28, PathSolverPolicy::default())
+            .unwrap();
+    let p3 = cache.select_or_keep_at(
+        &rec_chal,
+        &infos_rec,
+        &cands_rec,
+        28,
+        t0 + Duration::from_secs(21),
+    );
+    assert_eq!(p3[0].peer_id.as_str(), "gpu-b0");
+
+    // At t0 + 24s (>= 12s cooldown): switches back to faster gpu-a0.
+    let p4 = cache.select_or_keep_at(
+        &rec_chal,
+        &infos_rec,
+        &cands_rec,
+        28,
+        t0 + Duration::from_secs(24),
+    );
+    assert_eq!(p4[0].peer_id.as_str(), "gpu-a0");
 }
