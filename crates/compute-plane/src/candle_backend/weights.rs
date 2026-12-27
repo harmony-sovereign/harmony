@@ -635,6 +635,14 @@ impl SafetensorsWeights {
             .saturating_mul(u64::try_from(cfg.head_dim).unwrap_or(u64::MAX))
             .saturating_mul(2);
 
+        let moe_layers = crate::moe::geometry::extract_hf_moe_geometries(
+            cfg,
+            self.entries
+                .iter()
+                .map(|(n, e)| (n.as_str(), e.end.saturating_sub(e.start))),
+        )
+        .unwrap_or_default();
+
         crate::loader::ModelMemoryProfile {
             format: crate::loader::ModelArtifactFormat::SafetensorsSharded,
             per_layer_weight_bytes: per_layer_bytes,
@@ -643,6 +651,7 @@ impl SafetensorsWeights {
             kv_bytes_per_token_per_layer,
             quantization_tag: format!("{dominant_dtype:?}"),
             per_layer_weight_bytes_exact: Vec::new(),
+            moe_layers,
         }
     }
 }

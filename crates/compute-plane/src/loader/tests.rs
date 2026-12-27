@@ -288,6 +288,7 @@ async fn split_shard_gguf_discovery_loads_and_computes_accurate_7b_profile() {
         kv_bytes_per_token_per_layer: 2 * 4 * 128 * 2,
         quantization_tag: "Q4_K".to_string(),
         per_layer_weight_bytes_exact: Vec::new(),
+        moe_layers: Vec::new(),
     };
     let stage0_mb = profile_7b_q4.estimated_slice_mb(0, 14, 28, 2048);
     let stage1_mb = profile_7b_q4.estimated_slice_mb(14, 28, 28, 2048);

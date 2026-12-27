@@ -26,6 +26,7 @@ pub mod kv_quant;
 pub mod llama_backend;
 pub mod loader;
 pub mod lora;
+pub mod moe;
 pub mod offload;
 pub mod path_safety;
 pub mod prompt_lookup;
@@ -59,6 +60,10 @@ pub use loader::{
     ModelMemoryProfile, QuantizedWeightBackend, SafeGgufHeaderParser, SafetensorsModelLoader,
 };
 pub use lora::{LoraAdapterRegistry, LoraLinearDelta, LoraTarget};
+pub use moe::{
+    classify_tensor_role, compute_role_aware_moe_plan, extract_gguf_moe_geometries,
+    extract_hf_moe_geometries, LayerExpertSplit, MoeError, RoleAwareMoePlan,
+};
 pub use path_safety::{
     is_sha256_hex, is_valid_gguf_filename, is_valid_safetensors_filename, load_sha256sums_from_dir,
     parse_sha256sums_manifest, sha256_bytes_hex, sha256_file_hex,

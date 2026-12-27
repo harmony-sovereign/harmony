@@ -13,6 +13,7 @@ fn profile_q4_7b() -> ModelMemoryProfile {
         kv_bytes_per_token_per_layer: 128 * 1024,
         quantization_tag: "Q4_K_M".to_string(),
         per_layer_weight_bytes_exact: Vec::new(),
+        moe_layers: Vec::new(),
     }
 }
 

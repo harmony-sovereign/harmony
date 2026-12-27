@@ -43,11 +43,24 @@ pub struct CandleConfig {
     /// Rotate adjacent pairs (llama.cpp's permuted Llama GGUF) instead of
     /// the two halves (HuggingFace layout).
     pub rope_interleaved: bool,
+    /// Total routed experts per MoE layer (`0` for dense models).
+    pub num_experts: u16,
+    /// Active routed experts selected per token (`0` for dense models).
+    pub num_experts_per_tok: u16,
+    /// Optional per-expert intermediate FFN size (`None` when dense or equal to `intermediate_size`).
+    pub moe_intermediate_size: Option<usize>,
+    /// Number of always-active shared experts per MoE layer (`0` when absent).
+    pub num_shared_experts: u16,
     /// Optional RoPE scaling policy (`linear`, `llama3`, `yarn`).
     rope_scaling: Option<RopeScaling>,
 }
 
 impl CandleConfig {
+    /// Returns `true` iff this model configuration declares MoE routed experts.
+    pub fn is_moe(&self) -> bool {
+        self.num_experts > 0
+    }
+
     /// A deterministic miniature model: real dimensions, tiny sizes. The
     /// vocabulary matches the byte-level tokenizer (260 ids).
     pub fn tiny() -> Self {
@@ -64,6 +77,10 @@ impl CandleConfig {
             max_positions: 2048,
             attn_bias: false,
             rope_interleaved: false,
+            num_experts: 0,
+            num_experts_per_tok: 0,
+            moe_intermediate_size: None,
+            num_shared_experts: 0,
             rope_scaling: None,
         }
     }
@@ -219,9 +236,19 @@ impl CandleConfig {
         let v: serde_json::Value = serde_json::from_str(text)
             .map_err(|e| CandleError::Config(format!("config.json is not valid JSON: {e}")))?;
         let model_type = v["model_type"].as_str().unwrap_or("llama");
-        if !matches!(model_type, "llama" | "mistral" | "qwen2") {
+        if !matches!(
+            model_type,
+            "llama"
+                | "mistral"
+                | "qwen2"
+                | "qwen2_moe"
+                | "qwen3_moe"
+                | "mixtral"
+                | "deepseek_v2"
+                | "deepseek_v3"
+        ) {
             return Err(CandleError::Config(format!(
-                "unsupported non-decoder architecture/model_type '{model_type}' (llama, mistral and qwen2 are supported)"
+                "unsupported non-decoder architecture/model_type '{model_type}' (llama, mistral, qwen2 and MoE variants are supported)"
             )));
         }
         let uint = |key: &str| -> CResult<usize> {
@@ -252,8 +279,25 @@ impl CandleConfig {
             max_positions: v["max_position_embeddings"].as_u64().unwrap_or(4096) as usize,
             attn_bias: v["attention_bias"]
                 .as_bool()
-                .unwrap_or(model_type == "qwen2"),
+                .unwrap_or(matches!(model_type, "qwen2" | "qwen2_moe" | "qwen3_moe")),
             rope_interleaved: false,
+            num_experts: v["num_local_experts"]
+                .as_u64()
+                .or_else(|| v["num_experts"].as_u64())
+                .or_else(|| v["n_routed_experts"].as_u64())
+                .and_then(|n| u16::try_from(n).ok())
+                .unwrap_or(0),
+            num_experts_per_tok: v["num_experts_per_tok"]
+                .as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .unwrap_or(0),
+            moe_intermediate_size: v["moe_intermediate_size"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok()),
+            num_shared_experts: v["n_shared_experts"]
+                .as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .unwrap_or(0),
             rope_scaling,
         };
         cfg.validate()?;
@@ -268,9 +312,12 @@ impl CandleConfig {
             .and_then(|v| v.to_string().ok())
             .ok_or_else(|| CandleError::Config("GGUF has no general.architecture".into()))?
             .clone();
-        if !matches!(arch.as_str(), "llama" | "qwen2") {
+        if !matches!(
+            arch.as_str(),
+            "llama" | "qwen2" | "qwen2moe" | "qwen3moe" | "deepseek2"
+        ) {
             return Err(CandleError::Config(format!(
-                "unsupported GGUF architecture '{arch}' (llama and qwen2 are supported)"
+                "unsupported GGUF architecture '{arch}' (llama, qwen2 and MoE variants are supported)"
             )));
         }
         let get = |key: &str| md.get(&format!("{arch}.{key}"));
@@ -305,6 +352,21 @@ impl CandleConfig {
             attn_bias: content.tensor_infos.contains_key("blk.0.attn_q.bias"),
             // llama.cpp permutes Llama q/k weights for interleaved RoPE; Qwen2 is not permuted.
             rope_interleaved: arch == "llama",
+            num_experts: get("expert_count")
+                .and_then(|v| v.to_u32().ok())
+                .and_then(|n| u16::try_from(n).ok())
+                .unwrap_or(0),
+            num_experts_per_tok: get("expert_used_count")
+                .and_then(|v| v.to_u32().ok())
+                .and_then(|n| u16::try_from(n).ok())
+                .unwrap_or(0),
+            moe_intermediate_size: get("expert_feed_forward_length")
+                .and_then(|v| v.to_u32().ok())
+                .map(|n| n as usize),
+            num_shared_experts: get("expert_shared_count")
+                .and_then(|v| v.to_u32().ok())
+                .and_then(|n| u16::try_from(n).ok())
+                .unwrap_or(0),
             rope_scaling: Self::parse_gguf_rope_scaling(content, &arch)?,
         };
         cfg.validate()?;

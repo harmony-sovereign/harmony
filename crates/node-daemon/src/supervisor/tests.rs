@@ -755,6 +755,7 @@ fn auto_multi_gpu_partition_does_not_fail_on_default_8_max_slice_layers_when_not
         inferred_total_layers: Some(28),
         stage0_overhead_mb: 446,
         standalone_or_full_model_fit: true,
+        ..Default::default()
     })
     .expect("default max_slice_layers=8 must not block 28-layer 2-GPU partition");
 
@@ -804,6 +805,7 @@ fn build_child_command_spec_forwards_wire_quant_aswt_int8_and_allowed_peers_file
         inferred_total_layers: Some(28),
         stage0_overhead_mb: 0,
         standalone_or_full_model_fit: true,
+        ..Default::default()
     })
     .unwrap();
 
@@ -885,6 +887,7 @@ fn qwen_1_5b_28_layers_partitions_across_gtx_1660_6gb_and_gtx_1070_8gb_into_0_12
         inferred_total_layers: Some(28),
         stage0_overhead_mb: 0,
         standalone_or_full_model_fit: true,
+        ..Default::default()
     })
     .expect("28-layer Qwen2.5-Coder-1.5B must auto-partition across 2 GPUs");
 
@@ -918,6 +921,7 @@ fn partitioner_handles_full_model_overflow_fallback_and_vram_errors() {
         inferred_total_layers: Some(80),
         stage0_overhead_mb: 446,
         standalone_or_full_model_fit: true,
+        ..Default::default()
     })
     .expect("overflow in auto mode should fall back to swarm assignment");
     assert_eq!(overflow.len(), 2);
@@ -1121,6 +1125,7 @@ fn qwen_1_5b_28_layers_with_higher_gpu0_free_ratio_partitions_into_0_13_and_13_2
         inferred_total_layers: Some(28),
         stage0_overhead_mb: 0,
         standalone_or_full_model_fit: true,
+        ..Default::default()
     })
     .expect("28-layer model must auto-partition cleanly");
 
@@ -1152,6 +1157,7 @@ fn partitioner_uses_exact_per_layer_weight_bytes_when_provided() {
             inferred_total_layers: Some(28),
             stage0_overhead_mb: 0,
             standalone_or_full_model_fit: true,
+            ..Default::default()
         },
         &exact_bytes,
     )
@@ -1162,4 +1168,81 @@ fn partitioner_uses_exact_per_layer_weight_bytes_when_provided() {
     assert_eq!(r0.start, 0);
     assert_eq!(r0.end, r1.start);
     assert_eq!(r1.end, 28);
+}
+
+#[test]
+fn partitioner_role_aware_pins_hot_trunks_across_n_gpus() {
+    use super::gpu_discovery::DiscoveredGpu;
+    use super::partitioner::{plan_multi_gpu_slices_with_footprint, MultiGpuPartitionInput};
+    use protocol::moe::MoeSplitMode;
+    use protocol::LayerRange;
+
+    let make_gpu = |idx: usize, vram_free_mb: u32| DiscoveredGpu {
+        pci_ordinal: idx,
+        nvidia_smi_index: idx,
+        pci_bus_id: format!("0000:{idx:02x}:00.0"),
+        uuid: format!("gpu-uuid-{idx}"),
+        name: format!("MockGPU-{idx}"),
+        vram_total_mb: vram_free_mb + 512,
+        vram_free_mb,
+        compute_cap: 86,
+    };
+
+    for n_gpus in [1usize, 2, 4, 10] {
+        let gpus: Vec<DiscoveredGpu> = (0..n_gpus).map(|i| make_gpu(i, 4096)).collect();
+        let total_layers = 20u16;
+        // Full MoE layers are 2000 MiB each (would NOT fit in N*4096 for N=1,2),
+        // while hot trunks are only 64 MiB each (easily fit across all N GPUs!).
+        let full_bytes = vec![2000 * 1024 * 1024u64; usize::from(total_layers)];
+        let hot_trunk_bytes = vec![64 * 1024 * 1024u64; usize::from(total_layers)];
+
+        let assignments = plan_multi_gpu_slices_with_footprint(
+            &MultiGpuPartitionInput {
+                gpus: gpus.clone(),
+                headroom_mb: 512,
+                requested_range: Some(LayerRange {
+                    start: 0,
+                    end: total_layers,
+                }),
+                layer_mem_mb: Some(64),
+                max_slice_layers: None,
+                inferred_total_layers: Some(total_layers),
+                stage0_overhead_mb: 0,
+                standalone_or_full_model_fit: true,
+                moe_split_mode: MoeSplitMode::RoleAware,
+                hot_trunk_layer_bytes: hot_trunk_bytes.clone(),
+            },
+            &full_bytes,
+        )
+        .unwrap();
+
+        let total_assigned: u16 = assignments
+            .iter()
+            .filter_map(|a| a.assigned_layers.map(|r| r.layer_count()))
+            .sum();
+        assert_eq!(total_assigned, total_layers);
+
+        // In Layer mode on N=1, 20*2000 MiB > 3584 MiB -> typed error.
+        if n_gpus == 1 {
+            assert!(plan_multi_gpu_slices_with_footprint(
+                &MultiGpuPartitionInput {
+                    gpus,
+                    headroom_mb: 512,
+                    requested_range: Some(LayerRange {
+                        start: 0,
+                        end: total_layers,
+                    }),
+                    layer_mem_mb: Some(2000),
+                    max_slice_layers: None,
+                    inferred_total_layers: Some(total_layers),
+                    stage0_overhead_mb: 0,
+                    standalone_or_full_model_fit: true,
+                    moe_split_mode: MoeSplitMode::Layer,
+                    hot_trunk_layer_bytes: hot_trunk_bytes,
+                },
+                &full_bytes,
+            )
+            .is_err());
+        }
+    }
 }

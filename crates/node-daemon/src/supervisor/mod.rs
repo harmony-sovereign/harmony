@@ -85,6 +85,7 @@ pub async fn maybe_run_multi_gpu_supervisor(config: &Config) -> Result<bool> {
             inferred_total_layers: geometry.total_layers,
             stage0_overhead_mb: geometry.stage0_overhead_mb,
             standalone_or_full_model_fit: geometry.total_layers.is_some(),
+            ..Default::default()
         },
         &geometry.per_layer_weight_bytes_exact,
     )?;

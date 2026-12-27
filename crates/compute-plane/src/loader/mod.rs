@@ -43,9 +43,55 @@ pub struct ModelMemoryProfile {
     pub quantization_tag: String,
     /// Exact per-layer weight byte totals for mixed-precision models (indexed by layer `0..n_layers`).
     pub per_layer_weight_bytes_exact: Vec<u64>,
+    /// Per-layer MoE role breakdown (`empty` when dense or unprobed).
+    pub moe_layers: Vec<protocol::moe::MoeLayerGeometry>,
 }
 
 impl ModelMemoryProfile {
+    /// Returns `true` iff at least one layer has `num_experts > 0`.
+    pub fn is_moe(&self) -> bool {
+        self.moe_layers.iter().any(|g| g.is_moe_layer())
+    }
+
+    /// Borrow MoE geometry for `layer_idx` when present.
+    pub fn moe_layer(&self, layer_idx: u16) -> Option<&protocol::moe::MoeLayerGeometry> {
+        self.moe_layers.get(usize::from(layer_idx))
+    }
+
+    /// Exact always-active hot-trunk bytes across `[start, end)`
+    /// (equals `exact_slice_weight_bytes` for dense models).
+    pub fn hot_trunk_slice_bytes(&self, start: u16, end: u16) -> u64 {
+        if !self.is_moe() {
+            return self.exact_slice_weight_bytes(start, end);
+        }
+        let mut sum = 0u64;
+        for idx in start..end {
+            let bytes = self
+                .moe_layer(idx)
+                .map(|g| g.hot_trunk_bytes)
+                .unwrap_or_else(|| {
+                    self.exact_layer_weight_bytes(idx)
+                        .unwrap_or(self.per_layer_weight_bytes)
+                });
+            sum = sum.saturating_add(bytes);
+        }
+        sum
+    }
+
+    /// Exact routed-expert bytes across `[start, end)` (`0` for dense models).
+    pub fn cold_routed_experts_slice_bytes(&self, start: u16, end: u16) -> u64 {
+        if !self.is_moe() {
+            return 0;
+        }
+        let mut sum = 0u64;
+        for idx in start..end {
+            let bytes = self
+                .moe_layer(idx)
+                .map_or(0, |g| g.routed_experts_total_bytes);
+            sum = sum.saturating_add(bytes);
+        }
+        sum
+    }
     /// Exact weight bytes for `layer_idx` when mixed-precision per-layer metadata is available.
     pub fn exact_layer_weight_bytes(&self, layer_idx: u16) -> Option<u64> {
         self.per_layer_weight_bytes_exact
@@ -125,6 +171,7 @@ impl ModelMemoryProfile {
             kv_bytes_per_token_per_layer,
             quantization_tag: "F16".to_string(),
             per_layer_weight_bytes_exact: Vec::new(),
+            moe_layers: Vec::new(),
         }
     }
 
@@ -158,6 +205,7 @@ impl ModelMemoryProfile {
             kv_bytes_per_token_per_layer,
             quantization_tag: format!("{dtype:?}"),
             per_layer_weight_bytes_exact: Vec::new(),
+            moe_layers: Vec::new(),
         }
     }
 }

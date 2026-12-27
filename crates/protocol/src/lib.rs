@@ -12,6 +12,7 @@ pub mod codec;
 pub mod error;
 pub mod kv_cache;
 pub mod messages;
+pub mod moe;
 pub mod serialization;
 pub mod traits;
 pub mod turboquant;
@@ -29,6 +30,10 @@ pub use kv_cache::{
     KvCacheConfig, KvCacheDType, KV_Q4_0_BLOCK_BYTES, KV_Q8_0_BLOCK_BYTES, KV_QUANT_BLOCK_SIZE,
 };
 pub use messages::*;
+pub use moe::{
+    CpuRepackMode, ExpertLayerStats, MoeConfigError, MoeLayerGeometry, MoeSplitMode, TensorRole,
+    MAX_EXPERTS_PER_LAYER, MAX_TOP_K_EXPERTS,
+};
 pub use traits::*;
 pub use turboquant::*;
 pub use types::*;

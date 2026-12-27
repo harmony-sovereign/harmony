@@ -240,8 +240,10 @@ impl GgufShardedWeights {
         let mut stage0_embedding_bytes = 0u64;
         let mut tail_head_bytes = 0u64;
 
+        let mut all_tensors = Vec::new();
         for shard in &self.shards {
             for t in &shard.header.tensors {
+                all_tensors.push(t.clone());
                 if let Some(layer_idx) = parse_blk_layer_index(&t.name) {
                     let entry = layer_totals.entry(layer_idx).or_insert(0);
                     *entry = entry.saturating_add(t.byte_len);
@@ -288,6 +290,9 @@ impl GgufShardedWeights {
             .saturating_mul(u64::try_from(cfg.head_dim).unwrap_or(u64::MAX))
             .saturating_mul(2);
 
+        let moe_layers = crate::moe::geometry::extract_gguf_moe_geometries(cfg, &all_tensors)
+            .unwrap_or_default();
+
         ModelMemoryProfile {
             format: self.format,
             per_layer_weight_bytes: per_layer_bytes,
@@ -296,6 +301,7 @@ impl GgufShardedWeights {
             kv_bytes_per_token_per_layer,
             quantization_tag: quant_tag,
             per_layer_weight_bytes_exact,
+            moe_layers,
         }
     }
 

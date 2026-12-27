@@ -1,0 +1,39 @@
+//! Role-aware Hybrid Mixture-of-Experts (MoE) engine (`M7`).
+//!
+//! Provides architecture-agnostic tensor role classification, byte-accurate MoE layer geometry,
+//! and role-aware VRAM/RAM partitioning (`M7.1`), with subsequent submodules for roofline
+//! branch splitting (`M7.2`), deterministic canonical merging (`M7.3`), activation tracking
+//! (`M7.4`), and quantized CPU kernels (`M7.5`).
+
+pub mod geometry;
+pub mod plan;
+
+#[cfg(test)]
+mod geometry_plan_tests;
+
+pub use geometry::{classify_tensor_role, extract_gguf_moe_geometries, extract_hf_moe_geometries};
+pub use plan::{compute_role_aware_moe_plan, LayerExpertSplit, RoleAwareMoePlan};
+
+/// Unified error type for the Hybrid MoE engine.
+#[derive(Debug, thiserror::Error)]
+pub enum MoeError {
+    /// MoE configuration or geometry validation failure.
+    #[error("MoE config error: {0}")]
+    Config(#[from] protocol::moe::MoeConfigError),
+    /// VRAM/RAM budget or placement constraint failure.
+    #[error("MoE memory budget error: {0}")]
+    Budget(String),
+    /// Untrusted router logits/indices validation failure.
+    #[error("invalid router output at layer {layer_idx}, token {token_idx}: {reason}")]
+    InvalidRouting {
+        layer_idx: u16,
+        token_idx: usize,
+        reason: String,
+    },
+    /// MoE execution or kernel failure.
+    #[error("MoE execution error: {0}")]
+    Execution(String),
+    /// Underlying Candle tensor error.
+    #[error("candle tensor error: {0}")]
+    Candle(#[from] candle_core::Error),
+}

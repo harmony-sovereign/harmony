@@ -6,6 +6,7 @@ use latency_engine::{
     DeviceProfile, DeviceTier, HaldaPlacementPlanner, ModelLayerFootprint, PlacementConfig,
     PlacementError,
 };
+use protocol::moe::MoeSplitMode;
 use protocol::{LayerRange, SpilloverPolicy};
 use std::collections::HashMap;
 
@@ -26,6 +27,10 @@ pub struct MultiGpuPartitionInput {
     /// When true and `inferred_total_layers` fits within aggregate GPU VRAM,
     /// partition `[0, total_layers)` deterministically across local GPUs.
     pub standalone_or_full_model_fit: bool,
+    /// MoE split policy (`Auto`/`RoleAware` pins hot trunks across all `N` GPUs first).
+    pub moe_split_mode: MoeSplitMode,
+    /// Optional per-layer always-active hot-trunk bytes (`RoleAware` MoE partitioning).
+    pub hot_trunk_layer_bytes: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -116,10 +121,16 @@ pub fn plan_multi_gpu_slices_with_footprint(
     let total_layers = range.end - range.start;
     let mib: u64 = 1024 * 1024;
     let default_layer_bytes = u64::from(input.layer_mem_mb.unwrap_or(1).max(1)) * mib;
-    let slice_exact_weights: Vec<u64> = if !exact_layer_weight_bytes.is_empty() {
+    let active_footprint =
+        if input.moe_split_mode != MoeSplitMode::Layer && !input.hot_trunk_layer_bytes.is_empty() {
+            &input.hot_trunk_layer_bytes[..]
+        } else {
+            exact_layer_weight_bytes
+        };
+    let slice_exact_weights: Vec<u64> = if !active_footprint.is_empty() {
         (range.start..range.end)
             .map(|idx| {
-                exact_layer_weight_bytes
+                active_footprint
                     .get(usize::from(idx))
                     .copied()
                     .unwrap_or(default_layer_bytes)
