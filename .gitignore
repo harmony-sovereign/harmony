@@ -18,6 +18,7 @@
 *.lance/
 /.lancedb/
 /data/
+/vendor-crates/
 
 # --- Secrets & local configuration -------------------------------------
 .env

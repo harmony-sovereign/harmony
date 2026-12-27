@@ -1,0 +1,9 @@
+# Air-gapped / offline vendoring (populated via `cargo vendor --locked vendor-crates`
+# for `cargo --config .cargo/config.offline.toml build --release --locked --offline`).
+# Kept separate from `.cargo/config.toml` so fresh clones, CI, and Windows builds
+# work without requiring an untracked `vendor-crates/` directory on disk.
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor-crates"

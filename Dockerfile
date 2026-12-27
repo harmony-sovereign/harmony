@@ -24,9 +24,9 @@ COPY . .
 RUN --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target \
     set -eux; \
     if [ -n "$FEATURES" ]; then \
-      cargo build --release --locked --offline --bin harmony --features "$FEATURES"; \
+      cargo --config .cargo/config.offline.toml build --release --locked --offline --bin harmony --features "$FEATURES"; \
     else \
-      cargo build --release --locked --offline --bin harmony; \
+      cargo --config .cargo/config.offline.toml build --release --locked --offline --bin harmony; \
     fi; \
     cp /src/target/release/harmony /usr/local/bin/harmony
 
