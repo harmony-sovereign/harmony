@@ -522,6 +522,39 @@ impl SafetensorsWeights {
     }
 }
 
+/// Select the target tensor [`DType`] for a loaded Safetensors weight.
+///
+/// - On CPU/Metal: always converts to `DType::F32`.
+/// - On CUDA:
+///   - `DType::F16` is supported across all supported SM targets (`sm_61+`).
+///   - `DType::BF16` is only kept natively when `ptx_min_cc` is `Some(cc)` with `cc >= 80`
+///     (meaning `candle-kernels` PTX includes `#if __CUDA_ARCH__ >= 800` kernels such as
+///     `ucopy_bf16` and `copy2d_bf16`). When `ptx_min_cc` is `< 80` (e.g., multi-arch
+///     `sm_61,75,86,89` builds where PTX is compiled at `compute_61`, or `sm_75` Turing
+///     builds), `DType::BF16` is converted to `DType::F16` so VRAM stays 2 bytes/param
+///     without invoking missing `bf16` PTX symbols.
+///   - All other dtypes are converted to `DType::F32`.
+pub(crate) fn target_safetensors_dtype(
+    entry_dtype: DType,
+    is_cuda: bool,
+    ptx_min_cc: Option<u32>,
+) -> DType {
+    if !is_cuda {
+        return DType::F32;
+    }
+    match entry_dtype {
+        DType::F16 => DType::F16,
+        DType::BF16 => {
+            if ptx_min_cc.is_some_and(|cc| cc >= 80) {
+                DType::BF16
+            } else {
+                DType::F16
+            }
+        }
+        _ => DType::F32,
+    }
+}
+
 impl WeightSource for SafetensorsWeights {
     fn layout(&self) -> Layout {
         Layout::Hf
@@ -548,10 +581,15 @@ impl WeightSource for SafetensorsWeights {
             .ok_or_else(|| CandleError::Weights("missing shard mmap".into()))?;
         let slice = &map[entry.start as usize..entry.end as usize];
         let tensor = Tensor::from_raw_buffer(slice, entry.dtype, &entry.shape, device)?;
-        if device.is_cuda() && matches!(entry.dtype, DType::F16 | DType::BF16) {
+        let target_dtype = target_safetensors_dtype(
+            entry.dtype,
+            device.is_cuda(),
+            crate::cuda_arch::HARMONY_CUDA_MIN_CC,
+        );
+        if target_dtype == entry.dtype {
             Ok(tensor)
         } else {
-            Ok(tensor.to_dtype(DType::F32)?)
+            Ok(tensor.to_dtype(target_dtype)?)
         }
     }
 

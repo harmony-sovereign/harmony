@@ -1154,3 +1154,51 @@ fn candle_config_estimated_fp16_layer_mb_matches_qwen2_5_1_5b_geometry() {
         "expected ~446 MB Stage-0 embedding reserve, got {stage0_extra_mb}"
     );
 }
+
+#[test]
+fn target_safetensors_dtype_avoids_bf16_when_ptx_min_cc_below_ampere() {
+    use candle_core::DType;
+
+    // CPU / non-CUDA always normalizes to F32.
+    assert_eq!(
+        weights::target_safetensors_dtype(DType::BF16, false, Some(86)),
+        DType::F32
+    );
+    assert_eq!(
+        weights::target_safetensors_dtype(DType::F16, false, None),
+        DType::F32
+    );
+    assert_eq!(
+        weights::target_safetensors_dtype(DType::F32, false, None),
+        DType::F32
+    );
+
+    // CUDA multi-arch (min_cc = 61) or Turing (min_cc = 75) or unknown (None):
+    // F16 stays F16, BF16 converts to F16 (avoiding missing ucopy_bf16 PTX symbol).
+    for min_cc in [None, Some(61), Some(75)] {
+        assert_eq!(
+            weights::target_safetensors_dtype(DType::F16, true, min_cc),
+            DType::F16
+        );
+        assert_eq!(
+            weights::target_safetensors_dtype(DType::BF16, true, min_cc),
+            DType::F16
+        );
+        assert_eq!(
+            weights::target_safetensors_dtype(DType::F32, true, min_cc),
+            DType::F32
+        );
+    }
+
+    // CUDA Ampere+ (min_cc >= 80): BF16 PTX kernels are compiled and BF16 stays native.
+    for min_cc in [Some(80), Some(86), Some(89)] {
+        assert_eq!(
+            weights::target_safetensors_dtype(DType::BF16, true, min_cc),
+            DType::BF16
+        );
+        assert_eq!(
+            weights::target_safetensors_dtype(DType::F16, true, min_cc),
+            DType::F16
+        );
+    }
+}
