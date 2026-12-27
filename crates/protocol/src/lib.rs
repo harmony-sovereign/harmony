@@ -10,6 +10,7 @@
 pub mod activation;
 pub mod codec;
 pub mod error;
+pub mod kv_cache;
 pub mod messages;
 pub mod serialization;
 pub mod traits;
@@ -24,6 +25,9 @@ pub use activation::{
 };
 pub use codec::{ActivationCodec, CodecError, Fp16Codec, Int8PerTokenCodec};
 pub use error::{ProtocolError, Result};
+pub use kv_cache::{
+    KvCacheConfig, KvCacheDType, KV_Q4_0_BLOCK_BYTES, KV_Q8_0_BLOCK_BYTES, KV_QUANT_BLOCK_SIZE,
+};
 pub use messages::*;
 pub use traits::*;
 pub use turboquant::*;

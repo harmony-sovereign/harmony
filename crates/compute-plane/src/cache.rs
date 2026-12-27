@@ -25,6 +25,18 @@ struct PrefixBlockEntry {
     byte_size: usize,
 }
 
+impl Drop for PrefixBlockEntry {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for (k, v) in &mut self.layers {
+            k.norms_f16.zeroize();
+            k.qjl_scales_u8.zeroize();
+            v.norms_f16.zeroize();
+            v.qjl_scales_u8.zeroize();
+        }
+    }
+}
+
 /// Content-addressed rolling-hash Prefix KV Cache storing `16`- or `32`-token
 /// K/V blocks in compressed [`TurboQuantBatch`] format with byte-bounded LRU eviction.
 pub struct PrefixKvCache {

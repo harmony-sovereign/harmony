@@ -855,6 +855,7 @@ dependencies = [
  "tokenizers 0.21.4",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

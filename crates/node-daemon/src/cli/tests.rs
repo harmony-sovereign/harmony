@@ -1647,3 +1647,33 @@ fn cli_honors_harmony_airgap_alias_no_mmap_and_redacts_secrets_in_debug() {
     assert!(!dbg.contains("super-secret-cluster-key"), "{dbg}");
     assert!(dbg.contains("[REDACTED]"), "{dbg}");
 }
+
+#[test]
+fn cli_resolves_independent_kv_cache_dtypes_from_flags_and_env() {
+    let _env = EnvGuard::acquire();
+    std::env::remove_var("HARMONY_KV_CACHE_TYPE");
+    std::env::remove_var("HARMONY_KV_CACHE_TYPE_K");
+    std::env::remove_var("HARMONY_KV_CACHE_TYPE_V");
+
+    // 1. Default is F16/F16.
+    let def: Config = parse(&["serve"]).unwrap().into();
+    assert_eq!(def.cache_type_k, protocol::KvCacheDType::F16);
+    assert_eq!(def.cache_type_v, protocol::KvCacheDType::F16);
+
+    // 2. Shared HARMONY_KV_CACHE_TYPE sets both; HARMONY_KV_CACHE_TYPE_V overrides V.
+    std::env::set_var("HARMONY_KV_CACHE_TYPE", "q8_0");
+    std::env::set_var("HARMONY_KV_CACHE_TYPE_V", "q4_0");
+    let env_cfg: Config = parse(&["serve"]).unwrap().into();
+    assert_eq!(env_cfg.cache_type_k, protocol::KvCacheDType::Q8_0);
+    assert_eq!(env_cfg.cache_type_v, protocol::KvCacheDType::Q4_0);
+
+    // 3. Explicit CLI flags override env vars.
+    let cli_cfg: Config = parse(&["--cache-type-k", "q4_0", "--cache-type-v", "f16", "serve"])
+        .unwrap()
+        .into();
+    std::env::remove_var("HARMONY_KV_CACHE_TYPE");
+    std::env::remove_var("HARMONY_KV_CACHE_TYPE_K");
+    std::env::remove_var("HARMONY_KV_CACHE_TYPE_V");
+    assert_eq!(cli_cfg.cache_type_k, protocol::KvCacheDType::Q4_0);
+    assert_eq!(cli_cfg.cache_type_v, protocol::KvCacheDType::F16);
+}

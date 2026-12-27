@@ -37,5 +37,6 @@ ed25519-dalek.workspace = true
 bytes.workspace = true
 half.workspace = true
 bytemuck.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]

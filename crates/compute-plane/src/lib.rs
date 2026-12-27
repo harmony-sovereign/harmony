@@ -20,6 +20,8 @@ pub mod early_exit;
 pub mod engine;
 pub mod grammar;
 mod grammar_pda;
+pub mod kv_pool;
+pub mod kv_quant;
 #[cfg(feature = "llama-cpp")]
 pub mod llama_backend;
 pub mod loader;

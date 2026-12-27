@@ -11,6 +11,7 @@ use super::{
 };
 use crate::cache::PrefixKvCache;
 use crate::early_exit::{EarlyExitGate, SoftmaxMarginEarlyExitGate};
+use crate::kv_pool::KvCachePool;
 use crate::lora::LoraAdapterRegistry;
 use crate::offload::{
     compute_layer_offload_plan, LayerOffloadPlan, OffloadBufferPool, OffloadTelemetry,
@@ -25,8 +26,8 @@ use bytes::Bytes;
 use candle_core::{Device, Tensor};
 use candle_nn::ops::rms_norm;
 use protocol::{
-    AdapterDescriptor, DataType, EarlyExitDecision, KvMemoryStats, KvQuantMode, KvSessionSnapshot,
-    LayerRange, TensorPayload, WireDType,
+    AdapterDescriptor, DataType, EarlyExitDecision, KvCacheConfig, KvMemoryStats, KvQuantMode,
+    KvSessionSnapshot, LayerRange, TensorPayload, WireDType,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -39,6 +40,7 @@ pub(super) const DRAFT_SESSION: u64 = u64::MAX;
 enum SessionLayerKv {
     Dense(Tensor, Tensor),
     TurboQuant(Box<(TurboQuantBatch, TurboQuantBatch)>),
+    PoolBacked,
 }
 
 fn tensor_kv_to_tq(
@@ -119,6 +121,10 @@ pub(super) struct Inner {
     pub(super) kv_quant_mode: KvQuantMode,
     pub(super) ram_constrained_auto: bool,
     tq_codec: TurboQuantCodec,
+    pub(super) kv_cache_config: KvCacheConfig,
+    pub(super) kv_pool: Option<KvCachePool>,
+    scratch_k: Vec<f32>,
+    scratch_v: Vec<f32>,
     source: Arc<dyn WeightSource>,
     slice: Option<Slice>,
     range: Option<LayerRange>,
@@ -161,6 +167,10 @@ impl Inner {
             kv_quant_mode: KvQuantMode::Auto,
             ram_constrained_auto: false,
             tq_codec: TurboQuantCodec::default(),
+            kv_cache_config: KvCacheConfig::default(),
+            kv_pool: None,
+            scratch_k: Vec::new(),
+            scratch_v: Vec::new(),
             source,
             slice: None,
             range: None,
@@ -207,6 +217,7 @@ impl Inner {
                 SessionLayerKv::TurboQuant(kv) => {
                     total = total.saturating_add((kv.0.wire_bytes() + kv.1.wire_bytes()) as u64);
                 }
+                SessionLayerKv::PoolBacked => {}
             }
         }
         total
@@ -251,6 +262,9 @@ impl Inner {
                 None => tq_layers.push(None),
                 Some(SessionLayerKv::TurboQuant(kv)) => {
                     tq_layers.push(Some(SessionLayerKv::TurboQuant(kv)));
+                }
+                Some(SessionLayerKv::PoolBacked) => {
+                    return;
                 }
                 Some(SessionLayerKv::Dense(k, v)) => {
                     let (k_nb, v_nb) = if let Some(slice) = self.slice.as_ref() {
@@ -391,6 +405,10 @@ impl Inner {
                 self.cfg.n_layers
             )));
         }
+        let slice_layer_count = usize::from(end - start);
+        self.kv_cache_config
+            .validate_geometry(slice_layer_count, self.cfg.n_kv_heads, self.cfg.head_dim)
+            .map_err(|e| engine_err(e.to_string()))?;
         let mut loaded = Vec::new();
         let profile = self.source.memory_profile(&self.cfg);
         let kv_window = self.max_context_len.min(2048);
@@ -474,6 +492,30 @@ impl Inner {
         // The old slice's caches mean nothing for the new layers.
         self.sessions.clear();
         self.spilled_sessions.clear();
+        if let Some(pool) = self.kv_pool.as_mut() {
+            pool.clear();
+        }
+        self.kv_pool = if self.kv_cache_config.cache_type_k.is_quantized()
+            || self.kv_cache_config.cache_type_v.is_quantized()
+        {
+            let mut pool_cfg = self.kv_cache_config;
+            pool_cfg.max_bytes = self.max_kv_cache_bytes;
+            pool_cfg.max_tokens = u32::try_from(self.max_context_len).unwrap_or(u32::MAX);
+            let dev_label = format!("{:?}:{start}..{end}", self.device);
+            Some(
+                KvCachePool::new(
+                    dev_label,
+                    slice_layer_count,
+                    self.cfg.n_kv_heads,
+                    self.cfg.head_dim,
+                    pool_cfg,
+                    MAX_SESSIONS,
+                )
+                .map_err(|e| engine_err(e.to_string()))?,
+            )
+        } else {
+            None
+        };
         self.prefix_cache = PrefixKvCache::new(16, 64 * 1024 * 1024);
         Ok(())
     }
@@ -757,144 +799,217 @@ impl Inner {
         let store_prefix = raw_token_ids
             .as_ref()
             .is_some_and(|toks| toks.len() >= self.prefix_cache.block_tokens());
+        let use_pool_kv = self.kv_pool.is_some() && !use_tq;
+        let mut kv_pool = self.kv_pool.take();
+        let mut scratch_k = std::mem::take(&mut self.scratch_k);
+        let mut scratch_v = std::mem::take(&mut self.scratch_v);
 
-        let run_one_layer = |local_idx: usize,
-                             global_layer_idx: u16,
-                             layer: &Layer,
-                             x: &mut Tensor,
-                             new_layers: &mut Vec<Option<SessionLayerKv>>,
-                             full_tq_for_prefix: &mut Vec<(TurboQuantBatch, TurboQuantBatch)>|
-         -> CResult<()> {
-            let existing = previous
-                .and_then(|c| c.layers.get(local_idx))
-                .and_then(Option::as_ref);
-            let prev_dense = match existing {
-                Some(SessionLayerKv::Dense(pk, pv)) => Some((pk.clone(), pv.clone())),
-                Some(SessionLayerKv::TurboQuant(kv)) => {
-                    let (mut pk, mut pv) = tq_kv_to_tensors(
-                        &tq_codec,
-                        &kv.0,
-                        &kv.1,
-                        cfg.n_kv_heads,
-                        cfg.head_dim,
-                        &self.device,
-                    )?;
-                    if let Some(kb) = layer.rotated_k_bias(cfg, &slice.rope, 0, offset)? {
-                        pk = pk.add(&kb)?;
+        let mut run_one_layer =
+            |local_idx: usize,
+             global_layer_idx: u16,
+             layer: &Layer,
+             x: &mut Tensor,
+             new_layers: &mut Vec<Option<SessionLayerKv>>,
+             full_tq_for_prefix: &mut Vec<(TurboQuantBatch, TurboQuantBatch)>|
+             -> CResult<()> {
+                let existing = previous
+                    .and_then(|c| c.layers.get(local_idx))
+                    .and_then(Option::as_ref);
+                let prev_dense = match existing {
+                    Some(SessionLayerKv::Dense(pk, pv)) => Some((pk.clone(), pv.clone())),
+                    Some(SessionLayerKv::PoolBacked) => {
+                        if let (Some(pool), true) = (kv_pool.as_ref(), offset > 0) {
+                            let elems = offset * cfg.n_kv_heads * cfg.head_dim;
+                            if scratch_k.len() < elems {
+                                scratch_k.resize(elems, 0.0);
+                            }
+                            if scratch_v.len() < elems {
+                                scratch_v.resize(elems, 0.0);
+                            }
+                            pool.read_kv_range(
+                                session,
+                                local_idx,
+                                0,
+                                offset,
+                                &mut scratch_k[..elems],
+                                &mut scratch_v[..elems],
+                            )
+                            .map_err(|e| engine_err(e.to_string()))?;
+                            let pk = Tensor::from_slice(
+                                &scratch_k[..elems],
+                                (1, cfg.n_kv_heads, offset, cfg.head_dim),
+                                &self.device,
+                            )?;
+                            let pv = Tensor::from_slice(
+                                &scratch_v[..elems],
+                                (1, cfg.n_kv_heads, offset, cfg.head_dim),
+                                &self.device,
+                            )?;
+                            Some((pk, pv))
+                        } else {
+                            None
+                        }
                     }
-                    if let Some(vb) = layer.expanded_v_bias(cfg, offset)? {
-                        pv = pv.add(&vb)?;
+                    Some(SessionLayerKv::TurboQuant(kv)) => {
+                        let (mut pk, mut pv) = tq_kv_to_tensors(
+                            &tq_codec,
+                            &kv.0,
+                            &kv.1,
+                            cfg.n_kv_heads,
+                            cfg.head_dim,
+                            &self.device,
+                        )?;
+                        if let Some(kb) = layer.rotated_k_bias(cfg, &slice.rope, 0, offset)? {
+                            pk = pk.add(&kb)?;
+                        }
+                        if let Some(vb) = layer.expanded_v_bias(cfg, offset)? {
+                            pv = pv.add(&vb)?;
+                        }
+                        Some((pk, pv))
                     }
-                    Some((pk, pv))
-                }
-                None => None,
-            };
-            let lora_ctx = adapter_id.map(|aid| (&self.lora_registry, aid, global_layer_idx));
-            let (y, k_all, v_all, k_nobias_new, v_nobias_new) =
-                layer.forward(cfg, &slice.rope, x, offset, prev_dense.as_ref(), lora_ctx)?;
-            *x = y;
-
-            if use_tq {
-                let (k_delta_tq, v_delta_tq) = tensor_kv_to_tq(
-                    &tq_codec,
-                    &k_nobias_new,
-                    &v_nobias_new,
-                    cfg.n_kv_heads,
-                    cfg.head_dim,
-                )?;
-                let (mut k_merged, mut v_merged) = match existing {
-                    Some(SessionLayerKv::TurboQuant(kv)) => kv.as_ref().clone(),
-                    _ => (k_delta_tq.clone(), v_delta_tq.clone()),
+                    None => None,
                 };
-                if existing.is_some() {
-                    append_batch(&mut k_merged, &k_delta_tq);
-                    append_batch(&mut v_merged, &v_delta_tq);
-                }
-                if store_prefix {
-                    full_tq_for_prefix.push((k_merged.clone(), v_merged.clone()));
-                }
-                new_layers.push(Some(SessionLayerKv::TurboQuant(Box::new((
-                    k_merged, v_merged,
-                )))));
-            } else {
-                if store_prefix {
-                    let total_len = offset + t;
-                    let k_nb_all = match layer.rotated_k_bias(cfg, &slice.rope, 0, total_len)? {
-                        Some(kb) => k_all.sub(&kb)?,
-                        None => k_all.clone(),
-                    };
-                    let v_nb_all = match layer.expanded_v_bias(cfg, total_len)? {
-                        Some(vb) => v_all.sub(&vb)?,
-                        None => v_all.clone(),
-                    };
-                    full_tq_for_prefix.push(tensor_kv_to_tq(
+                let lora_ctx = adapter_id.map(|aid| (&self.lora_registry, aid, global_layer_idx));
+                let (y, k_all, v_all, k_nobias_new, v_nobias_new) =
+                    layer.forward(cfg, &slice.rope, x, offset, prev_dense.as_ref(), lora_ctx)?;
+                *x = y;
+
+                if use_pool_kv {
+                    if let Some(pool) = kv_pool.as_mut() {
+                        let k_new = k_all
+                            .narrow(2, offset, t)?
+                            .transpose(1, 2)?
+                            .contiguous()?
+                            .flatten_all()?
+                            .to_vec1::<f32>()?;
+                        let v_new = v_all
+                            .narrow(2, offset, t)?
+                            .transpose(1, 2)?
+                            .contiguous()?
+                            .flatten_all()?
+                            .to_vec1::<f32>()?;
+                        let tok_elems = cfg.n_kv_heads * cfg.head_dim;
+                        for tok_off in 0..t {
+                            let s = tok_off * tok_elems;
+                            let e = s + tok_elems;
+                            pool.append_token_kv(
+                                session,
+                                local_idx,
+                                offset + tok_off,
+                                &k_new[s..e],
+                                &v_new[s..e],
+                            )
+                            .map_err(|err| engine_err(err.to_string()))?;
+                        }
+                    }
+                    new_layers.push(Some(SessionLayerKv::PoolBacked));
+                } else if use_tq {
+                    let (k_delta_tq, v_delta_tq) = tensor_kv_to_tq(
                         &tq_codec,
-                        &k_nb_all,
-                        &v_nb_all,
+                        &k_nobias_new,
+                        &v_nobias_new,
                         cfg.n_kv_heads,
                         cfg.head_dim,
-                    )?);
+                    )?;
+                    let (mut k_merged, mut v_merged) = match existing {
+                        Some(SessionLayerKv::TurboQuant(kv)) => kv.as_ref().clone(),
+                        _ => (k_delta_tq.clone(), v_delta_tq.clone()),
+                    };
+                    if existing.is_some() {
+                        append_batch(&mut k_merged, &k_delta_tq);
+                        append_batch(&mut v_merged, &v_delta_tq);
+                    }
+                    if store_prefix {
+                        full_tq_for_prefix.push((k_merged.clone(), v_merged.clone()));
+                    }
+                    new_layers.push(Some(SessionLayerKv::TurboQuant(Box::new((
+                        k_merged, v_merged,
+                    )))));
+                } else {
+                    if store_prefix {
+                        let total_len = offset + t;
+                        let k_nb_all = match layer.rotated_k_bias(cfg, &slice.rope, 0, total_len)? {
+                            Some(kb) => k_all.sub(&kb)?,
+                            None => k_all.clone(),
+                        };
+                        let v_nb_all = match layer.expanded_v_bias(cfg, total_len)? {
+                            Some(vb) => v_all.sub(&vb)?,
+                            None => v_all.clone(),
+                        };
+                        full_tq_for_prefix.push(tensor_kv_to_tq(
+                            &tq_codec,
+                            &k_nb_all,
+                            &v_nb_all,
+                            cfg.n_kv_heads,
+                            cfg.head_dim,
+                        )?);
+                    }
+                    new_layers.push(Some(SessionLayerKv::Dense(k_all, v_all)));
                 }
-                new_layers.push(Some(SessionLayerKv::Dense(k_all, v_all)));
+                Ok(())
+            };
+
+        let mut updated_h2d: Option<(f32, u64)> = None;
+        let loop_res: CResult<()> = (|| {
+            for (i, layer) in slice.layers.iter().enumerate() {
+                run_one_layer(
+                    i,
+                    slice_start + i as u16,
+                    layer,
+                    &mut x,
+                    &mut new_layers,
+                    &mut full_tq_for_prefix,
+                )?;
+            }
+
+            let gpu_layer_count = slice.layers.len();
+            if !self.ram_staged_indices.is_empty() {
+                let source_ref = self.source.as_ref();
+                let dev_ref = &self.device;
+                let pool = self.offload_pool.as_mut().ok_or_else(|| {
+                    engine_err("missing offload buffer pool for RAM-staged layers")
+                })?;
+                let slot_cap =
+                    usize::try_from(source_ref.memory_profile(cfg).per_layer_weight_bytes.max(1))
+                        .unwrap_or(usize::MAX);
+                let mut local_offset = gpu_layer_count;
+                pool.run_pipelined(
+                    &self.ram_staged_indices,
+                    &|layer_idx, slot| {
+                        let mut tmp_loaded = Vec::new();
+                        let layer = Slice::load_single_layer(
+                            cfg,
+                            source_ref,
+                            layer_idx as usize,
+                            dev_ref,
+                            &mut tmp_loaded,
+                        )?;
+                        slot.set_payload(layer_idx, slot_cap.min(slot.capacity_bytes()), layer)
+                    },
+                    |layer_idx, slot| {
+                        let layer = slot.payload().ok_or_else(|| {
+                            engine_err(format!("staging slot missing layer {layer_idx}"))
+                        })?;
+                        run_one_layer(
+                            local_offset,
+                            layer_idx,
+                            layer,
+                            &mut x,
+                            &mut new_layers,
+                            &mut full_tq_for_prefix,
+                        )?;
+                        local_offset += 1;
+                        Ok(())
+                    },
+                )?;
+                updated_h2d = Some((pool.last_step_h2d_ms(), pool.total_h2d_transfers()));
             }
             Ok(())
-        };
-
-        for (i, layer) in slice.layers.iter().enumerate() {
-            run_one_layer(
-                i,
-                slice_start + i as u16,
-                layer,
-                &mut x,
-                &mut new_layers,
-                &mut full_tq_for_prefix,
-            )?;
-        }
-
-        let gpu_layer_count = slice.layers.len();
-        let mut updated_h2d: Option<(f32, u64)> = None;
-        if !self.ram_staged_indices.is_empty() {
-            let source_ref = self.source.as_ref();
-            let dev_ref = &self.device;
-            let pool = self
-                .offload_pool
-                .as_mut()
-                .ok_or_else(|| engine_err("missing offload buffer pool for RAM-staged layers"))?;
-            let slot_cap =
-                usize::try_from(source_ref.memory_profile(cfg).per_layer_weight_bytes.max(1))
-                    .unwrap_or(usize::MAX);
-            let mut local_offset = gpu_layer_count;
-            pool.run_pipelined(
-                &self.ram_staged_indices,
-                &|layer_idx, slot| {
-                    let mut tmp_loaded = Vec::new();
-                    let layer = Slice::load_single_layer(
-                        cfg,
-                        source_ref,
-                        layer_idx as usize,
-                        dev_ref,
-                        &mut tmp_loaded,
-                    )?;
-                    slot.set_payload(layer_idx, slot_cap.min(slot.capacity_bytes()), layer)
-                },
-                |layer_idx, slot| {
-                    let layer = slot.payload().ok_or_else(|| {
-                        engine_err(format!("staging slot missing layer {layer_idx}"))
-                    })?;
-                    run_one_layer(
-                        local_offset,
-                        layer_idx,
-                        layer,
-                        &mut x,
-                        &mut new_layers,
-                        &mut full_tq_for_prefix,
-                    )?;
-                    local_offset += 1;
-                    Ok(())
-                },
-            )?;
-            updated_h2d = Some((pool.last_step_h2d_ms(), pool.total_h2d_transfers()));
-        }
+        })();
+        self.kv_pool = kv_pool;
+        self.scratch_k = scratch_k;
+        self.scratch_v = scratch_v;
+        loop_res?;
 
         let output = match &slice.head {
             Some(head) => {
@@ -931,6 +1046,12 @@ impl Inner {
 
         // Commit only now, so a failed pass leaves the cache untouched.
         let committed_len = offset + t;
+        if use_pool_kv {
+            if let Some(pool) = self.kv_pool.as_mut() {
+                pool.commit_session_len(session, committed_len)
+                    .map_err(|e| engine_err(e.to_string()))?;
+            }
+        }
         let exact_bytes = Self::session_layers_bytes(
             &new_layers,
             committed_len,
@@ -957,9 +1078,16 @@ impl Inner {
         if before == 0 {
             self.sessions.remove(&session);
             self.spilled_sessions.remove(&session);
+            if let Some(pool) = self.kv_pool.as_mut() {
+                pool.evict_session(session);
+            }
             return Ok(());
         }
         self.promote_spilled_session(session);
+        if let Some(pool) = self.kv_pool.as_mut() {
+            pool.truncate_to(session, before)
+                .map_err(|e| engine_err(e.to_string()))?;
+        }
         let Some(cache) = self.sessions.get_mut(&session) else {
             return Ok(());
         };
@@ -978,6 +1106,7 @@ impl Inner {
                     truncate_batch(&mut kv.0, keep_rows);
                     truncate_batch(&mut kv.1, keep_rows);
                 }
+                SessionLayerKv::PoolBacked => {}
             }
         }
         cache.len = before;
@@ -989,9 +1118,22 @@ impl Inner {
         let kv_elems_per_tok = self.cfg.n_kv_heads * self.cfg.head_dim * 2;
         let mut stored_bytes = 0u64;
         let mut fp16_equivalent_bytes = 0u64;
+        if let Some(pool) = self.kv_pool.as_ref() {
+            let st = pool.stats();
+            stored_bytes = stored_bytes.saturating_add(st.active_used_bytes);
+            fp16_equivalent_bytes =
+                fp16_equivalent_bytes.saturating_add(st.active_fp16_equivalent_bytes);
+        }
         for cache in self.sessions.values().chain(self.spilled_sessions.values()) {
-            let num_layers = cache.layers.iter().filter(|l| l.is_some()).count();
-            fp16_equivalent_bytes += (cache.len * kv_elems_per_tok * 2 * num_layers) as u64;
+            let has_non_pool = cache
+                .layers
+                .iter()
+                .flatten()
+                .any(|l| !matches!(l, SessionLayerKv::PoolBacked));
+            if has_non_pool {
+                let num_layers = cache.layers.iter().filter(|l| l.is_some()).count();
+                fp16_equivalent_bytes += (cache.len * kv_elems_per_tok * 2 * num_layers) as u64;
+            }
             for layer in cache.layers.iter().flatten() {
                 match layer {
                     SessionLayerKv::Dense(_, _) => {
@@ -1000,6 +1142,7 @@ impl Inner {
                     SessionLayerKv::TurboQuant(kv) => {
                         stored_bytes += (kv.0.wire_bytes() + kv.1.wire_bytes()) as u64;
                     }
+                    SessionLayerKv::PoolBacked => {}
                 }
             }
         }
@@ -1027,6 +1170,9 @@ impl Inner {
             match kv {
                 SessionLayerKv::TurboQuant(kv) => {
                     layers.push((kv.0.clone(), kv.1.clone()));
+                }
+                SessionLayerKv::PoolBacked => {
+                    return Ok(None);
                 }
                 SessionLayerKv::Dense(k, v) => {
                     let (k_nb, v_nb) = if let Some(layer) = slice.layers.get(l_idx) {
@@ -1224,5 +1370,18 @@ impl Inner {
         let logits = exit_head.lm_head.forward(&normed)?;
         let logits_row = logits.flatten_all()?.to_vec1::<f32>()?;
         Ok(gate.evaluate(&logits_row, exited_at_layer, total_layers, threshold))
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        if let Some(pool) = self.kv_pool.as_mut() {
+            pool.clear();
+        }
+        self.scratch_k.zeroize();
+        self.scratch_v.zeroize();
+        self.sessions.clear();
+        self.spilled_sessions.clear();
     }
 }

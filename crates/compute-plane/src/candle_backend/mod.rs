@@ -357,6 +357,36 @@ impl CandleSliceBackend {
         lock(&self.inner).kv_quant_mode
     }
 
+    /// Configure independent Key/Value runtime KV cache formats (`f16`, `q8_0`, `q4_0`).
+    pub fn with_kv_cache_dtypes(
+        self,
+        cache_type_k: protocol::KvCacheDType,
+        cache_type_v: protocol::KvCacheDType,
+    ) -> Self {
+        {
+            let mut inner = lock(&self.inner);
+            inner.kv_cache_config.cache_type_k = cache_type_k;
+            inner.kv_cache_config.cache_type_v = cache_type_v;
+        }
+        self
+    }
+
+    /// Configure the full [`protocol::KvCacheConfig`] for this backend's per-device pool.
+    pub fn with_kv_cache_config(self, config: protocol::KvCacheConfig) -> Self {
+        lock(&self.inner).kv_cache_config = config;
+        self
+    }
+
+    /// Return the active [`protocol::KvCacheConfig`] for this backend.
+    pub fn kv_cache_config(&self) -> protocol::KvCacheConfig {
+        lock(&self.inner).kv_cache_config
+    }
+
+    /// Return live [`crate::kv_pool::KvPoolStats`] when the block-aligned `KvCachePool` is active.
+    pub fn kv_pool_stats(&self) -> Option<crate::kv_pool::KvPoolStats> {
+        lock(&self.inner).kv_pool.as_ref().map(|p| p.stats())
+    }
+
     pub fn kv_memory_stats(&self) -> KvMemoryStats {
         lock(&self.inner).kv_memory_stats()
     }

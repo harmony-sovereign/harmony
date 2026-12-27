@@ -1202,3 +1202,70 @@ fn target_safetensors_dtype_avoids_bf16_when_ptx_min_cc_below_ampere() {
         );
     }
 }
+
+#[tokio::test]
+async fn quantized_kv_cache_dtypes_q8_0_q4_0_validate_head_dim_and_rollback_end_to_end() {
+    use protocol::KvCacheDType;
+
+    // 1. Invalid head_dim (not divisible by 32) fails cleanly at load_layer_slice.
+    let mut bad_cfg = tiny();
+    bad_cfg.hidden_size = 160;
+    bad_cfg.n_heads = 2;
+    bad_cfg.n_kv_heads = 2;
+    bad_cfg.head_dim = 80;
+    let mut bad_engine = CandleSliceBackend::from_tiny_config(bad_cfg, 77)
+        .unwrap()
+        .with_kv_cache_dtypes(KvCacheDType::Q8_0, KvCacheDType::F16);
+    assert!(bad_engine.load_layer_slice(0, 2).await.is_err());
+
+    // 2. End-to-end forward + rollback with independent K/V dtypes (Q8_0 / Q4_0).
+    let mut cfg = tiny();
+    cfg.hidden_size = 64;
+    cfg.n_heads = 2;
+    cfg.n_kv_heads = 2;
+    cfg.head_dim = 32;
+
+    let mut baseline = CandleSliceBackend::from_tiny_config(cfg.clone(), 88)
+        .unwrap()
+        .with_kv_quant_mode(protocol::KvQuantMode::Fp16)
+        .with_kv_cache_dtypes(KvCacheDType::F16, KvCacheDType::F16);
+    baseline.load_layer_slice(0, 4).await.unwrap();
+
+    let mut q_engine = CandleSliceBackend::from_tiny_config(cfg, 88)
+        .unwrap()
+        .with_kv_quant_mode(protocol::KvQuantMode::Fp16)
+        .with_kv_cache_dtypes(KvCacheDType::Q8_0, KvCacheDType::Q4_0);
+    q_engine.load_layer_slice(0, 4).await.unwrap();
+    assert_eq!(q_engine.kv_cache_config().cache_type_k, KvCacheDType::Q8_0);
+    assert_eq!(q_engine.kv_cache_config().cache_type_v, KvCacheDType::Q4_0);
+
+    let s = protocol::SessionId(707);
+    let _ = baseline
+        .forward_activations(ids(&[1, 2, 3], 0), s)
+        .await
+        .unwrap();
+    let _ = q_engine
+        .forward_activations(ids(&[1, 2, 3], 0), s)
+        .await
+        .unwrap();
+
+    let base_next = baseline.forward_activations(ids(&[4], 3), s).await.unwrap();
+    let q_next = q_engine.forward_activations(ids(&[4], 3), s).await.unwrap();
+    assert_eq!(base_next.shape, q_next.shape);
+
+    // Memory stats show quantized pool savings vs F16.
+    let stats = q_engine.kv_memory_stats();
+    assert!(stats.stored_bytes > 0);
+    assert!(stats.stored_bytes < stats.fp16_equivalent_bytes);
+    let pool_stats = q_engine.kv_pool_stats().unwrap();
+    assert_eq!(pool_stats.active_sessions, 1);
+
+    // Rollback to 3 tokens, then re-decode token 4 and verify identical shape/finiteness.
+    q_engine.evict_kv_cache(s, 3).await.unwrap();
+    let q_after_rollback = q_engine.forward_activations(ids(&[4], 3), s).await.unwrap();
+    assert_eq!(q_after_rollback.shape, q_next.shape);
+
+    // Full eviction to 0 clears the session in the pool.
+    q_engine.evict_kv_cache(s, 0).await.unwrap();
+    assert_eq!(q_engine.kv_pool_stats().unwrap().active_sessions, 0);
+}

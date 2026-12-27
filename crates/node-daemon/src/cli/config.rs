@@ -16,6 +16,8 @@ pub struct Config {
     pub listen_addr: String,
     pub bootstrap_peers: Vec<String>,
     pub kv_quant: KvQuantMode,
+    pub cache_type_k: protocol::KvCacheDType,
+    pub cache_type_v: protocol::KvCacheDType,
     pub enable_quantization: bool,
     pub wire_dtype: WireDType,
     pub wire_dtype_explicit: bool,
@@ -272,6 +274,8 @@ impl Default for Config {
             listen_addr: "127.0.0.1:0".to_string(),
             bootstrap_peers: Vec::new(),
             kv_quant: KvQuantMode::Auto,
+            cache_type_k: protocol::KvCacheDType::F16,
+            cache_type_v: protocol::KvCacheDType::F16,
             enable_quantization: true,
             wire_dtype: DEFAULT_WIRE_QUANT.resolve(None, true).to_wire_dtype(),
             wire_dtype_explicit: false,
@@ -686,12 +690,35 @@ impl From<CliArgs> for Config {
                 }
             }
         }
+        let shared_kv_cache_type = std::env::var("HARMONY_KV_CACHE_TYPE")
+            .ok()
+            .and_then(|v| v.trim().parse::<protocol::KvCacheDType>().ok());
+        let cache_type_k = a
+            .cache_type_k
+            .or_else(|| {
+                std::env::var("HARMONY_KV_CACHE_TYPE_K")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<protocol::KvCacheDType>().ok())
+            })
+            .or(shared_kv_cache_type)
+            .unwrap_or_default();
+        let cache_type_v = a
+            .cache_type_v
+            .or_else(|| {
+                std::env::var("HARMONY_KV_CACHE_TYPE_V")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<protocol::KvCacheDType>().ok())
+            })
+            .or(shared_kv_cache_type)
+            .unwrap_or_default();
         Self {
             mode,
             layers,
             listen_addr: a.listen_addr,
             bootstrap_peers,
             kv_quant: a.kv_quant,
+            cache_type_k,
+            cache_type_v,
             enable_quantization: a.enable_quantization,
             wire_dtype,
             wire_dtype_explicit,

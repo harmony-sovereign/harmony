@@ -318,6 +318,7 @@ pub(super) async fn build_engine(
                 .max(1);
                 let mut b = b
                     .with_kv_quant_mode(kv_quant)
+                    .with_kv_cache_dtypes(config_clone.cache_type_k, config_clone.cache_type_v)
                     .with_ram_constrained_auto(cpu_auto_tq)
                     .with_lora_cache_mb(lora_cache_mb)
                     .with_max_kv_cache_bytes(max_kv_bytes)

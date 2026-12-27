@@ -293,6 +293,14 @@ pub struct CliArgs {
     #[arg(long, default_value = "auto", value_name = "MODE", global = true)]
     pub kv_quant: KvQuantMode,
 
+    /// Runtime Key KV-cache format (`f16`, `q8_0`, or `q4_0`; also `HARMONY_KV_CACHE_TYPE_K` / `HARMONY_KV_CACHE_TYPE`, default: `f16`).
+    #[arg(long, value_name = "DTYPE", global = true)]
+    pub cache_type_k: Option<protocol::KvCacheDType>,
+
+    /// Runtime Value KV-cache format (`f16`, `q8_0`, or `q4_0`; also `HARMONY_KV_CACHE_TYPE_V` / `HARMONY_KV_CACHE_TYPE`, default: `f16`).
+    #[arg(long, value_name = "DTYPE", global = true)]
+    pub cache_type_v: Option<protocol::KvCacheDType>,
+
     /// Compress activations to block-scaled INT8 / Hadamard-INT4 on the wire
     /// (`--enable-quantization=false` to send FP32).
     #[arg(long, default_value_t = true, action = ArgAction::Set, value_name = "BOOL")]
