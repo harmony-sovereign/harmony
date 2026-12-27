@@ -220,6 +220,22 @@ fn parse_positive_usize(s: &str) -> Result<usize, String> {
     Ok(v)
 }
 
+fn parse_pld_ngram(s: &str) -> Result<usize, String> {
+    let v: usize = s.parse().map_err(|_| format!("'{s}' is not an integer"))?;
+    if !(1..=16).contains(&v) {
+        return Err(format!("must be between 1 and 16, got {v}"));
+    }
+    Ok(v)
+}
+
+fn parse_pld_draft_tokens(s: &str) -> Result<usize, String> {
+    let v: usize = s.parse().map_err(|_| format!("'{s}' is not an integer"))?;
+    if !(1..=64).contains(&v) {
+        return Err(format!("must be between 1 and 64, got {v}"));
+    }
+    Ok(v)
+}
+
 fn parse_semantic_cache_threshold(s: &str) -> Result<f32, String> {
     let v: f32 = s.parse().map_err(|_| format!("'{s}' is not a number"))?;
     if !v.is_finite() || !(v > 0.0 && v <= 1.0) {
@@ -374,6 +390,30 @@ pub struct CliArgs {
     /// Minimum per-token draft probability before halting speculative drafting early.
     #[arg(long, default_value_t = 0.25)]
     pub specu_min_draft_prob: f32,
+
+    /// Enable zero-VRAM Prompt Lookup Decoding (PLD) using context n-grams (`HARMONY_PROMPT_LOOKUP=1`).
+    #[arg(long, default_value_t = false, action = ArgAction::SetTrue, global = true)]
+    pub prompt_lookup: bool,
+
+    /// Minimum n-gram length for Prompt Lookup Decoding (`1..=16`).
+    #[arg(long, default_value_t = 1, value_parser = parse_pld_ngram, global = true)]
+    pub pld_min_ngram: usize,
+
+    /// Maximum n-gram length for Prompt Lookup Decoding (`1..=16`).
+    #[arg(long, default_value_t = 3, value_parser = parse_pld_ngram, global = true)]
+    pub pld_max_ngram: usize,
+
+    /// Maximum draft tokens proposed per step by Prompt Lookup Decoding (`1..=64`).
+    #[arg(long, default_value_t = 6, value_parser = parse_pld_draft_tokens, global = true)]
+    pub pld_max_draft_tokens: usize,
+
+    /// Minimum rolling acceptance rate before PLD auto-throttles (`0.0..=1.0`).
+    #[arg(long, default_value_t = 0.25, value_parser = parse_rate, global = true)]
+    pub pld_min_accept_rate: f64,
+
+    /// Bounded backward lookup window (tokens) for Prompt Lookup Decoding (`>= 1`).
+    #[arg(long, default_value_t = 4096, value_parser = parse_positive_usize, global = true)]
+    pub pld_max_lookup_window: usize,
 
     /// RAM to donate, in GB. Defaults to 50% of currently available RAM and
     /// is capped at what is available.

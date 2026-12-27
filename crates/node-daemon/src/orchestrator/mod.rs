@@ -1039,6 +1039,7 @@ impl Orchestrator {
             stage_timeout: self.config.stage_timeout_secs.map(Duration::from_secs),
             spillover_policy: self.config.spillover_policy,
             mtu_profile: self.config.mtu_profile,
+            prompt_lookup: self.config.prompt_lookup,
             ..defaults
         }
     }

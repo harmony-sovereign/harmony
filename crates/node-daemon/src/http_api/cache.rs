@@ -85,6 +85,11 @@ pub struct CachedCompletion {
     pub active_adapter: Option<String>,
     pub rag_route_peers: Vec<String>,
     pub tool_calls: Option<Vec<OpenAiToolCall>>,
+    pub proposed_draft_tokens: u64,
+    pub accepted_draft_tokens: u64,
+    pub draft_steps: u64,
+    pub draft_bypassed_steps: u64,
+    pub hop_amortization_ratio: f64,
 }
 
 /// Error propagated from a singleflight leader execution to coalesced followers.
@@ -601,6 +606,11 @@ pub(super) fn telemetry_json(
         "active_adapter": c.active_adapter,
         "rag_route_peers": c.rag_route_peers,
         "queue_tier": queue_tier.as_str(),
+        "proposed_draft_tokens": c.proposed_draft_tokens,
+        "accepted_draft_tokens": c.accepted_draft_tokens,
+        "draft_steps": c.draft_steps,
+        "draft_bypassed_steps": c.draft_bypassed_steps,
+        "hop_amortization_ratio": c.hop_amortization_ratio,
     })
 }
 

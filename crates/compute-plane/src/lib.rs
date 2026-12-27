@@ -28,7 +28,9 @@ pub mod loader;
 pub mod lora;
 pub mod offload;
 pub mod path_safety;
+pub mod prompt_lookup;
 pub mod speculation;
+pub mod speculative_verifier;
 pub mod tokenizer;
 pub mod tokenizer_gguf;
 pub mod turboquant;
@@ -64,9 +66,17 @@ pub use path_safety::{
     validate_relative_filename, validate_single_model_file, verify_file_checksum_against_manifest,
     GgufStorageMode, ManifestSignatureVerifier, ModelLoadSecurity, SHA256SUMS_FILENAMES,
 };
+pub use prompt_lookup::{
+    NgramDraftProposer, PromptLookupConfig, DEFAULT_MAX_LOOKUP_WINDOW, MAX_PLD_DRAFT_TOKENS,
+    MAX_PLD_NGRAM,
+};
 pub use protocol::{DraftGenerator, InferenceEngine, QueryAnswerer};
 pub use speculation::{
     verify_disco_candidates, ProgressiveSpeculationPolicy, SpeculationContext, SpeculationPolicy,
+};
+pub use speculative_verifier::{
+    AutoThrottleController, DeterministicRng, SamplingParams, SpeculativeVerifier,
+    SpeculativeVerifyOutcome,
 };
 pub use tokenizer::{
     load_tokenizer, load_tokenizer_with_security, sanitize_chat_control_tokens,

@@ -183,6 +183,11 @@ def parse_sse_capture(
         "wire_quant": telemetry.get("wire_quant") or wire_quant,
         "wire_bytes": _parse_optional_int(telemetry.get("wire_bytes")),
         "retransmits": _parse_optional_int(telemetry.get("retransmits")),
+        "proposed_draft_tokens": _parse_optional_int(telemetry.get("proposed_draft_tokens")),
+        "accepted_draft_tokens": _parse_optional_int(telemetry.get("accepted_draft_tokens")),
+        "draft_steps": _parse_optional_int(telemetry.get("draft_steps")),
+        "draft_bypassed_steps": _parse_optional_int(telemetry.get("draft_bypassed_steps")),
+        "hop_amortization_ratio": _parse_optional_float(telemetry.get("hop_amortization_ratio")),
         "preview": "".join(content_parts).replace("\n", " ")[:80],
     }
 

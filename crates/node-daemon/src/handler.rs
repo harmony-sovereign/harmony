@@ -1140,6 +1140,15 @@ impl NodeHandler {
     }
 
     async fn verify(&self, req: VerifyBatchRequest) -> Message {
+        if req.batch.tokens.is_empty() || req.batch.tokens.len() > MAX_VERIFY_TOKENS {
+            return Message::error(
+                RpcErrorCode::BadRequest,
+                format!(
+                    "verification needs 1..={MAX_VERIFY_TOKENS} draft tokens, got {}",
+                    req.batch.tokens.len()
+                ),
+            );
+        }
         let session_id = req.batch.session_id;
         let max_ctx = self.max_context_len();
         let check_seq_plus_offset = req.activations.dtype != DataType::TokenIds;

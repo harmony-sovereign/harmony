@@ -125,6 +125,14 @@ pub struct ClientConfig {
     pub spillover_policy: protocol::SpilloverPolicy,
     /// Network MTU profile (`lan`, `wifi`, or `vpn-overlay`).
     pub mtu_profile: control_plane::MtuProfile,
+    /// Zero-VRAM Prompt Lookup Decoding configuration (default OFF).
+    pub prompt_lookup: compute_plane::PromptLookupConfig,
+    /// Sampling temperature (`0.0` = greedy, `> 0.0` = stochastic residual rejection sampling).
+    pub temperature: f32,
+    /// Nucleus sampling `top_p` in `(0.0, 1.0]` (`1.0` = disabled).
+    pub top_p: f32,
+    /// Top-k cutoff (`0` = disabled).
+    pub top_k: usize,
 }
 
 impl Default for ClientConfig {
@@ -163,6 +171,10 @@ impl Default for ClientConfig {
             stage_timeout: None,
             spillover_policy: protocol::SpilloverPolicy::GpuPreferred,
             mtu_profile: control_plane::MtuProfile::Lan,
+            prompt_lookup: compute_plane::PromptLookupConfig::default(),
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
         }
     }
 }
@@ -247,6 +259,14 @@ pub struct GenerationReport {
     pub retransmits: u64,
     /// Dominant activation wire quantization format used (`"aswt-int8"`, `"fp16"`, or `"fp32"`).
     pub wire_quant_used: &'static str,
+    /// Total draft tokens proposed by Prompt Lookup Decoding.
+    pub proposed_draft_tokens: u64,
+    /// Total draft tokens accepted by Prompt Lookup Decoding.
+    pub accepted_draft_tokens: u64,
+    /// Pipeline verification rounds where PLD proposed >= 1 draft token.
+    pub draft_steps: u64,
+    /// Steps where PLD drafting was bypassed (auto-throttled or no n-gram match).
+    pub draft_bypassed_steps: u64,
 }
 
 /// Aggregated per-stage compute, network RTT, and wire quantization metrics for a [`GenerationReport`].
@@ -278,6 +298,14 @@ impl GenerationReport {
             return 0.0;
         }
         f64::from(self.accepted) / f64::from(self.drafted)
+    }
+
+    /// Average emitted tokens per pipeline verification forward pass (`1.0` when PLD is off or 0 accepted).
+    pub fn hop_amortization_ratio(&self) -> f64 {
+        if self.rounds == 0 || self.accepted_draft_tokens == 0 {
+            return 1.0;
+        }
+        (self.tokens.len() as f64 / f64::from(self.rounds)).max(1.0)
     }
 
     /// Fraction of FP32 activation bytes saved on the wire (0..1).

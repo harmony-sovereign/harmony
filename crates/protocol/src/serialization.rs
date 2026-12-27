@@ -33,6 +33,8 @@ pub const HEADER_BYTES: usize = 2;
 pub const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
 /// Maximum accepted frame body (header + payload) before cluster admission (`32 KiB`).
 pub const MAX_UNADMITTED_FRAME_LEN: usize = 32 * 1024;
+/// Hard cap on draft tokens in a single `VerifyBatchRequestBin` frame.
+pub const MAX_VERIFY_BATCH_TOKENS: usize = 64;
 
 fn codec_with_limit(max_len: usize) -> impl Options {
     bincode::DefaultOptions::new()
@@ -788,9 +790,23 @@ pub fn decode_frame_body_bytes_with_limit(body: Bytes, max_len: usize) -> Result
                 &body[HEADER_BYTES + 4..ctrl_end],
                 effective_max,
             )?;
+            if ctrl.batch.tokens.is_empty() || ctrl.batch.tokens.len() > MAX_VERIFY_BATCH_TOKENS {
+                return Err(ProtocolError::Frame(format!(
+                    "VerifyBatchRequestBin batch length {} outside 1..={MAX_VERIFY_BATCH_TOKENS}",
+                    ctrl.batch.tokens.len()
+                )));
+            }
+            let shape = hdr.shape_vec();
+            let _ = crate::activation::checked_tensor_elements(&shape)?;
+            let seq_len = shape.get(1).copied().unwrap_or(0);
+            if ctrl.batch.sequence_offset.checked_add(seq_len).is_none() {
+                return Err(ProtocolError::Frame(
+                    "VerifyBatchRequestBin sequence_offset + seq_len overflows u32".into(),
+                ));
+            }
             let dtype = hdr.dtype.to_data_type(ctrl.block_size)?;
             let activations = TensorPayload {
-                shape: hdr.shape_vec(),
+                shape,
                 dtype,
                 data,
                 scale_factors: ctrl.scale_factors,

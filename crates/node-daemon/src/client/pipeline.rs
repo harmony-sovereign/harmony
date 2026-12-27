@@ -167,6 +167,9 @@ pub(super) struct PipelineRun {
     tally: Tally,
     hit_stop: bool,
     run: super::RunState,
+    pld_proposer: Option<compute_plane::NgramDraftProposer>,
+    pld_throttle: Option<compute_plane::AutoThrottleController>,
+    pld_verifier: Option<compute_plane::SpeculativeVerifier>,
 }
 
 pub(super) fn penalty_tail(context: &[u32], penalty: f32) -> Vec<u32> {
@@ -1060,6 +1063,34 @@ impl SwarmClient {
         run.report.standby_stages = self.standby_stages();
         run.report.prefill_chunks += pre_prefill_chunks;
         run.report.chained_rounds += pre_chained_rounds;
+        let pld_proposer = if self.cfg.prompt_lookup.enabled {
+            Some(
+                compute_plane::NgramDraftProposer::try_new(self.cfg.prompt_lookup)
+                    .map_err(|e| anyhow!("invalid PLD config: {e}"))?,
+            )
+        } else {
+            None
+        };
+        let pld_throttle = self.cfg.prompt_lookup.enabled.then(|| {
+            compute_plane::AutoThrottleController::for_pld(self.cfg.prompt_lookup.min_accept_rate)
+        });
+        let pld_verifier = if self.cfg.prompt_lookup.enabled {
+            Some(
+                compute_plane::SpeculativeVerifier::new(
+                    compute_plane::SamplingParams {
+                        temperature: self.cfg.temperature,
+                        top_p: self.cfg.top_p,
+                        top_k: self.cfg.top_k,
+                        repetition_penalty: self.cfg.repetition_penalty,
+                        stop_tokens: self.cfg.stop_tokens.clone(),
+                    },
+                    session.0,
+                )
+                .map_err(|e| anyhow!("invalid PLD sampling params: {e}"))?,
+            )
+        } else {
+            None
+        };
         let mut st = PipelineRun {
             session,
             route: active_route.clone(),
@@ -1087,6 +1118,9 @@ impl SwarmClient {
             tally: pre_tally,
             hit_stop: false,
             run,
+            pld_proposer,
+            pld_throttle,
+            pld_verifier,
         };
 
         let mut transient_retries = 0usize;
@@ -1216,30 +1250,67 @@ impl SwarmClient {
             .map_err(StepError::Fatal)?;
         let last_committed = st.context[st.context.len() - 1];
         let token_input = st.route.first().is_some_and(|s| s.token_input);
-        let gamma_override = if drafter.is_synthetic_mock() && token_input {
-            Some(1)
-        } else {
-            (self.cfg.adaptive_draft && self.cfg.draft_k > 1).then(|| {
-                let rtt = self.path_rtt_ms(&st.route);
-                if self.cfg.specu_progressive {
-                    st.speculation_policy
-                        .recommend_lookahead(SpeculationContext {
-                            round_index: st.round_index,
-                            ewma_rtt_ms: rtt,
-                            rolling_acceptance: st.speculation_policy.rolling_acceptance(),
-                            max_gamma: self.cfg.specu_max_lookahead,
-                        })
+        let (draft, draft_probs, pld_used_draft) = if let Some(proposer) = st.pld_proposer.as_ref()
+        {
+            let remaining =
+                (target_tokens as usize).saturating_sub(st.coordinator.total_verified() as usize);
+            let max_ctx = usize::try_from(protocol::MAX_WIRE_SEQ_LEN).unwrap_or(32_768);
+            let allow_draft = st.pld_throttle.as_mut().is_none_or(|t| t.should_draft());
+            let pld_draft = if allow_draft {
+                proposer.propose_with_context_limit(
+                    &st.context,
+                    remaining,
+                    crate::handler::MAX_VERIFY_TOKENS,
+                    max_ctx,
+                )
+            } else {
+                Vec::new()
+            };
+            if pld_draft.is_empty() {
+                st.run.report.draft_bypassed_steps += 1;
+                if token_input {
+                    (Vec::new(), Vec::new(), false)
                 } else {
-                    st.draft_ctrl.recommend_gamma(rtt)
+                    let fallback = self
+                        .next_draft_batch(drafter, &mut st.coordinator, &st.context, Some(1))
+                        .await
+                        .map_err(StepError::Fatal)?;
+                    (fallback.tokens, fallback.probs, false)
                 }
-            })
+            } else {
+                st.run.report.draft_steps += 1;
+                st.run.report.proposed_draft_tokens += pld_draft.len() as u64;
+                st.coordinator
+                    .submit_draft(pld_draft.clone())
+                    .map_err(|e| StepError::Fatal(e.into()))?;
+                let probs = vec![1.0_f32; pld_draft.len()];
+                (pld_draft, probs, true)
+            }
+        } else {
+            let gamma_override = if drafter.is_synthetic_mock() && token_input {
+                Some(1)
+            } else {
+                (self.cfg.adaptive_draft && self.cfg.draft_k > 1).then(|| {
+                    let rtt = self.path_rtt_ms(&st.route);
+                    if self.cfg.specu_progressive {
+                        st.speculation_policy
+                            .recommend_lookahead(SpeculationContext {
+                                round_index: st.round_index,
+                                ewma_rtt_ms: rtt,
+                                rolling_acceptance: st.speculation_policy.rolling_acceptance(),
+                                max_gamma: self.cfg.specu_max_lookahead,
+                            })
+                    } else {
+                        st.draft_ctrl.recommend_gamma(rtt)
+                    }
+                })
+            };
+            let draft_batch = self
+                .next_draft_batch(drafter, &mut st.coordinator, &st.context, gamma_override)
+                .await
+                .map_err(StepError::Fatal)?;
+            (draft_batch.tokens, draft_batch.probs, false)
         };
-        let draft_batch = self
-            .next_draft_batch(drafter, &mut st.coordinator, &st.context, gamma_override)
-            .await
-            .map_err(StepError::Fatal)?;
-        let draft = draft_batch.tokens;
-        let draft_probs = draft_batch.probs;
         let draft_id = self.next_draft_id();
 
         let mut batch_tokens = Vec::with_capacity(draft.len() + 1);
@@ -1279,7 +1350,7 @@ impl SwarmClient {
             st.sampler.sample()
         };
         let chained = st.chain && !audited && !st.early_exit_sync.has_pending_catchup();
-        let fused = self.cfg.fused_verify;
+        let fused = self.cfg.fused_verify && !draft.is_empty();
         let pen_tokens = verification_context_tail(
             &st.context,
             self.cfg.repetition_penalty,
@@ -1384,109 +1455,137 @@ impl SwarmClient {
         if chained {
             st.run.report.chained_rounds += 1;
         }
-        let result = if fused {
-            // The terminal stage already verified: no extra hop.
-            st.run.report.fused_rounds += 1;
-            let result = out.verification.ok_or_else(|| {
-                StepError::Stage(anyhow!("the terminal stage returned no verification"))
-            })?;
-            if audited {
-                let audits = {
-                    let env = self.audit_env(&st.route);
-                    st.lane.audit_round(&env, p, &st.context, trace).await
-                };
-                st.run.report.audits += 1;
-                let faults = audit::faults_from(&audits, None);
-                for audit in &audits {
-                    if !faults.iter().any(|f| f.peer == audit.primary)
-                        && audit.verdicts.iter().any(|(_, v)| *v == Some(true))
-                    {
-                        self.net.registry().record_clean_audit(&audit.primary);
-                    }
+        let result =
+            if draft.is_empty() {
+                // PLD bypassed / no n-gram match on token-input model: sample 1 token directly from terminal logits.
+                let logits_payload = out.activations;
+                let vocab_size =
+                    logits_payload.shape.get(2).copied().ok_or_else(|| {
+                        StepError::Stage(anyhow!("missing vocab dimension in logits"))
+                    })? as usize;
+                let logits = logits_payload
+                    .to_f32()
+                    .map_err(|e| StepError::Stage(e.into()))?;
+                let verifier = st
+                    .pld_verifier
+                    .as_mut()
+                    .ok_or_else(|| StepError::Fatal(anyhow!("missing PLD verifier")))?;
+                let outcome = verifier
+                    .verify(&[], &logits, vocab_size, &pen_tokens)
+                    .map_err(|e| StepError::Stage(e.into()))?;
+                let tok =
+                    outcome.emitted_tokens.first().copied().ok_or_else(|| {
+                        StepError::Stage(anyhow!("PLD verifier emitted 0 tokens"))
+                    })?;
+                VerificationResult {
+                    accepted_count: 0,
+                    batch_size: 0,
+                    correction_token: Some(tok),
+                    output_activations: None,
                 }
-                self.handle_faults(st, faults)?;
-            }
-            result
-        } else {
-            let hidden_out = out.activations;
-            let last_stage = st
-                .route
-                .last()
-                .map(|s| s.peer_id.clone())
-                .ok_or_else(|| StepError::Fatal(anyhow!("empty route")))?;
-            if self.is_remote(&last_stage) {
-                st.tally.add(&hidden_out);
-            }
-            let verify_req = VerifyBatchRequest {
-                batch: SpeculativeBatch {
-                    tokens: draft.clone(),
-                    session_id: st.session,
-                    sequence_offset: p,
-                },
-                activations: hidden_out,
-                repetition_penalty: self.cfg.repetition_penalty,
-                penalty_tokens: pen_tokens,
-                adapter_id: self.cfg.adapter_id.clone(),
-                grammar: self.cfg.grammar.clone(),
-                prompt_token_len: self.cfg.prompt_token_len,
-            };
-            let verify_timeout =
-                resolve_single_stage_timeout(&self.cfg, self.net.transport().request_timeout());
-            let verify = call_stage_within(
-                &self.net,
-                self.local.as_ref(),
-                &last_stage,
-                Message::VerifyBatchRequest(verify_req.clone()),
-                verify_timeout,
-            );
-            let (reply, audits) = if audited {
-                let env = self.audit_env(&st.route);
-                let audits = st.lane.audit_round(&env, p, &st.context, trace);
-                let (reply, audits) = tokio::join!(verify, audits);
-                (reply, Some(audits))
+            } else if fused {
+                // The terminal stage already verified: no extra hop.
+                st.run.report.fused_rounds += 1;
+                let result = out.verification.ok_or_else(|| {
+                    StepError::Stage(anyhow!("the terminal stage returned no verification"))
+                })?;
+                if audited {
+                    let audits = {
+                        let env = self.audit_env(&st.route);
+                        st.lane.audit_round(&env, p, &st.context, trace).await
+                    };
+                    st.run.report.audits += 1;
+                    let faults = audit::faults_from(&audits, None);
+                    for audit in &audits {
+                        if !faults.iter().any(|f| f.peer == audit.primary)
+                            && audit.verdicts.iter().any(|(_, v)| *v == Some(true))
+                        {
+                            self.net.registry().record_clean_audit(&audit.primary);
+                        }
+                    }
+                    self.handle_faults(st, faults)?;
+                }
+                result
             } else {
-                (verify.await, None)
-            };
-            let Message::VerifyBatchResponse(resp) =
-                reply.context("verify").map_err(StepError::Stage)?
-            else {
-                return Err(StepError::Stage(anyhow!(
-                    "verifier answered with an unexpected message"
-                )));
-            };
-
-            if let Some(audits) = audits {
-                st.run.report.audits += 1;
-                let shadows: Vec<PeerId> = audits
+                let hidden_out = out.activations;
+                let last_stage = st
+                    .route
                     .last()
-                    .map(|a| a.verdicts.iter().map(|(p, _)| p.clone()).collect())
-                    .unwrap_or_default();
-                let verify_verdicts = if shadows.is_empty() {
-                    None
-                } else {
-                    Some(
-                        audit::audit_verify(
-                            &self.net,
-                            self.local.as_ref(),
-                            &shadows,
-                            &verify_req,
-                            &resp.result,
-                        )
-                        .await,
-                    )
-                };
-                let faults = audit::faults_from(&audits, verify_verdicts.as_deref());
-                for audit in &audits {
-                    if !faults.iter().any(|f| f.peer == audit.primary)
-                        && audit.verdicts.iter().any(|(_, v)| *v == Some(true))
-                    {
-                        self.net.registry().record_clean_audit(&audit.primary);
-                    }
+                    .map(|s| s.peer_id.clone())
+                    .ok_or_else(|| StepError::Fatal(anyhow!("empty route")))?;
+                if self.is_remote(&last_stage) {
+                    st.tally.add(&hidden_out);
                 }
-                self.handle_faults(st, faults)?;
-            }
-            resp.result
-        };
+                let verify_req = VerifyBatchRequest {
+                    batch: SpeculativeBatch {
+                        tokens: draft.clone(),
+                        session_id: st.session,
+                        sequence_offset: p,
+                    },
+                    activations: hidden_out,
+                    repetition_penalty: self.cfg.repetition_penalty,
+                    penalty_tokens: pen_tokens,
+                    adapter_id: self.cfg.adapter_id.clone(),
+                    grammar: self.cfg.grammar.clone(),
+                    prompt_token_len: self.cfg.prompt_token_len,
+                };
+                let verify_timeout =
+                    resolve_single_stage_timeout(&self.cfg, self.net.transport().request_timeout());
+                let verify = call_stage_within(
+                    &self.net,
+                    self.local.as_ref(),
+                    &last_stage,
+                    Message::VerifyBatchRequest(verify_req.clone()),
+                    verify_timeout,
+                );
+                let (reply, audits) = if audited {
+                    let env = self.audit_env(&st.route);
+                    let audits = st.lane.audit_round(&env, p, &st.context, trace);
+                    let (reply, audits) = tokio::join!(verify, audits);
+                    (reply, Some(audits))
+                } else {
+                    (verify.await, None)
+                };
+                let Message::VerifyBatchResponse(resp) =
+                    reply.context("verify").map_err(StepError::Stage)?
+                else {
+                    return Err(StepError::Stage(anyhow!(
+                        "verifier answered with an unexpected message"
+                    )));
+                };
+
+                if let Some(audits) = audits {
+                    st.run.report.audits += 1;
+                    let shadows: Vec<PeerId> = audits
+                        .last()
+                        .map(|a| a.verdicts.iter().map(|(p, _)| p.clone()).collect())
+                        .unwrap_or_default();
+                    let verify_verdicts = if shadows.is_empty() {
+                        None
+                    } else {
+                        Some(
+                            audit::audit_verify(
+                                &self.net,
+                                self.local.as_ref(),
+                                &shadows,
+                                &verify_req,
+                                &resp.result,
+                            )
+                            .await,
+                        )
+                    };
+                    let faults = audit::faults_from(&audits, verify_verdicts.as_deref());
+                    for audit in &audits {
+                        if !faults.iter().any(|f| f.peer == audit.primary)
+                            && audit.verdicts.iter().any(|(_, v)| *v == Some(true))
+                        {
+                            self.net.registry().record_clean_audit(&audit.primary);
+                        }
+                    }
+                    self.handle_faults(st, faults)?;
+                }
+                resp.result
+            };
 
         let (accepted, correction) = (result.accepted_count, result.correction_token);
         let correction = correction
@@ -1496,6 +1595,12 @@ impl SwarmClient {
             .coordinator
             .complete_round(accepted, correction)
             .map_err(|e| StepError::Stage(e.into()))?;
+        if pld_used_draft {
+            if let Some(throttle) = st.pld_throttle.as_mut() {
+                throttle.observe(draft.len(), accepted as usize);
+            }
+            st.run.report.accepted_draft_tokens += u64::from(accepted);
+        }
         st.speculation_policy
             .observe_round(draft.len() as u32, accepted, &draft_probs);
         st.draft_ctrl.observe_round(draft.len() as u32, accepted);

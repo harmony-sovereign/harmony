@@ -1400,3 +1400,68 @@ fn forward_request_bin_and_verify_batch_request_bin_reject_trailing_bytes() {
         Err(ProtocolError::Serialization(_))
     ));
 }
+
+#[test]
+fn verify_batch_request_bin_rejects_empty_oversized_and_overflow_offsets() {
+    let raw_f16 = TensorPayload::from_f16(vec![1, 2, 4], &[1.0_f32; 8]).with_sequence_offset(3);
+
+    // Empty tokens -> rejected
+    let empty_req = Message::VerifyBatchRequest(VerifyBatchRequest {
+        batch: SpeculativeBatch {
+            tokens: Vec::new(),
+            session_id: SessionId(1),
+            sequence_offset: 3,
+        },
+        activations: raw_f16.clone(),
+        repetition_penalty: 1.0,
+        penalty_tokens: Vec::new(),
+        adapter_id: None,
+        grammar: None,
+        prompt_token_len: 0,
+    });
+    let empty_bytes = encode_frame_bytes(&empty_req).unwrap();
+    assert!(matches!(
+        decode_frame_body_bytes(empty_bytes.slice(LEN_PREFIX_BYTES..)),
+        Err(ProtocolError::Frame(_))
+    ));
+
+    // Oversized tokens (> MAX_VERIFY_BATCH_TOKENS) -> rejected
+    let big_req = Message::VerifyBatchRequest(VerifyBatchRequest {
+        batch: SpeculativeBatch {
+            tokens: vec![1; MAX_VERIFY_BATCH_TOKENS + 1],
+            session_id: SessionId(1),
+            sequence_offset: 3,
+        },
+        activations: raw_f16.clone(),
+        repetition_penalty: 1.0,
+        penalty_tokens: Vec::new(),
+        adapter_id: None,
+        grammar: None,
+        prompt_token_len: 0,
+    });
+    let big_bytes = encode_frame_bytes(&big_req).unwrap();
+    assert!(matches!(
+        decode_frame_body_bytes(big_bytes.slice(LEN_PREFIX_BYTES..)),
+        Err(ProtocolError::Frame(_))
+    ));
+
+    // sequence_offset + seq_len overflow -> rejected
+    let overflow_req = Message::VerifyBatchRequest(VerifyBatchRequest {
+        batch: SpeculativeBatch {
+            tokens: vec![1, 2],
+            session_id: SessionId(1),
+            sequence_offset: u32::MAX,
+        },
+        activations: raw_f16,
+        repetition_penalty: 1.0,
+        penalty_tokens: Vec::new(),
+        adapter_id: None,
+        grammar: None,
+        prompt_token_len: 0,
+    });
+    let overflow_bytes = encode_frame_bytes(&overflow_req).unwrap();
+    assert!(matches!(
+        decode_frame_body_bytes(overflow_bytes.slice(LEN_PREFIX_BYTES..)),
+        Err(ProtocolError::Frame(_))
+    ));
+}

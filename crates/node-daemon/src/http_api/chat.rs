@@ -1208,5 +1208,10 @@ async fn execute_swarm_generation_on_target(
         active_adapter: adapter_id.map(str::to_string),
         rag_route_peers: Vec::new(),
         tool_calls,
+        proposed_draft_tokens: report.proposed_draft_tokens,
+        accepted_draft_tokens: report.accepted_draft_tokens,
+        draft_steps: report.draft_steps,
+        draft_bypassed_steps: report.draft_bypassed_steps,
+        hop_amortization_ratio: report.hop_amortization_ratio(),
     })
 }

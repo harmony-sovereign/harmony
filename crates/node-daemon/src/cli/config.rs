@@ -38,6 +38,7 @@ pub struct Config {
     pub specu_progressive: bool,
     pub specu_max_lookahead: u32,
     pub specu_min_draft_prob: f32,
+    pub prompt_lookup: compute_plane::PromptLookupConfig,
     pub contribute_ram_gb: Option<f64>,
     pub contribute_vram_gb: Option<f64>,
     pub local_runtime_url: Option<String>,
@@ -297,6 +298,7 @@ impl Default for Config {
             specu_progressive: true,
             specu_max_lookahead: 8,
             specu_min_draft_prob: 0.25,
+            prompt_lookup: compute_plane::PromptLookupConfig::default(),
             contribute_ram_gb: None,
             contribute_vram_gb: None,
             local_runtime_url: None,
@@ -768,6 +770,41 @@ impl From<CliArgs> for Config {
             specu_progressive: a.specu_progressive,
             specu_max_lookahead: a.specu_max_lookahead,
             specu_min_draft_prob: a.specu_min_draft_prob,
+            prompt_lookup: {
+                let mut pld = compute_plane::PromptLookupConfig {
+                    enabled: a.prompt_lookup || env_flag_is_true("HARMONY_PROMPT_LOOKUP"),
+                    min_ngram: std::env::var("HARMONY_PLD_MIN_NGRAM")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .filter(|_| a.pld_min_ngram == 1)
+                        .unwrap_or(a.pld_min_ngram),
+                    max_ngram: std::env::var("HARMONY_PLD_MAX_NGRAM")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .filter(|_| a.pld_max_ngram == 3)
+                        .unwrap_or(a.pld_max_ngram),
+                    max_draft_tokens: std::env::var("HARMONY_PLD_MAX_DRAFT_TOKENS")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .filter(|_| a.pld_max_draft_tokens == 6)
+                        .unwrap_or(a.pld_max_draft_tokens),
+                    max_lookup_window: std::env::var("HARMONY_PLD_MAX_LOOKUP_WINDOW")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .filter(|_| a.pld_max_lookup_window == 4096)
+                        .unwrap_or(a.pld_max_lookup_window),
+                    min_accept_rate: std::env::var("HARMONY_PLD_MIN_ACCEPT_RATE")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<f64>().ok())
+                        .filter(|_| (a.pld_min_accept_rate - 0.25).abs() < 1e-12)
+                        .unwrap_or(a.pld_min_accept_rate),
+                };
+                if let Err(e) = pld.validate() {
+                    warn!(error = %e, "invalid Prompt Lookup Decoding configuration; clamping to safe bounds");
+                    pld = pld.sanitized();
+                }
+                pld
+            },
             contribute_ram_gb: a.contribute_ram_gb,
             contribute_vram_gb: a.contribute_vram_gb,
             local_runtime_url: a.local_runtime_url,
