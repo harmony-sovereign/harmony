@@ -5,14 +5,22 @@
 //! branch splitting (`M7.2`), deterministic canonical merging (`M7.3`), activation tracking
 //! (`M7.4`), and quantized CPU kernels (`M7.5`).
 
+pub mod coordinator;
 pub mod geometry;
 pub mod plan;
 pub mod splitter;
 
 #[cfg(test)]
+mod coordinator_tests;
+#[cfg(test)]
 mod geometry_plan_tests;
 #[cfg(test)]
 mod splitter_tests;
+
+pub use coordinator::{
+    merge_expert_outputs, DualMicroBatchCoordinator, ExpertContribution, ExpertOutputAccumulator,
+    MicroBatchRange, DEFAULT_MAX_MERGE_SCRATCH_BYTES,
+};
 
 pub use geometry::{classify_tensor_role, extract_gguf_moe_geometries, extract_hf_moe_geometries};
 pub use plan::{compute_role_aware_moe_plan, LayerExpertSplit, RoleAwareMoePlan};
