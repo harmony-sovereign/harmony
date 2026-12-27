@@ -18,6 +18,7 @@
 //! compute and knowledge planes.
 
 mod admission;
+pub mod direct_route;
 mod handler;
 mod lan_dns;
 pub mod p2p_weights;
@@ -34,6 +35,7 @@ pub use admission::{
     derive_invite_key, parse_allowed_peer_id, parse_allowed_peers_text, parse_invite_sig_hex,
     sign_swarm_invite, AdmissionConfig, AllowlistConfig,
 };
+pub use direct_route::{DirectRouteResolver, DEFAULT_HOP_DIAL_TIMEOUT};
 pub use lan_dns::{sweep_lan_beacons, LanBeaconSummary};
 pub use p2p_weights::{is_valid_shard_name, LocalShardCatalog, P2P_SHARD_CHUNK_BYTES};
 
@@ -114,6 +116,10 @@ pub struct NetworkConfig {
     pub dns_seeds: Vec<String>,
     /// Poll cadence for DNS seed refresh.
     pub dns_discovery_interval: Duration,
+    /// Optional explicit `--advertise-addr` for multi-host / K3s CNI / NAT direct routing.
+    pub advertise_addr: Option<SocketAddr>,
+    /// Bounded dial timeout for direct Stage `i -> i+1` hops.
+    pub hop_dial_timeout: Duration,
 }
 
 impl Default for NetworkConfig {
@@ -135,6 +141,8 @@ impl Default for NetworkConfig {
             revoked_peers_file: None,
             dns_seeds: Vec::new(),
             dns_discovery_interval: Duration::from_secs(5),
+            advertise_addr: None,
+            hop_dial_timeout: DEFAULT_HOP_DIAL_TIMEOUT,
         }
     }
 }
@@ -353,7 +361,10 @@ impl ControlPlaneNetwork {
 
         let addr = net.transport.local_addr()?;
         if let Ok(mut local) = net.local.write() {
-            local.listen_addr = addr.to_string();
+            local.listen_addr = net
+                .cfg
+                .advertise_addr
+                .map_or_else(|| addr.to_string(), |a| a.to_string());
         }
         info!(peer_id = %net.local_peer_id(), %addr, "control plane listening");
 
@@ -490,6 +501,100 @@ impl ControlPlaneNetwork {
             false,
         )
         .await
+    }
+
+    /// Build a [`DirectRouteResolver`] configured with this node's bound listen
+    /// address, optional `--advertise-addr`, and bounded hop dial timeout.
+    pub fn direct_route_resolver(&self) -> DirectRouteResolver {
+        let local_addr = self.transport.local_addr().unwrap_or(self.cfg.listen_addr);
+        DirectRouteResolver::new(
+            local_addr,
+            self.cfg.advertise_addr,
+            self.cfg.hop_dial_timeout,
+        )
+    }
+
+    /// Ensure `peer_id` has an active QUIC connection **and** has completed
+    /// `PeerRegister` cluster admission before sending any data-plane RPC
+    /// (such as `ForwardRequest`) directly to it.
+    ///
+    /// Resolves multi-candidate dial addresses via [`DirectRouteResolver`]
+    /// (loopback shortcut -> registered capability -> `hop_listen_addr` hint ->
+    /// observed/bootstrap address), avoiding gossip-before-inference races and
+    /// unadmitted dial poisoning.
+    pub async fn ensure_authenticated_peer(
+        self: &Arc<Self>,
+        peer_id: &str,
+        hop_listen_addr: &str,
+    ) -> DiscoveryResult<()> {
+        if peer_id == self.local_peer_id() {
+            return Err(DiscoveryError::Rejected("cannot dial self".into()));
+        }
+        if !self.registry.is_allowed_peer(peer_id) {
+            return Err(DiscoveryError::Rejected(
+                "peer is not in the allowlist".into(),
+            ));
+        }
+
+        if !self.transport.is_connected(peer_id) {
+            if self.transport.has_departed(peer_id) {
+                return Err(DiscoveryError::Transport(
+                    "the peer closed its connection".into(),
+                ));
+            }
+            let registered_addr = self.registry.capability_of(peer_id).map(|c| c.listen_addr);
+            let observed = self.transport.remote_addr(peer_id);
+            let bootstrap = lock(&self.bootstrap_addrs).get(peer_id).copied();
+            let resolver = self.direct_route_resolver();
+            let candidates = resolver.resolve_candidates(
+                registered_addr.as_deref(),
+                (!hop_listen_addr.is_empty()).then_some(hop_listen_addr),
+                observed,
+                bootstrap,
+            );
+            if candidates.is_empty() {
+                return Err(DiscoveryError::Transport(format!(
+                    "no dialable address for peer {}",
+                    short(peer_id)
+                )));
+            }
+
+            let dial_timeout = resolver.hop_dial_timeout();
+            let mut last_err = None;
+            for addr in candidates {
+                match self
+                    .transport
+                    .connect_within(addr, Some(peer_id), dial_timeout)
+                    .await
+                {
+                    Ok(_) => {
+                        last_err = None;
+                        break;
+                    }
+                    Err(e) => {
+                        debug!(
+                            peer = %short(peer_id),
+                            %addr,
+                            error = %e,
+                            "direct stage hop dial candidate failed"
+                        );
+                        last_err = Some(e);
+                    }
+                }
+            }
+            if let Some(err) = last_err {
+                return Err(err.into());
+            }
+        }
+
+        if self.has_admission_control() && !self.is_peer_admitted(peer_id) {
+            if self.local_register().is_some() {
+                self.register_with(peer_id).await?;
+            } else {
+                self.authenticate_pre_claim(peer_id).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn authenticate_pre_claim(&self, peer: &str) -> DiscoveryResult<()> {

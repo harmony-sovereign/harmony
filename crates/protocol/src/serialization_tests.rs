@@ -1308,7 +1308,7 @@ fn legacy_forward_response_tag17_decodes_without_stage_telemetry_and_trailing_by
 }
 
 #[test]
-fn forward_request_bin_and_verify_batch_request_bin_tolerate_trailing_v5_extension_bytes() {
+fn forward_request_bin_and_verify_batch_request_bin_reject_trailing_bytes() {
     let raw_f16 = TensorPayload::from_f16(vec![1, 1, 2], &[1.0, -2.0]);
     let hdr = ActivationHeader::from_payload(SessionId(42), &raw_f16).unwrap();
 
@@ -1334,7 +1334,7 @@ fn forward_request_bin_and_verify_batch_request_bin_tolerate_trailing_v5_extensi
             block_size: None,
         })
         .unwrap();
-    // Simulate a newer v5 peer appending an optional trailing field.
+    // Simulate trailing bytes appended to the V5 control header.
     fwd_ctrl.extend_from_slice(&[0x01, 0x2A, 0x00, 0x00, 0x00]);
 
     let mut fwd_body = bytes::BytesMut::new();
@@ -1345,17 +1345,12 @@ fn forward_request_bin_and_verify_batch_request_bin_tolerate_trailing_v5_extensi
     hdr.encode_into(&mut fwd_body);
     fwd_body.extend_from_slice(&raw_f16.data);
 
-    let decoded_fwd = decode_frame_body_bytes(fwd_body.freeze())
-        .expect("ForwardRequestBin must tolerate trailing v5 extension bytes");
-    match decoded_fwd {
-        Message::ForwardRequest(req) => {
-            assert_eq!(req.session_id, SessionId(42));
-            assert_eq!(req.sequence_offset, SequenceOffset(7));
-            assert_eq!(req.prompt_token_len, 7);
-            assert_eq!(req.activations.data, raw_f16.data);
-        }
-        other => panic!("expected ForwardRequest, got {other:?}"),
-    }
+    let err_fwd = decode_frame_body_bytes(fwd_body.freeze())
+        .expect_err("ForwardRequestBin must reject trailing bytes");
+    assert!(
+        matches!(err_fwd, ProtocolError::Serialization(ref msg) if msg.contains("Slice had bytes remaining")),
+        "expected trailing-bytes Serialization error, got {err_fwd:?}"
+    );
 
     // VerifyBatchRequestBin with trailing extension bytes appended to VerifyBatchRequestControl.
     let batch = SpeculativeBatch {
@@ -1385,16 +1380,12 @@ fn forward_request_bin_and_verify_batch_request_bin_tolerate_trailing_v5_extensi
     hdr.encode_into(&mut verify_body);
     verify_body.extend_from_slice(&raw_f16.data);
 
-    let decoded_verify = decode_frame_body_bytes(verify_body.freeze())
-        .expect("VerifyBatchRequestBin must tolerate trailing v5 extension bytes");
-    match decoded_verify {
-        Message::VerifyBatchRequest(req) => {
-            assert_eq!(req.batch, batch);
-            assert_eq!(req.prompt_token_len, 7);
-            assert_eq!(req.activations.data, raw_f16.data);
-        }
-        other => panic!("expected VerifyBatchRequest, got {other:?}"),
-    }
+    let err_verify = decode_frame_body_bytes(verify_body.freeze())
+        .expect_err("VerifyBatchRequestBin must reject trailing bytes");
+    assert!(
+        matches!(err_verify, ProtocolError::Serialization(ref msg) if msg.contains("Slice had bytes remaining")),
+        "expected trailing-bytes Serialization error, got {err_verify:?}"
+    );
 
     // Truncated control slice must still fail cleanly with Serialization error.
     let mut truncated = bytes::BytesMut::new();

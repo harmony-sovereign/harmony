@@ -736,6 +736,11 @@ impl Orchestrator {
                 config.dns_seed.clone()
             },
             dns_discovery_interval: Duration::from_secs(5),
+            advertise_addr: config
+                .advertise_addr
+                .as_deref()
+                .and_then(control_plane::dialable_addr),
+            ..NetworkConfig::default()
         };
         let net = ControlPlaneNetwork::start(net_cfg, handler.clone())
             .await

@@ -120,6 +120,10 @@ pub(super) struct PipelineOut {
     pub(super) stage_telemetry: Vec<protocol::StageHopTelemetry>,
     /// Client-to-stage-0 (or sum of client-to-stage) network transit microseconds.
     pub(super) client_net_micros: u64,
+    /// Stage-to-stage hops executed directly (`Stage i -> Stage i+1`).
+    pub(super) direct_hops: usize,
+    /// Stage-to-stage hops relayed through the client/gateway.
+    pub(super) relayed_hops: usize,
 }
 
 /// A failure being recovered from; completed once the new route is primed.
@@ -400,6 +404,8 @@ impl SwarmClient {
                     exited_stage: Some(i),
                     stage_telemetry: collected_telemetry,
                     client_net_micros: total_client_net_micros,
+                    direct_hops: 0,
+                    relayed_hops: i,
                 });
             }
             if verify_here.is_some() && resp.verification.is_none() {
@@ -430,6 +436,8 @@ impl SwarmClient {
             exited_stage: None,
             stage_telemetry: collected_telemetry,
             client_net_micros: total_client_net_micros,
+            direct_hops: 0,
+            relayed_hops: route.len().saturating_sub(1),
         })
     }
 
@@ -555,6 +563,8 @@ impl SwarmClient {
                 exited_stage,
                 stage_telemetry: resp.stage_telemetry,
                 client_net_micros,
+                direct_hops: exited_stage.unwrap_or_else(|| route.len().saturating_sub(1)),
+                relayed_hops: 0,
             });
         }
         if verify.is_some() && resp.verification.is_none() {
@@ -567,6 +577,8 @@ impl SwarmClient {
             exited_stage: None,
             stage_telemetry: resp.stage_telemetry,
             client_net_micros,
+            direct_hops: route.len().saturating_sub(1),
+            relayed_hops: 0,
         })
     }
 
@@ -1304,6 +1316,8 @@ impl SwarmClient {
         st.run
             .stage_telemetry
             .record(&st.route, &out.stage_telemetry, out.client_net_micros);
+        st.run.report.direct_hops += out.direct_hops;
+        st.run.report.relayed_hops += out.relayed_hops;
         if let Some(decision) = out.early_exit {
             let exited_stage = out.exited_stage.unwrap_or(0);
             let new_stage_offset = p.saturating_add(1);
@@ -1659,15 +1673,21 @@ impl SwarmClient {
             self.net.mark_peer_unhealthy(peer);
             self.net.transport().disconnect(peer);
         }
-        // Everyone answered: the fault is in a stage-to-stage link, so stop
-        // depending on it and relay through this node instead.
+        // Everyone answered: the fault is in a stage-to-stage link, so relay
+        // through this node without discarding healthy stage KV caches.
         let audit_removed = st
             .route
             .iter()
             .any(|s| self.net.registry().is_quarantined(&s.peer_id));
-        if !is_layer_mismatch && st.chain && dead.is_empty() && !audit_removed {
+        let route_relay_only = !is_layer_mismatch && st.chain && dead.is_empty() && !audit_removed;
+        if route_relay_only {
             warn!("direct stage chaining failed with all stages alive; relaying via the client");
             st.chain = false;
+            if st.synced {
+                st.needs_reset = false;
+                st.pending = None;
+                return Ok(());
+            }
         }
 
         let new_route = if is_layer_mismatch {

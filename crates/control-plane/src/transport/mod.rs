@@ -473,10 +473,11 @@ impl Shared {
             pool.remove(&peer);
             if matches!(
                 conn.close_reason(),
-                Some(
-                    quinn::ConnectionError::ApplicationClosed(_)
-                        | quinn::ConnectionError::ConnectionClosed(_)
-                )
+                Some(quinn::ConnectionError::ApplicationClosed(ref frame))
+                    if frame.error_code == 0u32.into()
+            ) || matches!(
+                conn.close_reason(),
+                Some(quinn::ConnectionError::ConnectionClosed(_))
             ) {
                 lock(&self.departed).insert(peer);
             }
@@ -1050,10 +1051,14 @@ impl QuicTransport {
     }
 
     /// Whether `peer` closed its connection to us on purpose (it shut down or
-    /// hung up) and has not connected since. Such a peer is gone for good;
-    /// a peer that merely went silent is not reported here.
+    /// Returns `true` if `peer` is marked as having departed.
     pub fn has_departed(&self, peer: &str) -> bool {
         lock(&self.shared.departed).contains(peer)
+    }
+
+    /// Clear any departed marker for `peer` prior to an intentional on-demand redial.
+    pub fn clear_departed(&self, peer: &str) {
+        lock(&self.shared.departed).remove(peer);
     }
 
     /// Whether a live pooled connection to `peer` exists.

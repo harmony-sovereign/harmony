@@ -7,11 +7,11 @@
 # or run the built binary directly, which this file does not affect.
 RAYON_NUM_THREADS = { value = "1", force = false }
 
-# Air-gapped / offline vendoring seam (populated in M3 via `cargo vendor` for
+# Air-gapped / offline vendoring (populated via `cargo vendor --locked vendor` for
 # `cargo build --release --locked --offline` in Dockerfile):
-# [source.crates-io]
-# replace-with = "vendored-sources"
-#
-# [source.vendored-sources]
-# directory = "vendor"
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor-crates"
 

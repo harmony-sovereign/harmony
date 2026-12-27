@@ -1283,3 +1283,65 @@ async fn quic_transport_peer_link_stats_samples_live_connection() {
     client.shutdown().await;
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn cve_2026_142232_transport_enforces_allowlist_and_bounded_stream_windows() {
+    let cfg = TransportConfig::default();
+    assert_eq!(cfg.max_concurrent_streams, 256);
+    assert_eq!(cfg.stream_receive_window_bytes, 8 * 1024 * 1024);
+    assert_eq!(cfg.connection_receive_window_bytes, 32 * 1024 * 1024);
+
+    // Allowlist-gated server must reject non-allowlisted peers at TLS handshake
+    // before any QUIC stream or frame is ever processed.
+    let allowlist = Arc::new(std::sync::RwLock::new(Some(
+        std::collections::HashSet::new(),
+    )));
+    let acl = PeerTlsAcl {
+        allowed_peers: allowlist.clone(),
+        revoked_peers: Arc::new(std::sync::RwLock::new(std::collections::HashSet::new())),
+    };
+    let server = QuicTransport::bind_with_admission_and_acl(
+        loopback(),
+        cfg.clone(),
+        Arc::new(Echo),
+        None,
+        Some(acl),
+    )
+    .unwrap();
+    let client = node(cfg);
+    if let Ok(peer) = client.connect(server.local_addr().unwrap(), None).await {
+        let ping_err = client
+            .request(&peer, &Message::Ping(Ping { nonce: 1 }))
+            .await
+            .expect_err("non-allowlisted peer must be rejected before processing any stream");
+        assert!(
+            matches!(
+                ping_err,
+                TransportError::Io(_)
+                    | TransportError::Connect(_)
+                    | TransportError::NoConnection(_)
+            ),
+            "expected connection/stream rejection, got {ping_err:?}"
+        );
+    }
+
+    // Adding the client to the allowlist permits ordered bidirectional stream RPCs.
+    allowlist
+        .write()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .insert(client.local_peer_id().clone());
+    let peer = client
+        .connect(server.local_addr().unwrap(), None)
+        .await
+        .unwrap();
+    let reply = client
+        .request(&peer, &Message::Ping(Ping { nonce: 99 }))
+        .await
+        .unwrap();
+    assert_eq!(reply, Message::Pong(Pong { nonce: 99 }));
+
+    client.shutdown().await;
+    server.shutdown().await;
+}

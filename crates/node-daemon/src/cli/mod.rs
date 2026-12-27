@@ -278,6 +278,11 @@ pub struct CliArgs {
     #[arg(long, default_value = "0.0.0.0:7777", value_name = "HOST:PORT")]
     pub listen_addr: String,
 
+    /// Explicit `HOST:PORT` advertised to peers for direct Stage `i -> i+1` dialing
+    /// (also `HARMONY_ADVERTISE_ADDR`; overrides `0.0.0.0` in K3s CNI / LAN / NAT).
+    #[arg(long, value_name = "HOST:PORT", global = true)]
+    pub advertise_addr: Option<String>,
+
     /// Join an existing swarm using a `swarm://<PEER_ID>@<HOST>:<PORT>?token=<CLUSTER_SECRET>` URI.
     #[arg(long, value_name = "SWARM_URI", global = true)]
     pub join: Option<String>,

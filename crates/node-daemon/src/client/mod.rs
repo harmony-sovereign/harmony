@@ -239,6 +239,12 @@ pub struct GenerationReport {
     pub total_network_ms: f64,
     /// Number of adjacent stage transitions crossing distinct host IPs.
     pub cross_host_hops: usize,
+    /// Total stage-to-stage hops executed directly (`Stage i -> Stage i+1`) without gateway relay.
+    pub direct_hops: usize,
+    /// Total stage-to-stage hops relayed through the client/gateway.
+    pub relayed_hops: usize,
+    /// Total QUIC packet retransmissions observed across pipeline hops.
+    pub retransmits: u64,
     /// Dominant activation wire quantization format used (`"aswt-int8"`, `"fp16"`, or `"fp32"`).
     pub wire_quant_used: &'static str,
 }
@@ -1226,6 +1232,12 @@ impl SwarmClient {
         run.report.total_compute_ms = run.stage_telemetry.total_compute_ms();
         run.report.total_network_ms = run.stage_telemetry.total_network_ms();
         run.report.cross_host_hops = run.stage_telemetry.cross_host_hops;
+        run.report.retransmits = run
+            .stage_telemetry
+            .stages
+            .iter()
+            .map(|s| s.retransmits)
+            .sum();
         run.report.wire_quant_used = run.stage_telemetry.wire_quant_used();
         run.report.stage_metrics = run.stage_telemetry.stages;
         run.report

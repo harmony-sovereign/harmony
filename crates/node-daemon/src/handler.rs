@@ -11,7 +11,7 @@ use crate::lora_sync::AdapterStore;
 use crate::rag::KnowledgeState;
 use async_trait::async_trait;
 use compute_plane::KvCacheManager;
-use control_plane::{dialable_addr, ControlPlaneNetwork, RequestHandler, TransportError};
+use control_plane::{ControlPlaneNetwork, RequestHandler};
 use knowledge_plane::{decompress_payload_zstd, EmbeddingProvider};
 use latency_engine::ActivationQuantizer;
 use protocol::{
@@ -36,8 +36,6 @@ pub const KV_CAPACITY_TOKENS: u32 = 8192;
 
 /// Longest chain of downstream stages a forward may name.
 pub const MAX_CHAIN_HOPS: usize = 16;
-/// Handshake bound when a stage dials its next hop.
-const HOP_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 /// Most draft tokens one fused verification may carry.
 pub const MAX_VERIFY_TOKENS: usize = 64;
 /// Bounds on untrusted sub-query inputs.
@@ -1117,103 +1115,28 @@ impl NodeHandler {
         prompt_token_len: u32,
         wire_dtype: Option<WireDType>,
     ) -> Message {
-        let Some(net) = self.network() else {
-            return Message::error(
-                RpcErrorCode::RouteFailed,
-                "direct chaining is unavailable on this node",
-            );
-        };
-        let Some((next, rest)) = hops.split_first() else {
-            return Message::error(RpcErrorCode::BadRequest, "empty hop list");
-        };
-        if !next.layer_range.is_valid() || next.layer_range.start != mine.end {
-            return Message::error(
-                RpcErrorCode::BadRequest,
-                format!(
-                    "next hop {:?} does not continue after layers {mine:?}",
-                    next.layer_range
-                ),
-            );
-        }
-        if &next.peer_id == net.local_peer_id() {
-            return Message::error(RpcErrorCode::BadRequest, "chain loops back to this node");
-        }
-        if let Err(reason) = Self::ensure_connected(&net, next).await {
-            return Message::error(
-                RpcErrorCode::RouteFailed,
-                format!("hop {} unreachable: {reason}", short(&next.peer_id)),
-            );
-        }
-
-        let request = Message::ForwardRequest(ForwardRequest {
-            session_id,
-            sequence_offset,
-            layer_range: next.layer_range,
-            activations,
-            remaining_hops: rest.to_vec(),
-            verify_draft_tokens,
-            discard_output,
-            repetition_penalty,
-            penalty_tokens,
-            draft_id,
-            draft_probs,
-            adapter_id,
-            early_exit_threshold,
-            grammar,
-            prompt_token_len,
-            wire_dtype,
-        });
-        // Each further stage adds one nested exchange to the same call.
-        let timeout = net.transport().request_timeout() * (rest.len() as u32 + 1);
-        match net
-            .transport()
-            .request_with_timeout(&next.peer_id, &request, timeout)
-            .await
-        {
-            Ok(reply @ Message::ForwardResponse(_)) => reply,
-            Ok(other) => Message::error(
-                RpcErrorCode::RouteFailed,
-                format!(
-                    "hop {} answered a forward with {:?}",
-                    short(&next.peer_id),
-                    other.message_type()
-                ),
-            ),
-            // A stage further down already explained itself; keep its code.
-            Err(TransportError::Remote { code, message }) => {
-                Message::error(code, format!("via {}: {message}", short(&next.peer_id)))
-            }
-            Err(e) => Message::error(
-                RpcErrorCode::RouteFailed,
-                format!("hop {} failed: {e}", short(&next.peer_id)),
-            ),
-        }
-    }
-
-    async fn ensure_connected(
-        net: &Arc<ControlPlaneNetwork>,
-        hop: &PipelineHop,
-    ) -> Result<(), String> {
-        if net.transport().is_connected(&hop.peer_id) {
-            return Ok(());
-        }
-        if net.transport().has_departed(&hop.peer_id) {
-            return Err("the peer closed its connection".into());
-        }
-        let registered = net
-            .registry()
-            .capability_of(&hop.peer_id)
-            .ok_or("not a peer registered with this node")?;
-        let addr = dialable_addr(&registered.listen_addr)
-            .or_else(|| dialable_addr(&hop.listen_addr))
-            .ok_or("no dialable address")?;
-        // Bounded well below a request timeout: a dead hop must fail the chain
-        // quickly so the client can recover, not hold it for a full handshake.
-        net.transport()
-            .connect_within(addr, Some(&hop.peer_id), HOP_DIAL_TIMEOUT)
-            .await
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        crate::stage_chain::StageChainTransport::forward_next_hop(
+            self.network().as_ref(),
+            crate::stage_chain::StageForwardParams {
+                session_id,
+                sequence_offset,
+                mine,
+                activations,
+                hops,
+                verify_draft_tokens,
+                discard_output,
+                repetition_penalty,
+                penalty_tokens,
+                draft_id,
+                draft_probs,
+                adapter_id,
+                early_exit_threshold,
+                grammar,
+                prompt_token_len,
+                wire_dtype,
+            },
+        )
+        .await
     }
 
     async fn verify(&self, req: VerifyBatchRequest) -> Message {

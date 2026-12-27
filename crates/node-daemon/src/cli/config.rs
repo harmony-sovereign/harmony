@@ -14,6 +14,7 @@ pub struct Config {
     pub mode: NodeMode,
     pub layers: Option<(u16, u16)>,
     pub listen_addr: String,
+    pub advertise_addr: Option<String>,
     pub bootstrap_peers: Vec<String>,
     pub kv_quant: KvQuantMode,
     pub cache_type_k: protocol::KvCacheDType,
@@ -272,6 +273,7 @@ impl Default for Config {
             mode: NodeMode::Hybrid,
             layers: None,
             listen_addr: "127.0.0.1:0".to_string(),
+            advertise_addr: None,
             bootstrap_peers: Vec::new(),
             kv_quant: KvQuantMode::Auto,
             cache_type_k: protocol::KvCacheDType::F16,
@@ -711,10 +713,33 @@ impl From<CliArgs> for Config {
             })
             .or(shared_kv_cache_type)
             .unwrap_or_default();
+        let advertise_addr = a.advertise_addr.or_else(|| {
+            std::env::var("HARMONY_ADVERTISE_ADDR")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        });
+        if let Some(ref adv) = advertise_addr {
+            if let Ok(parsed) = adv.parse::<std::net::SocketAddr>() {
+                if parsed.port() == 0 || parsed.ip().is_unspecified() || parsed.ip().is_multicast()
+                {
+                    warn!(
+                        advertise_addr = %adv,
+                        "ignoring non-dialable --advertise-addr"
+                    );
+                }
+            } else {
+                warn!(
+                    advertise_addr = %adv,
+                    "ignoring unparseable --advertise-addr (expected HOST:PORT)"
+                );
+            }
+        }
         Self {
             mode,
             layers,
             listen_addr: a.listen_addr,
+            advertise_addr,
             bootstrap_peers,
             kv_quant: a.kv_quant,
             cache_type_k,

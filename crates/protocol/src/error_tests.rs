@@ -37,3 +37,21 @@ fn sanitize_peer_error_handles_empty_and_truncates_long_messages() {
     assert_eq!(truncated.len(), MAX_SANITIZED_PEER_ERROR_LEN);
     assert!(truncated.ends_with("..."));
 }
+
+#[test]
+fn sanitize_peer_error_handles_unc_paths_unclosed_os_error_and_multibyte_truncation() {
+    let unc = sanitize_peer_error("Internal", r"failed to access \\fileserver\share\key.pem");
+    assert!(!unc.contains(r"\\fileserver"));
+    assert!(unc.contains("[REDACTED_PATH]"));
+
+    let unclosed = sanitize_peer_error("Internal", "io failure (os error 13");
+    assert!(unclosed.contains("io failure"));
+
+    // Multibyte UTF-8 boundary near MAX_SANITIZED_PEER_ERROR_LEN
+    let mut multibyte = "a".repeat(MAX_SANITIZED_PEER_ERROR_LEN - 4);
+    multibyte.push('🦀'); // 4 bytes, straddles MAX_SANITIZED_PEER_ERROR_LEN - 3
+    multibyte.push_str("tail");
+    let truncated = sanitize_peer_error("BadRequest", &multibyte);
+    assert!(truncated.len() <= MAX_SANITIZED_PEER_ERROR_LEN);
+    assert!(truncated.ends_with("..."));
+}

@@ -19,6 +19,7 @@ pub mod rag;
 pub mod rebalance_handler;
 pub mod rlm_dispatch;
 pub mod rlm_planner;
+pub mod stage_chain;
 pub mod supervisor;
 
 pub use cli::{Config, NodeMode};
