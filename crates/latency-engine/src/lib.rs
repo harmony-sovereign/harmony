@@ -9,6 +9,7 @@
 pub mod audit;
 pub mod kv_compass;
 pub mod link_quality;
+pub mod moe_placement;
 pub mod path_solver;
 pub mod pd_scheduler;
 pub mod placement;
@@ -21,6 +22,11 @@ pub use kv_compass::{select_stage_zero_replica, KvCompassSelection, StageZeroRep
 pub use link_quality::{
     link_penalty_ms, LinkHealthSample, LinkHealthSnapshot, LinkHysteresisConfig,
     LinkQualityEstimator, LinkStabilityState,
+};
+pub use moe_placement::{
+    select_expert_route, EntropyAwareReplicaPlanner, ExpertPlacementError, ExpertPlacementPolicy,
+    ExpertReplicaAssignment, ExpertRouteDecision, ExpertRouteTarget, LayerActivationSummary,
+    LayerReplicaPlan, NodeExpertBudget, MAX_EXPERT_REPLICA_SLOTS,
 };
 pub use path_solver::{
     queue_aware_replica_score_ms, solve_min_latency_pipeline,

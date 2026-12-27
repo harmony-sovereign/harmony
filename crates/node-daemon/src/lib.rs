@@ -12,6 +12,7 @@ pub mod handler;
 pub mod hf_fetch;
 pub mod http_api;
 pub mod lora_sync;
+pub mod moe_migration;
 pub mod onboarding;
 pub mod orchestrator;
 pub mod profiler;

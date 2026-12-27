@@ -63,9 +63,10 @@ pub use lora::{LoraAdapterRegistry, LoraLinearDelta, LoraTarget};
 pub use moe::{
     classify_tensor_role, compute_role_aware_moe_plan, extract_gguf_moe_geometries,
     extract_hf_moe_geometries, merge_expert_outputs, DualMicroBatchCoordinator,
-    ExpertBranchSplitter, ExpertContribution, ExpertExecBranch, ExpertOutputAccumulator,
-    ExpertSplitDecision, LayerExpertSplit, MicroBatchRange, MoeDynamicPlacementPolicy, MoeError,
-    RoleAwareMoePlan, RooflineExpertSplitter, DEFAULT_MAX_MERGE_SCRATCH_BYTES,
+    ExpertActivationMap, ExpertBranchSplitter, ExpertContribution, ExpertExecBranch,
+    ExpertOutputAccumulator, ExpertSplitDecision, LayerExpertSplit, MicroBatchRange,
+    MoeDynamicPlacementPolicy, MoeError, RoleAwareMoePlan, RooflineExpertSplitter,
+    DEFAULT_ACTIVATION_DECAY, DEFAULT_MAX_MERGE_SCRATCH_BYTES, MAX_ACTIVATION_MAP_CELLS,
 };
 pub use path_safety::{
     is_sha256_hex, is_valid_gguf_filename, is_valid_safetensors_filename, load_sha256sums_from_dir,
