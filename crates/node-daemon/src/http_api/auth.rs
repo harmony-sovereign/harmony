@@ -326,9 +326,12 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     value.strip_prefix("Bearer ")
 }
 
-/// Compare two bearer tokens in constant time using `subtle::ConstantTimeEq`.
+/// Compare two bearer tokens in constant time over fixed-length BLAKE3 digests
+/// using `subtle::ConstantTimeEq`, preventing length-oracle side-channel leaks.
 pub(super) fn constant_time_token_eq(provided: &str, expected: &str) -> bool {
-    bool::from(provided.as_bytes().ct_eq(expected.as_bytes()))
+    let provided_digest = blake3::hash(provided.as_bytes());
+    let expected_digest = blake3::hash(expected.as_bytes());
+    bool::from(provided_digest.as_bytes().ct_eq(expected_digest.as_bytes()))
 }
 
 pub(super) async fn authorize_and_rate_limit(

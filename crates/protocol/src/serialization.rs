@@ -42,14 +42,6 @@ fn codec_with_limit(max_len: usize) -> impl Options {
         .with_limit(max_len as u64)
 }
 
-fn codec_allowing_trailing_with_limit(max_len: usize) -> impl Options {
-    bincode::DefaultOptions::new()
-        .with_fixint_encoding()
-        .with_little_endian()
-        .allow_trailing_bytes()
-        .with_limit(max_len as u64)
-}
-
 fn codec() -> impl Options {
     codec_with_limit(MAX_FRAME_LEN)
 }
@@ -75,24 +67,6 @@ fn de_bin_ctrl_with_limit<T: DeserializeOwned>(
             ProtocolError::Serialization(msg)
         }
     })
-}
-
-fn de_bin_ctrl_tolerant_with_limit<T: DeserializeOwned>(
-    tag: MessageType,
-    payload: &[u8],
-    max_len: usize,
-) -> Result<T> {
-    match de_bin_ctrl_with_limit(tag, payload, max_len) {
-        Ok(val) => Ok(val),
-        Err(ProtocolError::Serialization(ref msg))
-            if msg.contains("Slice had bytes remaining after deserialization") =>
-        {
-            codec_allowing_trailing_with_limit(max_len)
-                .deserialize(payload)
-                .map_err(|e| ProtocolError::Serialization(e.to_string()))
-        }
-        Err(e) => Err(e),
-    }
 }
 
 fn ser_into<T: Serialize>(buf: &mut BytesMut, value: &T) -> Result<()> {
@@ -618,8 +592,13 @@ fn decode_binary_activation_parts(body: &Bytes) -> Result<(usize, ActivationHead
         ));
     }
     let ctrl_len = u32::from_le_bytes([body[2], body[3], body[4], body[5]]) as usize;
-    let hdr_start = HEADER_BYTES + 4 + ctrl_len;
-    let payload_start = hdr_start + ACTIVATION_HEADER_BYTES;
+    let hdr_start = HEADER_BYTES
+        .checked_add(4)
+        .and_then(|n| n.checked_add(ctrl_len))
+        .ok_or_else(|| ProtocolError::Frame("binary activation control length overflow".into()))?;
+    let payload_start = hdr_start
+        .checked_add(ACTIVATION_HEADER_BYTES)
+        .ok_or_else(|| ProtocolError::Frame("binary activation header length overflow".into()))?;
     if payload_start > body.len() {
         return Err(ProtocolError::Frame(
             "truncated binary activation control or 40B header".into(),
@@ -682,7 +661,7 @@ pub fn decode_frame_body_bytes_with_limit(body: Bytes, max_len: usize) -> Result
     match kind {
         MessageType::ForwardRequestBin => {
             let (ctrl_end, hdr, data) = decode_binary_activation_parts(&body)?;
-            let ctrl: ForwardRequestControlOwned = de_bin_ctrl_tolerant_with_limit(
+            let ctrl: ForwardRequestControlOwned = de_bin_ctrl_with_limit(
                 MessageType::ForwardRequestBin,
                 &body[HEADER_BYTES + 4..ctrl_end],
                 effective_max,
@@ -804,7 +783,7 @@ pub fn decode_frame_body_bytes_with_limit(body: Bytes, max_len: usize) -> Result
         }
         MessageType::VerifyBatchRequestBin => {
             let (ctrl_end, hdr, data) = decode_binary_activation_parts(&body)?;
-            let ctrl: VerifyBatchRequestControlOwned = de_bin_ctrl_tolerant_with_limit(
+            let ctrl: VerifyBatchRequestControlOwned = de_bin_ctrl_with_limit(
                 MessageType::VerifyBatchRequestBin,
                 &body[HEADER_BYTES + 4..ctrl_end],
                 effective_max,

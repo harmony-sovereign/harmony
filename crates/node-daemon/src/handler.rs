@@ -523,12 +523,19 @@ impl NodeHandler {
         tokio::task::spawn_blocking(move || ActivationQuantizer::dequantize_payload(&payload))
             .await
             .map_err(|e| {
-                Box::new(Message::error(
+                tracing::warn!(error = %e, "dequantize task failed");
+                Box::new(Message::sanitized_error(
                     RpcErrorCode::Internal,
                     format!("dequantize task: {e}"),
                 ))
             })?
-            .map_err(|e| Box::new(Message::error(RpcErrorCode::BadRequest, e.to_string())))
+            .map_err(|e| {
+                tracing::warn!(error = %e, "dequantize payload failed");
+                Box::new(Message::sanitized_error(
+                    RpcErrorCode::BadRequest,
+                    e.to_string(),
+                ))
+            })
     }
 
     async fn to_explicit_wire(
@@ -555,12 +562,19 @@ impl NodeHandler {
         })
         .await
         .map_err(|e| {
-            Box::new(Message::error(
+            tracing::warn!(error = %e, "wire encode task failed");
+            Box::new(Message::sanitized_error(
                 RpcErrorCode::Internal,
                 format!("wire encode task: {e}"),
             ))
         })?
-        .map_err(|e| Box::new(Message::error(RpcErrorCode::Internal, e.to_string())))
+        .map_err(|e| {
+            tracing::warn!(error = %e, "wire encode failed");
+            Box::new(Message::sanitized_error(
+                RpcErrorCode::Internal,
+                e.to_string(),
+            ))
+        })
     }
 
     /// Compress `Fp32` -> `HadamardInt4` (when next hop RTT > 15 ms), `Fp16` (for outlier-bearing
@@ -586,12 +600,19 @@ impl NodeHandler {
         })
         .await
         .map_err(|e| {
-            Box::new(Message::error(
+            tracing::warn!(error = %e, "quantize task failed");
+            Box::new(Message::sanitized_error(
                 RpcErrorCode::Internal,
                 format!("quantize task: {e}"),
             ))
         })?
-        .map_err(|e| Box::new(Message::error(RpcErrorCode::Internal, e.to_string())))
+        .map_err(|e| {
+            tracing::warn!(error = %e, "quantize payload failed");
+            Box::new(Message::sanitized_error(
+                RpcErrorCode::Internal,
+                e.to_string(),
+            ))
+        })
     }
 
     async fn forward(&self, from: &PeerId, req: ForwardRequest) -> Message {
@@ -1337,7 +1358,10 @@ impl NodeHandler {
                 self.stats.rag_queries.fetch_add(1, Ordering::Relaxed);
                 Message::RagQueryResponse(RagQueryResponse { session_id, chunks })
             }
-            Err(e) => Message::error(RpcErrorCode::BadRequest, e.to_string()),
+            Err(e) => {
+                tracing::warn!(error = %e, "rag query failed");
+                Message::sanitized_error(RpcErrorCode::BadRequest, e.to_string())
+            }
         }
     }
 
@@ -1372,8 +1396,14 @@ impl NodeHandler {
         .await
         {
             Ok(Ok(bytes)) => bytes,
-            Ok(Err(e)) => return Message::error(RpcErrorCode::BadRequest, e.to_string()),
-            Err(e) => return Message::error(RpcErrorCode::Internal, e.to_string()),
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "rag ingest decompress failed");
+                return Message::sanitized_error(RpcErrorCode::BadRequest, e.to_string());
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "rag ingest task failed");
+                return Message::sanitized_error(RpcErrorCode::Internal, e.to_string());
+            }
         };
         match knowledge
             .ingest_two_speed(
@@ -1396,7 +1426,10 @@ impl NodeHandler {
                 total_documents: u32::try_from(out.total_documents).unwrap_or(u32::MAX),
                 owner_peer: net.local_peer_id().clone(),
             }),
-            Err(e) => Message::error(RpcErrorCode::BadRequest, e.to_string()),
+            Err(e) => {
+                tracing::warn!(error = %e, "rag ingest failed");
+                Message::sanitized_error(RpcErrorCode::BadRequest, e.to_string())
+            }
         }
     }
 
@@ -1421,7 +1454,10 @@ impl NodeHandler {
         };
         match knowledge.list_local_documents(req.tag_filter).await {
             Ok(documents) => Message::RagDocListResponse(RagDocListResponse { documents }),
-            Err(e) => Message::error(RpcErrorCode::Internal, e.to_string()),
+            Err(e) => {
+                tracing::warn!(error = %e, "rag doc list failed");
+                Message::sanitized_error(RpcErrorCode::Internal, e.to_string())
+            }
         }
     }
 
@@ -1457,7 +1493,10 @@ impl NodeHandler {
                 chunks_removed: u32::try_from(out.chunks_removed).unwrap_or(u32::MAX),
                 total_documents: u32::try_from(out.total_documents).unwrap_or(u32::MAX),
             }),
-            Err(e) => Message::error(RpcErrorCode::Internal, e.to_string()),
+            Err(e) => {
+                tracing::warn!(error = %e, "rag doc delete failed");
+                Message::sanitized_error(RpcErrorCode::Internal, e.to_string())
+            }
         }
     }
 
@@ -1588,7 +1627,8 @@ pub(crate) fn protocol_error(e: ProtocolError) -> Message {
         | ProtocolError::InvalidLayerRange { .. } => RpcErrorCode::BadRequest,
         _ => RpcErrorCode::Internal,
     };
-    Message::error(code, e.to_string())
+    tracing::warn!(?code, error = %e, "protocol error");
+    Message::sanitized_error(code, e.to_string())
 }
 
 #[async_trait]

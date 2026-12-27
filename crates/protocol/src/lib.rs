@@ -24,7 +24,7 @@ pub use activation::{
     MAX_ACTIVATION_RANK, MAX_WIRE_SEQ_LEN, VALID_ACTIVATION_FLAGS,
 };
 pub use codec::{ActivationCodec, CodecError, Fp16Codec, Int8PerTokenCodec};
-pub use error::{ProtocolError, Result};
+pub use error::{sanitize_peer_error, ProtocolError, Result, MAX_SANITIZED_PEER_ERROR_LEN};
 pub use kv_cache::{
     KvCacheConfig, KvCacheDType, KV_Q4_0_BLOCK_BYTES, KV_Q8_0_BLOCK_BYTES, KV_QUANT_BLOCK_SIZE,
 };

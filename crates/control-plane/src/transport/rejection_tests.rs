@@ -4,8 +4,17 @@ use async_trait::async_trait;
 use protocol::{Message, PeerId, RpcErrorCode};
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
+
+static REJECTION_TEST_MUTEX: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+
+async fn lock_rejection_tests() -> tokio::sync::MutexGuard<'static, ()> {
+    REJECTION_TEST_MUTEX
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
+}
 
 struct NoopHandler;
 
@@ -26,6 +35,7 @@ fn test_transport_cfg() -> TransportConfig {
 
 #[tokio::test]
 async fn test_non_allowlisted_client_handshake_emits_warn_with_peer_id_and_remote_addr() {
+    let _test_lock = lock_rejection_tests().await;
     let capture = WarnCaptureSubscriber::default();
     let _guard = tracing::subscriber::set_default(capture.clone());
 
@@ -93,6 +103,7 @@ async fn test_non_allowlisted_client_handshake_emits_warn_with_peer_id_and_remot
 
 #[tokio::test]
 async fn test_repeated_non_allowlisted_handshakes_are_rate_limited() {
+    let _test_lock = lock_rejection_tests().await;
     let capture = WarnCaptureSubscriber::default();
     let _guard = tracing::subscriber::set_default(capture.clone());
 

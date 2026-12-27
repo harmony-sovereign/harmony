@@ -884,6 +884,108 @@ fn forward_response_bin_decodes_both_extended_stage_telemetry_and_legacy_v0_1_3_
 }
 
 #[test]
+fn rejects_trailing_bytes_in_binary_activation_control_headers() {
+    let raw_f16 = TensorPayload::from_f16(vec![1, 1, 2], &[1.0, -1.0]);
+    let fwd_req = Message::ForwardRequest(ForwardRequest {
+        session_id: SessionId(11),
+        sequence_offset: SequenceOffset(3),
+        layer_range: LayerRange { start: 0, end: 4 },
+        activations: raw_f16.clone(),
+        remaining_hops: Vec::new(),
+        verify_draft_tokens: None,
+        discard_output: false,
+        repetition_penalty: 1.0,
+        penalty_tokens: Vec::new(),
+        draft_id: None,
+        draft_probs: Vec::new(),
+        adapter_id: None,
+        early_exit_threshold: 1.0,
+        grammar: None,
+        prompt_token_len: 3,
+        wire_dtype: Some(WireDType::F16),
+    });
+    let chunks = encode_frame_chunks(&fwd_req).unwrap();
+    let mut body = bytes::BytesMut::from(&chunks[0][LEN_PREFIX_BYTES..]);
+    let orig_ctrl_len = u32::from_le_bytes(body[2..6].try_into().unwrap()) as usize;
+    let ctrl_end = HEADER_BYTES + 4 + orig_ctrl_len;
+    let mut tampered = bytes::BytesMut::new();
+    tampered.extend_from_slice(&body[..2]);
+    tampered.extend_from_slice(&((orig_ctrl_len + 1) as u32).to_le_bytes());
+    tampered.extend_from_slice(&body[6..ctrl_end]);
+    tampered.extend_from_slice(&[0xAA]); // trailing junk byte inside control block
+    tampered.extend_from_slice(&body[ctrl_end..]);
+    tampered.extend_from_slice(&chunks[1]);
+    assert!(
+        matches!(
+            decode_frame_body_bytes(tampered.freeze()),
+            Err(ProtocolError::Serialization(_))
+        ),
+        "ForwardRequestBin must reject trailing bytes in control block"
+    );
+
+    let verify_req = Message::VerifyBatchRequest(VerifyBatchRequest {
+        batch: SpeculativeBatch {
+            tokens: vec![1, 2],
+            session_id: SessionId(11),
+            sequence_offset: 3,
+        },
+        activations: raw_f16,
+        repetition_penalty: 1.0,
+        penalty_tokens: Vec::new(),
+        adapter_id: None,
+        grammar: None,
+        prompt_token_len: 3,
+    });
+    let v_chunks = encode_frame_chunks(&verify_req).unwrap();
+    body = bytes::BytesMut::from(&v_chunks[0][LEN_PREFIX_BYTES..]);
+    let v_ctrl_len = u32::from_le_bytes(body[2..6].try_into().unwrap()) as usize;
+    let v_ctrl_end = HEADER_BYTES + 4 + v_ctrl_len;
+    let mut v_tampered = bytes::BytesMut::new();
+    v_tampered.extend_from_slice(&body[..2]);
+    v_tampered.extend_from_slice(&((v_ctrl_len + 1) as u32).to_le_bytes());
+    v_tampered.extend_from_slice(&body[6..v_ctrl_end]);
+    v_tampered.extend_from_slice(&[0xBB]);
+    v_tampered.extend_from_slice(&body[v_ctrl_end..]);
+    v_tampered.extend_from_slice(&v_chunks[1]);
+    assert!(
+        matches!(
+            decode_frame_body_bytes(v_tampered.freeze()),
+            Err(ProtocolError::Serialization(_))
+        ),
+        "VerifyBatchRequestBin must reject trailing bytes in control block"
+    );
+}
+
+#[test]
+fn rejects_binary_activation_overflow_and_truncation_without_panicking() {
+    assert!(parse_frame_len(u32::MAX.to_be_bytes()).is_err());
+    assert!(parse_frame_len_with_limit(
+        ((MAX_UNADMITTED_FRAME_LEN + 1) as u32).to_be_bytes(),
+        MAX_UNADMITTED_FRAME_LEN
+    )
+    .is_err());
+
+    // ctrl_len = u32::MAX must fail cleanly without overflow/OOM.
+    let mut overflow_body = bytes::BytesMut::new();
+    overflow_body.extend_from_slice(&[WIRE_VERSION, MessageType::ForwardRequestBin as u8]);
+    overflow_body.extend_from_slice(&u32::MAX.to_le_bytes());
+    overflow_body.extend_from_slice(&[0u8; ACTIVATION_HEADER_BYTES]);
+    assert!(matches!(
+        decode_frame_body_bytes(overflow_body.freeze()),
+        Err(ProtocolError::Frame(_))
+    ));
+
+    // Truncated body shorter than header + ctrl_len + ACTIVATION_HEADER_BYTES.
+    let mut trunc_body = bytes::BytesMut::new();
+    trunc_body.extend_from_slice(&[WIRE_VERSION, MessageType::ForwardResponseBin as u8]);
+    trunc_body.extend_from_slice(&16u32.to_le_bytes());
+    assert!(matches!(
+        decode_frame_body_bytes(trunc_body.freeze()),
+        Err(ProtocolError::Frame(_))
+    ));
+}
+
+#[test]
 fn test_load_metrics_kv_quant_and_forward_steps_wire_roundtrip() {
     let msg = Message::PeerHeartbeat(PeerHeartbeat {
         capability: capability(),

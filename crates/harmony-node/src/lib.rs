@@ -158,11 +158,17 @@ impl RequestHandler for ContributorRequestHandler {
                         self.index.served_queries.fetch_add(1, Ordering::Relaxed);
                         Message::RagQueryResponse(RagQueryResponse { session_id, chunks })
                     }
-                    Ok(Err(err)) => Message::error(RpcErrorCode::BadRequest, err.to_string()),
-                    Err(err) => Message::error(
-                        RpcErrorCode::Internal,
-                        format!("knowledge search task panicked: {err}"),
-                    ),
+                    Ok(Err(err)) => {
+                        tracing::warn!(error = %err, "embedded knowledge search failed");
+                        Message::sanitized_error(RpcErrorCode::BadRequest, err.to_string())
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "embedded knowledge search task panicked");
+                        Message::sanitized_error(
+                            RpcErrorCode::Internal,
+                            format!("knowledge search task panicked: {err}"),
+                        )
+                    }
                 }
             }
             _ => Message::error(

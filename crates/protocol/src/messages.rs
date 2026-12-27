@@ -841,4 +841,14 @@ impl Message {
             message: message.into(),
         })
     }
+
+    /// Construct a `Message::Error` whose payload has been passed through
+    /// [`crate::error::sanitize_peer_error`] to strip host paths, secrets, and backtraces.
+    pub fn sanitized_error(code: RpcErrorCode, raw: impl AsRef<str>) -> Self {
+        let label = format!("{code:?}");
+        Message::Error(RpcError {
+            code,
+            message: crate::error::sanitize_peer_error(&label, raw.as_ref()),
+        })
+    }
 }
