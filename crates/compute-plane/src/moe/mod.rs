@@ -7,12 +7,19 @@
 
 pub mod geometry;
 pub mod plan;
+pub mod splitter;
 
 #[cfg(test)]
 mod geometry_plan_tests;
+#[cfg(test)]
+mod splitter_tests;
 
 pub use geometry::{classify_tensor_role, extract_gguf_moe_geometries, extract_hf_moe_geometries};
 pub use plan::{compute_role_aware_moe_plan, LayerExpertSplit, RoleAwareMoePlan};
+pub use splitter::{
+    ExpertBranchSplitter, ExpertExecBranch, ExpertSplitDecision, MoeDynamicPlacementPolicy,
+    RooflineExpertSplitter,
+};
 
 /// Unified error type for the Hybrid MoE engine.
 #[derive(Debug, thiserror::Error)]

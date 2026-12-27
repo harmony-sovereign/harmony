@@ -129,6 +129,7 @@ pub struct OffloadTelemetry {
     pub offload_h2d_ms: f64,
     pub offload_activation_bounce_bytes: u64,
     pub offload_cache_thrash_fallbacks: u64,
+    pub moe_thrash_fallbacks: u64,
     pub offload_phase_switches: u64,
     pub offload_mode: OffloadMode,
 }

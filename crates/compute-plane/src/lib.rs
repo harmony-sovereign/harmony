@@ -62,7 +62,9 @@ pub use loader::{
 pub use lora::{LoraAdapterRegistry, LoraLinearDelta, LoraTarget};
 pub use moe::{
     classify_tensor_role, compute_role_aware_moe_plan, extract_gguf_moe_geometries,
-    extract_hf_moe_geometries, LayerExpertSplit, MoeError, RoleAwareMoePlan,
+    extract_hf_moe_geometries, ExpertBranchSplitter, ExpertExecBranch, ExpertSplitDecision,
+    LayerExpertSplit, MoeDynamicPlacementPolicy, MoeError, RoleAwareMoePlan,
+    RooflineExpertSplitter,
 };
 pub use path_safety::{
     is_sha256_hex, is_valid_gguf_filename, is_valid_safetensors_filename, load_sha256sums_from_dir,
