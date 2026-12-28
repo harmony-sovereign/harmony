@@ -4,13 +4,36 @@ import type {
   ResourcePreset,
   SaveProfileRequest,
   SetupRecommendation,
+  SwarmStatus,
   WizardViewMode,
   WorkloadKind,
 } from "../shared/types.js";
+import {
+  analyzeLayerCoverage,
+  buildAugmentedCommands,
+  countRestartRequiredChanges,
+  type CpuRepackMode,
+  DEFAULT_ENGINE_SETTINGS,
+  deriveClusterComputeSummary,
+  type EngineSettings,
+  generateLauncherScript,
+  getEngineStateBadges,
+  isMoeModel,
+  isPinnedSha,
+  type LayerSliceInput,
+  type MoeSplitMode,
+  type OffloadMode,
+  parseLayerInput,
+  resolveDynamicEndpoints,
+  type ShellTarget,
+  type SpilloverPolicy,
+  type WireQuantMode,
+} from "./setup-wizard-model.js";
 
 const WIZARD_DISMISSED_KEY = "harmony.wizard.dismissed";
+const SLICE_PALETTE = ["#059669", "#0284c7", "#7c3aed", "#d97706", "#0d9488", "#db2777"];
 
-export type ShellTarget = "posix" | "windows";
+export type { ShellTarget };
 
 export function detectDefaultShellTarget(): ShellTarget {
   if (typeof navigator === "undefined") return "posix";
@@ -53,12 +76,12 @@ export function buildClusterSecretHint(shell: ShellTarget): { label: string; sni
   if (shell === "windows") {
     return {
       label: "Non-loopback (0.0.0.0) admission requires the same --cluster-secret on all nodes:",
-      snippet: "$env:CLUSTER_SECRET = (openssl rand -hex 32)",
+      snippet: "$env:HARMONY_CLUSTER_SECRET = (openssl rand -hex 32)",
     };
   }
   return {
     label: "Non-loopback (0.0.0.0) admission requires the same --cluster-secret on all nodes:",
-    snippet: "export CLUSTER_SECRET=$(openssl rand -hex 32)",
+    snippet: "export HARMONY_CLUSTER_SECRET=$(openssl rand -hex 32)",
   };
 }
 
@@ -88,7 +111,7 @@ function copyText(text: string, statusEl: HTMLElement, label: string): void {
     void navigator.clipboard
       .writeText(text)
       .then(() => {
-        statusEl.textContent = `Copied ${label}.`;
+        statusEl.textContent = `Copied ${label}`;
       })
       .catch(() => {
         statusEl.textContent = `${label}: ${text}`;
@@ -97,6 +120,21 @@ function copyText(text: string, statusEl: HTMLElement, label: string): void {
     statusEl.textContent = `${label}: ${text}`;
   }
 }
+
+function triggerDownload(filename: string, content: string, mimeType: string): void {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+const GPU_ICON_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2"/><circle cx="9" cy="12" r="2.5"/><path d="M15 10h3M15 14h3M7 18v2M17 18v2"/></svg>`;
+const CPU_ICON_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1.5"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>`;
 
 export class SetupWizardController {
   private readonly overlayEl: HTMLElement;
@@ -110,7 +148,8 @@ export class SetupWizardController {
   private readonly detailedViewEl: HTMLElement;
   private readonly statusEl: HTMLElement;
   private readonly capacityBannerEl: HTMLElement;
-  private readonly commandsOutputEl: HTMLElement;
+  private readonly layerMapEl: HTMLElement | null;
+  private readonly guidedSummaryEl: HTMLElement | null;
   private readonly hardwareTableEl: HTMLElement;
   private readonly modelsTableEl: HTMLElement;
   private readonly ramSliderEl: HTMLInputElement;
@@ -119,20 +158,44 @@ export class SetupWizardController {
   private readonly vramValueEl: HTMLElement;
   private readonly ragTokensEl: HTMLInputElement;
   private readonly layersInputEl: HTMLInputElement;
+  private readonly layersValidationEl: HTMLElement | null;
+  private readonly spilloverSelectEl: HTMLSelectElement | null;
+  private readonly spilloverWarningEl: HTMLElement | null;
+  private readonly offloadSelectEl: HTMLSelectElement | null;
+  private readonly offloadStateEl: HTMLElement | null;
+  private readonly wireQuantSelectEl: HTMLSelectElement | null;
+  private readonly noLanDiscoveryEl: HTMLInputElement | null;
+  private readonly hfRevisionEl: HTMLInputElement | null;
+  private readonly revisionWarningEl: HTMLElement | null;
+  private readonly moeDetailsEl: HTMLDetailsElement | null;
+  private readonly moeStateEl: HTMLElement | null;
+  private readonly moeSplitSelectEl: HTMLSelectElement | null;
+  private readonly moeRepackSelectEl: HTMLSelectElement | null;
+  private readonly moeReplicasInputEl: HTMLInputElement | null;
+  private readonly moeReplicasDecBtn: HTMLButtonElement | null;
+  private readonly moeReplicasIncBtn: HTMLButtonElement | null;
+  private readonly restartDiffEl: HTMLElement | null;
+  private readonly commandsDrawerEl: HTMLElement | null;
+  private readonly toggleCommandsBtn: HTMLButtonElement | null;
+  private readonly copyActiveCmdBtn: HTMLButtonElement | null;
+  private readonly downloadLauncherBtn: HTMLButtonElement | null;
+  private readonly applySetupBtn: HTMLButtonElement;
   private readonly cmdTabsEl: HTMLElement;
   private readonly secretHintEl: HTMLElement | null;
   private readonly cmdPreviewEl: HTMLElement;
   private readonly endpointsListEl: HTMLElement;
-  private readonly applySimpleBtn: HTMLButtonElement;
-  private readonly applyDetailedBtn: HTMLButtonElement;
 
   private rec: SetupRecommendation | null = null;
+  private liveStatus: SwarmStatus | null = null;
+  private readyzReady: boolean | null = null;
   private viewMode: WizardViewMode = "simple";
   private shellTarget: ShellTarget = detectDefaultShellTarget();
   private workload: WorkloadKind = "all-rounder";
   private preset: ResourcePreset = "balanced";
   private selectedModelId = "";
   private activeCmdIndex = 0;
+  private commandsDrawerOpen = false;
+  private engineSettings: EngineSettings = { ...DEFAULT_ENGINE_SETTINGS };
 
   constructor() {
     this.overlayEl = mustGetElementById("setup-wizard-overlay");
@@ -146,7 +209,8 @@ export class SetupWizardController {
     this.detailedViewEl = mustGetElementById("wizard-detailed-view");
     this.statusEl = mustGetElementById("wizard-status");
     this.capacityBannerEl = mustGetElementById("wizard-capacity-banner");
-    this.commandsOutputEl = mustGetElementById("wizard-commands-output");
+    this.layerMapEl = document.getElementById("wizard-layer-map");
+    this.guidedSummaryEl = document.getElementById("wizard-guided-summary");
     this.hardwareTableEl = mustGetElementById("wizard-hardware-table");
     this.modelsTableEl = mustGetElementById("wizard-models-table");
     this.ramSliderEl = mustGetElementById<HTMLInputElement>("wizard-ram-slider");
@@ -155,12 +219,32 @@ export class SetupWizardController {
     this.vramValueEl = mustGetElementById("wizard-vram-value");
     this.ragTokensEl = mustGetElementById<HTMLInputElement>("wizard-rag-tokens");
     this.layersInputEl = mustGetElementById<HTMLInputElement>("wizard-layers-input");
+    this.layersValidationEl = document.getElementById("wizard-layers-validation");
+    this.spilloverSelectEl = document.getElementById("wizard-spillover-policy") as HTMLSelectElement | null;
+    this.spilloverWarningEl = document.getElementById("wizard-spillover-warning");
+    this.offloadSelectEl = document.getElementById("wizard-offload-mode") as HTMLSelectElement | null;
+    this.offloadStateEl = document.getElementById("wizard-offload-state");
+    this.wireQuantSelectEl = document.getElementById("wizard-wire-quant") as HTMLSelectElement | null;
+    this.noLanDiscoveryEl = document.getElementById("wizard-no-lan-discovery") as HTMLInputElement | null;
+    this.hfRevisionEl = document.getElementById("wizard-hf-revision") as HTMLInputElement | null;
+    this.revisionWarningEl = document.getElementById("wizard-revision-warning");
+    this.moeDetailsEl = document.getElementById("wizard-moe-details") as HTMLDetailsElement | null;
+    this.moeStateEl = document.getElementById("wizard-moe-state");
+    this.moeSplitSelectEl = document.getElementById("wizard-moe-split-mode") as HTMLSelectElement | null;
+    this.moeRepackSelectEl = document.getElementById("wizard-moe-cpu-repack") as HTMLSelectElement | null;
+    this.moeReplicasInputEl = document.getElementById("wizard-moe-expert-replicas") as HTMLInputElement | null;
+    this.moeReplicasDecBtn = document.getElementById("wizard-moe-replicas-dec") as HTMLButtonElement | null;
+    this.moeReplicasIncBtn = document.getElementById("wizard-moe-replicas-inc") as HTMLButtonElement | null;
+    this.restartDiffEl = document.getElementById("wizard-restart-diff");
+    this.commandsDrawerEl = document.getElementById("wizard-commands-drawer");
+    this.toggleCommandsBtn = document.getElementById("wizard-toggle-commands") as HTMLButtonElement | null;
+    this.copyActiveCmdBtn = document.getElementById("wizard-copy-active-cmd") as HTMLButtonElement | null;
+    this.downloadLauncherBtn = document.getElementById("wizard-download-launcher") as HTMLButtonElement | null;
+    this.applySetupBtn = mustGetElementById<HTMLButtonElement>("wizard-apply-setup");
     this.cmdTabsEl = mustGetElementById("wizard-cmd-tabs");
     this.secretHintEl = document.getElementById("wizard-secret-hint");
     this.cmdPreviewEl = mustGetElementById("wizard-cmd-preview");
     this.endpointsListEl = mustGetElementById("wizard-endpoints-list");
-    this.applySimpleBtn = mustGetElementById<HTMLButtonElement>("wizard-apply-simple");
-    this.applyDetailedBtn = mustGetElementById<HTMLButtonElement>("wizard-apply-detailed");
     this.syncShellButtons();
     this.bindEvents();
   }
@@ -169,9 +253,18 @@ export class SetupWizardController {
     return this.rec !== null;
   }
 
+  public updateSwarmStatus(status: SwarmStatus): void {
+    this.liveStatus = status;
+    this.updateHeaderStatus();
+    if (this.rec) {
+      this.renderHeroAndLayerMap(this.rec);
+      this.renderCommandsAndEndpoints(this.rec);
+    }
+  }
+
   public async initOnBoot(): Promise<void> {
     try {
-      const rec = await apiGetRecommendation();
+      const [rec] = await Promise.all([apiGetRecommendation(), this.pollReadyz()]);
       this.applyRecommendation(rec);
       const dismissed = this.isDismissed();
       if (!rec.is_configured && !dismissed) {
@@ -182,6 +275,16 @@ export class SetupWizardController {
       }
     } catch (err) {
       this.statusEl.textContent = err instanceof Error ? err.message : "Advisor unavailable";
+    }
+  }
+
+  private async pollReadyz(): Promise<void> {
+    try {
+      const res = await fetch("/readyz", { headers: { Accept: "application/json" } });
+      const data = (await res.json().catch(() => null)) as { ready?: boolean } | null;
+      this.readyzReady = data?.ready ?? res.ok;
+    } catch {
+      this.readyzReady = null;
     }
   }
 
@@ -219,13 +322,14 @@ export class SetupWizardController {
     this.detailedViewEl.hidden = isSimple;
     this.modeSimpleBtn.classList.toggle("active", isSimple);
     this.modeDetailedBtn.classList.toggle("active", !isSimple);
+    this.modeSimpleBtn.setAttribute("aria-pressed", String(isSimple));
+    this.modeDetailedBtn.setAttribute("aria-pressed", String(!isSimple));
   }
 
   private setShellTarget(target: ShellTarget): void {
     this.shellTarget = target;
     this.syncShellButtons();
     if (this.rec) {
-      this.renderSimpleCommandsOutput(this.rec);
       this.renderCommandsAndEndpoints(this.rec);
     }
   }
@@ -262,7 +366,8 @@ export class SetupWizardController {
     this.modeSimpleBtn.addEventListener("click", () => this.setViewMode("simple"));
     this.modeDetailedBtn.addEventListener("click", () => this.setViewMode("detailed"));
 
-    for (const card of this.overlayEl.querySelectorAll<HTMLElement>("[data-workload]")) {
+    const workloadCards = Array.from(this.overlayEl.querySelectorAll<HTMLElement>("[data-workload]"));
+    workloadCards.forEach((card, idx) => {
       card.addEventListener("click", () => {
         const w = card.dataset.workload as WorkloadKind | undefined;
         if (!w) return;
@@ -270,7 +375,19 @@ export class SetupWizardController {
         this.syncWorkloadActive();
         void this.refreshRecommendation(true);
       });
-    }
+      card.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+          e.preventDefault();
+          workloadCards[(idx + 1) % workloadCards.length]?.focus();
+        } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+          e.preventDefault();
+          workloadCards[(idx - 1 + workloadCards.length) % workloadCards.length]?.focus();
+        } else if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          card.click();
+        }
+      });
+    });
 
     for (const btn of this.overlayEl.querySelectorAll<HTMLElement>("[data-preset]")) {
       btn.addEventListener("click", () => {
@@ -279,6 +396,17 @@ export class SetupWizardController {
         this.preset = p;
         this.syncPresetActive();
         void this.refreshRecommendation(true);
+      });
+    }
+
+    for (const tipBtn of this.overlayEl.querySelectorAll<HTMLButtonElement>("[data-tip-toggle]")) {
+      tipBtn.addEventListener("click", () => {
+        const tipId = tipBtn.dataset.tipToggle;
+        const tipEl = tipId ? document.getElementById(tipId) : null;
+        if (!tipEl) return;
+        const nextHidden = !tipEl.hidden;
+        tipEl.hidden = nextHidden;
+        tipBtn.setAttribute("aria-expanded", String(!nextHidden));
       });
     }
 
@@ -291,12 +419,63 @@ export class SetupWizardController {
       this.vramValueEl.textContent = `${val.toFixed(1)} GB`;
     });
 
-    this.applySimpleBtn.addEventListener("click", () => {
-      void this.saveProfile(false);
+    this.layersInputEl.addEventListener("input", () => this.onEngineSettingChanged());
+    this.spilloverSelectEl?.addEventListener("change", () => this.onEngineSettingChanged());
+    this.offloadSelectEl?.addEventListener("change", () => this.onEngineSettingChanged());
+    this.wireQuantSelectEl?.addEventListener("change", () => this.onEngineSettingChanged());
+    this.noLanDiscoveryEl?.addEventListener("change", () => this.onEngineSettingChanged());
+    this.hfRevisionEl?.addEventListener("input", () => this.onEngineSettingChanged());
+    this.moeSplitSelectEl?.addEventListener("change", () => this.onEngineSettingChanged());
+    this.moeRepackSelectEl?.addEventListener("change", () => this.onEngineSettingChanged());
+    this.moeReplicasInputEl?.addEventListener("input", () => this.onEngineSettingChanged());
+    this.moeReplicasDecBtn?.addEventListener("click", () => {
+      if (!this.moeReplicasInputEl) return;
+      this.moeReplicasInputEl.value = String(Math.max(1, Number(this.moeReplicasInputEl.value || 2) - 1));
+      this.onEngineSettingChanged();
     });
-    this.applyDetailedBtn.addEventListener("click", () => {
-      void this.saveProfile(true);
+    this.moeReplicasIncBtn?.addEventListener("click", () => {
+      if (!this.moeReplicasInputEl) return;
+      this.moeReplicasInputEl.value = String(Math.min(16, Number(this.moeReplicasInputEl.value || 2) + 1));
+      this.onEngineSettingChanged();
     });
+
+    this.toggleCommandsBtn?.addEventListener("click", () => {
+      this.commandsDrawerOpen = !this.commandsDrawerOpen;
+      if (this.commandsDrawerEl) this.commandsDrawerEl.hidden = !this.commandsDrawerOpen;
+      if (this.toggleCommandsBtn) {
+        this.toggleCommandsBtn.textContent = this.commandsDrawerOpen ? "Hide Launch Commands" : "View Launch Commands";
+      }
+    });
+    this.copyActiveCmdBtn?.addEventListener("click", () => {
+      const text = this.cmdPreviewEl.textContent ?? "";
+      if (text) copyText(text, this.statusEl, "launch command");
+    });
+    this.downloadLauncherBtn?.addEventListener("click", () => this.downloadLauncher());
+    this.applySetupBtn.addEventListener("click", () => {
+      void this.saveProfile(this.viewMode === "detailed");
+    });
+  }
+
+  private onEngineSettingChanged(): void {
+    this.engineSettings = {
+      spilloverPolicy: (this.spilloverSelectEl?.value as SpilloverPolicy) ?? "gpu-preferred",
+      wireQuant: (this.wireQuantSelectEl?.value as WireQuantMode) ?? "fp16",
+      offloadMode: (this.offloadSelectEl?.value as OffloadMode) ?? "auto",
+      noLanDiscovery: Boolean(this.noLanDiscoveryEl?.checked),
+      hfRevision: this.hfRevisionEl?.value.trim() ?? "",
+      moeSplitMode: (this.moeSplitSelectEl?.value as MoeSplitMode) ?? "auto",
+      moeCpuRepack: (this.moeRepackSelectEl?.value as CpuRepackMode) ?? "auto",
+      moeExpertReplicas: Math.max(
+        1,
+        Math.min(16, Math.floor(Number(this.moeReplicasInputEl?.value || 2))),
+      ),
+    };
+    if (this.rec) {
+      this.syncEngineBadgesAndWarnings(this.rec);
+      this.renderHeroAndLayerMap(this.rec);
+      this.renderGuidedSummary(this.rec);
+      this.renderCommandsAndEndpoints(this.rec);
+    }
   }
 
   private async refreshRecommendation(preferWorkloadTop = false): Promise<void> {
@@ -304,7 +483,7 @@ export class SetupWizardController {
     try {
       const rec = await apiGetRecommendation({ workload: this.workload, preset: this.preset });
       this.applyRecommendation(rec, preferWorkloadTop);
-      this.statusEl.textContent = rec.is_configured ? "Active profile loaded" : "Ready";
+      this.updateHeaderStatus();
     } catch (err) {
       this.statusEl.textContent = err instanceof Error ? err.message : "Failed to fetch recommendation";
     }
@@ -348,8 +527,7 @@ export class SetupWizardController {
     try {
       const saved = await apiSaveProfile(payload);
       this.applyRecommendation(saved);
-      this.renderSimpleCommandsOutput(saved);
-      this.statusEl.textContent = `Saved active profile (${model.repo_id}).`;
+      this.statusEl.textContent = `Saved profile (${model.repo_id}) - restart workers to reload weights.`;
     } catch (err) {
       this.statusEl.textContent = err instanceof Error ? err.message : "Failed to save profile";
     }
@@ -372,11 +550,13 @@ export class SetupWizardController {
     this.syncWorkloadActive();
     this.syncPresetActive();
     this.syncSliders(rec);
-    this.renderSimpleBanner(rec);
+    this.syncEngineBadgesAndWarnings(rec);
+    this.updateHeaderStatus();
+    this.renderHeroAndLayerMap(rec);
+    this.renderGuidedSummary(rec);
     this.renderHardwareTable(rec);
     this.renderModelsTable(rec);
     this.renderCommandsAndEndpoints(rec);
-    this.renderSimpleCommandsOutput(rec);
   }
 
   private selectedModel(): ModelRecommendation | undefined {
@@ -387,9 +567,39 @@ export class SetupWizardController {
     );
   }
 
+  private updateHeaderStatus(): void {
+    if (!this.rec) return;
+    const peers = this.liveStatus?.peers?.length
+      ? this.liveStatus.peers
+      : this.rec.scan.mesh.peers;
+    const totalLayers =
+      this.liveStatus?.total_layers ??
+      this.selectedModel()?.total_layers ??
+      this.rec.scan.mesh.active_total_layers ??
+      28;
+    const coveredLayers =
+      this.liveStatus?.layer_coverage?.covered_layers ??
+      analyzeLayerCoverage(
+        peers.map((p, idx) => ({
+          label: p.host_ip || `Peer ${idx + 1}`,
+          start: p.layer_range.start,
+          end: p.layer_range.end,
+          isGpu: (p.available_vram_mb || 0) > 0,
+        })),
+        totalLayers,
+      ).coveredCount;
+
+    const isReady = this.readyzReady === true || (totalLayers > 0 && coveredLayers >= totalLayers);
+    const stateWord = isReady ? "Ready" : "Warming up";
+    const peerWord = `${peers.length} ${peers.length === 1 ? "peer" : "peers"}`;
+    this.statusEl.textContent = `${stateWord} · ${peerWord} · ${coveredLayers}/${totalLayers} layers`;
+  }
+
   private syncWorkloadActive(): void {
     for (const card of this.overlayEl.querySelectorAll<HTMLElement>("[data-workload]")) {
-      card.classList.toggle("active", card.dataset.workload === this.workload);
+      const active = card.dataset.workload === this.workload;
+      card.classList.toggle("active", active);
+      card.setAttribute("aria-checked", String(active));
     }
   }
 
@@ -417,108 +627,208 @@ export class SetupWizardController {
     this.layersInputEl.value = rec.suggested_layers === "none" ? "auto" : rec.suggested_layers;
   }
 
-  private renderSimpleBanner(rec: SetupRecommendation): void {
-    const top = rec.recommended_models[0];
-    if (!top) {
+  private syncEngineBadgesAndWarnings(rec: SetupRecommendation): void {
+    const model = this.selectedModel() ?? rec.recommended_models[0];
+    const totalLayers = model?.total_layers ?? 28;
+    const layerCheck = parseLayerInput(this.layersInputEl.value, totalLayers);
+    if (this.layersValidationEl) {
+      this.layersValidationEl.textContent = layerCheck.message;
+      this.layersValidationEl.className = layerCheck.valid
+        ? "inline-validation"
+        : "inline-validation error";
+    }
+
+    if (this.spilloverWarningEl) {
+      if (this.engineSettings.spilloverPolicy === "gpu-only") {
+        this.spilloverWarningEl.textContent =
+          "gpu-only excludes CPU-only workers and forbids RAM overflow.";
+        this.spilloverWarningEl.hidden = false;
+      } else {
+        this.spilloverWarningEl.hidden = true;
+      }
+    }
+
+    const badges = getEngineStateBadges(model, this.engineSettings);
+    if (this.offloadStateEl) {
+      this.offloadStateEl.textContent = badges.offloadBadge;
+      this.offloadStateEl.className = badges.offloadIsArmedNoOp
+        ? "status-badge state-armed"
+        : "status-badge state-active";
+    }
+    if (this.moeStateEl) {
+      this.moeStateEl.textContent = badges.moeBadge;
+      this.moeStateEl.className = badges.moeIsActive
+        ? "status-badge state-active"
+        : "status-badge state-armed";
+    }
+    if (this.moeDetailsEl) {
+      this.moeDetailsEl.open = badges.moeIsActive;
+    }
+    if (this.revisionWarningEl) {
+      const rev = this.engineSettings.hfRevision;
+      if (!rev) {
+        this.revisionWarningEl.textContent =
+          "Unpinned revision (main). Pin a 40-char SHA for multi-node consistency.";
+        this.revisionWarningEl.hidden = false;
+      } else if (!isPinnedSha(rev)) {
+        this.revisionWarningEl.textContent =
+          "Revision is not a 40-character commit SHA; weight/tokenizer drift is possible.";
+        this.revisionWarningEl.hidden = false;
+      } else {
+        this.revisionWarningEl.hidden = true;
+      }
+    }
+
+    const restartCount = countRestartRequiredChanges(this.engineSettings);
+    if (this.restartDiffEl) {
+      if (restartCount > 0) {
+        this.restartDiffEl.textContent = `${restartCount} restart-required ${restartCount === 1 ? "change" : "changes"} — download updated launcher or copy per-node commands to apply.`;
+        this.restartDiffEl.hidden = false;
+      } else {
+        this.restartDiffEl.hidden = true;
+      }
+    }
+  }
+
+  private renderHeroAndLayerMap(rec: SetupRecommendation): void {
+    const model = this.selectedModel() ?? rec.recommended_models[0];
+    if (!model) {
       this.capacityBannerEl.textContent = rec.plain_english_summary;
+      if (this.layerMapEl) this.layerMapEl.innerHTML = "";
       return;
     }
-    const replicaText = top.replica_tier_label;
+
+    const compute = deriveClusterComputeSummary(rec, this.liveStatus, model);
+    const icon = compute.hasGpu ? GPU_ICON_SVG : CPU_ICON_SVG;
+    const unpinnedBadge = !isPinnedSha(this.engineSettings.hfRevision)
+      ? `<span class="inline-amber-badge">Unpinned revision (main)</span>`
+      : "";
+
     this.capacityBannerEl.innerHTML = `
-      <div><strong>${escapeHtml(rec.plain_english_summary)}</strong></div>
-      <div class="wizard-pills">
-        <span class="dash-badge ok">${escapeHtml(top.provider_badge)}</span>
-        <span class="pill">${escapeHtml(top.spdx_license)}</span>
-        <span class="pill">${escapeHtml(replicaText)}</span>
-        <span class="pill">${escapeHtml(top.repo_id)}</span>
-        <span class="pill">${escapeHtml(top.estimated_tok_per_sec_band)}</span>
+      <div class="hero-headline-row">
+        <h3 class="hero-model-title">${escapeHtml(model.repo_id)} · ${escapeHtml(compute.acceleratorLabel)}</h3>
       </div>
+      <div class="hero-meta-line">
+        <span class="hero-accel-icon">${icon}</span>
+        <span>${escapeHtml(compute.throughputLabel)}</span>
+        <span aria-hidden="true">·</span>
+        <span>${escapeHtml(model.spdx_license)}</span>
+        <span aria-hidden="true">·</span>
+        <span>${escapeHtml(model.provider_badge)}</span>
+        <span aria-hidden="true">·</span>
+        <span>${escapeHtml(model.replica_tier_label)}</span>
+        ${unpinnedBadge}
+      </div>
+    `;
+    this.renderLayerMap(rec, model, compute.hasGpu);
+  }
+
+  private renderLayerMap(
+    rec: SetupRecommendation,
+    model: ModelRecommendation,
+    hasGpu: boolean,
+  ): void {
+    if (!this.layerMapEl) return;
+    const peers = this.liveStatus?.peers?.length
+      ? this.liveStatus.peers
+      : rec.scan.mesh.peers;
+    const totalLayers = this.liveStatus?.total_layers ?? model.total_layers ?? 28;
+    const sliceInputs: LayerSliceInput[] = peers
+      .filter((p) => p.layer_range.end > p.layer_range.start)
+      .map((p, idx) => ({
+        label: p.host_ip || p.peer_id.slice(0, 10) || `Node ${idx + 1}`,
+        start: p.layer_range.start,
+        end: p.layer_range.end,
+        isGpu: (p.available_vram_mb || 0) > 0,
+      }));
+
+    if (sliceInputs.length === 0) {
+      const parsed = parseLayerInput(this.layersInputEl.value, totalLayers);
+      const start = parsed.valid && parsed.mode === "range" ? (parsed.start ?? 0) : 0;
+      const end = parsed.valid && parsed.mode === "range" ? (parsed.end ?? totalLayers) : totalLayers;
+      sliceInputs.push({
+        label: hasGpu ? "Local GPU" : "Local CPU",
+        start,
+        end,
+        isGpu: hasGpu,
+      });
+    }
+
+    const report = analyzeLayerCoverage(sliceInputs, totalLayers);
+    const segmentsHtml: string[] = [];
+    for (let i = 0; i < report.totalLayers; i += 1) {
+      const owners = report.slices
+        .map((s, idx) => ({ s, idx }))
+        .filter(({ s }) => i >= s.start && i < s.end);
+      if (owners.length === 0) {
+        segmentsHtml.push(`<span class="layer-cell gap" title="Layer ${i}: missing"></span>`);
+      } else if (owners.length > 1) {
+        segmentsHtml.push(
+          `<span class="layer-cell overlap" title="Layer ${i}: overlap (${owners.length} nodes)"></span>`,
+        );
+      } else {
+        const firstOwner = owners[0]!;
+        const color = SLICE_PALETTE[firstOwner.idx % SLICE_PALETTE.length];
+        segmentsHtml.push(
+          `<span class="layer-cell" style="background:${color}" title="Layer ${i}: ${escapeHtml(firstOwner.s.label)}"></span>`,
+        );
+      }
+    }
+
+    const legendHtml = report.slices
+      .map((s, idx) => {
+        const color = SLICE_PALETTE[idx % SLICE_PALETTE.length];
+        return `
+          <div class="layer-slice-item">
+            <span class="slice-swatch" style="background:${color}"></span>
+            <span class="slice-node">${escapeHtml(s.label)}</span>
+            <span class="slice-range">${escapeHtml(s.inclusiveLabel)}</span>
+            <code class="slice-cli">${escapeHtml(s.cliFlag)}</code>
+          </div>
+        `;
+      })
+      .join("");
+
+    const gapWarn = report.missingLayers.length
+      ? `<div class="inline-validation error">Missing layers: ${report.missingLayers.join(", ")} — /readyz remains 503 warming_up</div>`
+      : "";
+    const overlapWarn = report.overlappingLayers.length
+      ? `<div class="inline-validation warn">Overlapping layers: ${report.overlappingLayers.join(", ")}</div>`
+      : "";
+
+    this.layerMapEl.innerHTML = `
+      <div class="layer-map-header">
+        <span>Layer Allocation Map (0..${report.totalLayers - 1})</span>
+        <span class="tabular-nums">${report.coveredCount}/${report.totalLayers} covered</span>
+      </div>
+      <div class="layer-bar" role="img" aria-label="Layer allocation map ${report.coveredCount} of ${report.totalLayers} layers covered">${segmentsHtml.join("")}</div>
+      <div class="layer-slice-legend">${legendHtml}</div>
+      ${gapWarn}
+      ${overlapWarn}
     `;
   }
 
-  private renderSimpleCommandsOutput(rec: SetupRecommendation): void {
+  private renderGuidedSummary(rec: SetupRecommendation): void {
+    if (!this.guidedSummaryEl) return;
     const model = this.selectedModel() ?? rec.recommended_models[0];
-    if (!model) {
-      this.commandsOutputEl.hidden = true;
-      return;
-    }
-    const formattedPrimary = model.node_commands.map((cmd) => ({
-      ...cmd,
-      command: formatCommandForShell(cmd.command, this.shellTarget),
-    }));
-    const formattedReplicas = (model.replica_node_commands ?? []).map((cmd) => ({
-      ...cmd,
-      command: formatCommandForShell(cmd.command, this.shellTarget),
-    }));
-    const needsSecretHint = [...formattedPrimary, ...formattedReplicas].some(
-      (c) => c.command.includes("--cluster-secret") || c.command.includes("0.0.0.0:"),
-    );
-    const secretHint = needsSecretHint ? buildClusterSecretHint(this.shellTarget) : null;
-    const secretHintHtml = secretHint
-      ? `<div class="wizard-cmd-card">
-          <div class="mono">${escapeHtml(secretHint.label)}</div>
-          <pre>${escapeHtml(secretHint.snippet)}</pre>
-        </div>`
-      : "";
-    const headingLabel =
-      rec.is_configured && rec.active_profile?.selected_model_id === model.model_id
-        ? "Active Model"
-        : "Recommended Model Preview";
-    const cmdHtml = formattedPrimary
-      .map(
-        (cmd, idx) => `
-          <div class="wizard-cmd-card">
-            <div class="mono">${escapeHtml(cmd.label)}</div>
-            <pre>${escapeHtml(cmd.command)}</pre>
-            <button type="button" class="btn copy-cmd-btn" data-copy-cmd="${idx}">Copy Command</button>
-          </div>
-        `,
-      )
-      .join("");
-    const replicaHtml = formattedReplicas.length
-      ? `<details class="wizard-replica-commands">
-          <summary class="mono">Optional: Multi-Worker / HA Replica Commands (${formattedReplicas.length})</summary>
-          ${formattedReplicas
-            .map(
-              (cmd, idx) => `
-                <div class="wizard-cmd-card">
-                  <div class="mono">${escapeHtml(cmd.label)}</div>
-                  <pre>${escapeHtml(cmd.command)}</pre>
-                  <button type="button" class="btn copy-cmd-btn" data-copy-replica="${idx}">Copy Command</button>
-                </div>
-              `,
-            )
-            .join("")}
-        </details>`
-      : "";
-    const eps = rec.endpoints;
-    this.commandsOutputEl.innerHTML = `
-      <div class="mono">${headingLabel}: <strong>${escapeHtml(model.repo_id)}</strong></div>
-      ${secretHintHtml}
-      ${cmdHtml}
-      ${replicaHtml}
-      <div class="endpoint-pills">
-        <span class="pill">${escapeHtml(eps.chat_completions_url)}</span>
-        <span class="pill">${escapeHtml(eps.rag_documents_url)}</span>
-        <span class="pill">${escapeHtml(eps.a2a_tasks_url)}</span>
-        <span class="pill">${escapeHtml(eps.mcp_stdio_command)}</span>
+    const badges = getEngineStateBadges(model, this.engineSettings);
+    const revLabel = isPinnedSha(this.engineSettings.hfRevision)
+      ? this.engineSettings.hfRevision.slice(0, 10)
+      : "main (unpinned)";
+    this.guidedSummaryEl.innerHTML = `
+      <div class="guided-row">
+        <span class="guided-label">Placement</span>
+        <span class="guided-value">Layers: <code>${escapeHtml(this.layersInputEl.value.trim() || "auto")}</code> · Spillover: <code>${escapeHtml(this.engineSettings.spilloverPolicy)}</code> · Offload: <code>${escapeHtml(this.engineSettings.offloadMode)}</code></span>
+      </div>
+      <div class="guided-row">
+        <span class="guided-label">Network</span>
+        <span class="guided-value">Wire: <code>${escapeHtml(this.engineSettings.wireQuant === "int8" ? "aswt-int8" : this.engineSettings.wireQuant)}</code> · Revision: <code>${escapeHtml(revLabel)}</code></span>
+      </div>
+      <div class="guided-row">
+        <span class="guided-label">MoE Engine</span>
+        <span class="guided-value">${escapeHtml(badges.moeBadge)} (split: <code>${escapeHtml(this.engineSettings.moeSplitMode)}</code>, repack: <code>${escapeHtml(this.engineSettings.moeCpuRepack)}</code>, replicas: <code>${this.engineSettings.moeExpertReplicas}</code>)</span>
       </div>
     `;
-    this.commandsOutputEl.hidden = false;
-    for (const btn of this.commandsOutputEl.querySelectorAll<HTMLButtonElement>("[data-copy-cmd]")) {
-      btn.addEventListener("click", () => {
-        const idx = Number(btn.dataset.copyCmd ?? 0);
-        const target = formattedPrimary[idx];
-        if (target) copyText(target.command, this.statusEl, target.label);
-      });
-    }
-    for (const btn of this.commandsOutputEl.querySelectorAll<HTMLButtonElement>("[data-copy-replica]")) {
-      btn.addEventListener("click", () => {
-        const idx = Number(btn.dataset.copyReplica ?? 0);
-        const target = formattedReplicas[idx];
-        if (target) copyText(target.command, this.statusEl, target.label);
-      });
-    }
   }
 
   private renderHardwareTable(rec: SetupRecommendation): void {
@@ -607,24 +917,25 @@ export class SetupWizardController {
       radio.addEventListener("change", () => {
         this.selectedModelId = radio.value;
         this.activeCmdIndex = 0;
+        this.syncEngineBadgesAndWarnings(rec);
+        this.renderHeroAndLayerMap(rec);
+        this.renderGuidedSummary(rec);
         this.renderCommandsAndEndpoints(rec);
-        this.renderSimpleCommandsOutput(rec);
       });
     }
   }
 
   private renderCommandsAndEndpoints(rec: SetupRecommendation): void {
     const model = this.selectedModel();
-    const commands = [
-      ...(model?.node_commands ?? []),
-      ...(model?.replica_node_commands ?? []).map((cmd) => ({
-        ...cmd,
-        label: `HA Replica: ${cmd.label}`,
-      })),
-    ].map((cmd) => ({
-      ...cmd,
-      command: formatCommandForShell(cmd.command, this.shellTarget),
-    }));
+    const commands = buildAugmentedCommands(
+      rec,
+      this.liveStatus,
+      model,
+      this.engineSettings,
+      this.layersInputEl.value,
+      formatCommandForShell,
+      this.shellTarget,
+    );
     if (this.activeCmdIndex >= commands.length) this.activeCmdIndex = 0;
     this.cmdTabsEl.innerHTML = commands
       .map(
@@ -635,7 +946,7 @@ export class SetupWizardController {
     const activeCommand = commands[this.activeCmdIndex]?.command ?? "";
     this.cmdPreviewEl.textContent = activeCommand;
     if (this.secretHintEl) {
-      if (activeCommand.includes("--cluster-secret") || activeCommand.includes("0.0.0.0:")) {
+      if (activeCommand.includes("--cluster-secret") || activeCommand.includes("0.0.0.0:") || activeCommand.includes("--join")) {
         const hint = buildClusterSecretHint(this.shellTarget);
         this.secretHintEl.textContent = `${hint.label} ${hint.snippet}`;
         this.secretHintEl.hidden = false;
@@ -652,7 +963,7 @@ export class SetupWizardController {
       });
     }
 
-    const eps = rec.endpoints;
+    const eps = resolveDynamicEndpoints(rec.endpoints, this.liveStatus);
     const pills: Array<[string, string]> = [
       ["OpenAI Chat", eps.chat_completions_url],
       ["RAG Docs", eps.rag_documents_url],
@@ -672,5 +983,31 @@ export class SetupWizardController {
         if (item) copyText(item[1], this.statusEl, item[0]);
       });
     }
+  }
+
+  private downloadLauncher(): void {
+    if (!this.rec) return;
+    const model = this.selectedModel() ?? this.rec.recommended_models[0];
+    const commands = buildAugmentedCommands(
+      this.rec,
+      this.liveStatus,
+      model,
+      this.engineSettings,
+      this.layersInputEl.value,
+      formatCommandForShell,
+      this.shellTarget,
+    );
+    const active = commands[this.activeCmdIndex] ?? commands[0];
+    if (!active) return;
+
+    const compute = deriveClusterComputeSummary(this.rec, this.liveStatus, model);
+    const script = generateLauncherScript({
+      shell: this.shellTarget,
+      command: active.command,
+      hasGpu: compute.hasGpu,
+      modelRepoId: model?.repo_id,
+    });
+    triggerDownload(script.filename, script.content, script.mimeType);
+    this.statusEl.textContent = `Downloaded ${script.filename}`;
   }
 }

@@ -101,6 +101,7 @@ async function pollOnce(): Promise<void> {
     authModal.hide(true);
   }
   credentialsController.updateFromStatus(status);
+  wizard.updateSwarmStatus(status);
   const metrics = parsePrometheus(metricsText);
   const peerMap = new Map<string, PeerDetail>((status.peers || []).map((p) => [p.peer_id, p]));
   const coverage = computeCoverage(status);

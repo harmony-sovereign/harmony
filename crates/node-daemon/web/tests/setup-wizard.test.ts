@@ -11,58 +11,95 @@ function mountWizardDom(): void {
     <div class="overlay" id="setup-wizard-overlay" aria-hidden="true">
       <div class="modal-card wizard-card">
         <div class="wizard-header">
-          <h2>Swarm Setup &amp; Model Advisor</h2>
-          <div class="mode-switch" role="group" aria-label="Target Shell">
-            <button type="button" class="mode-btn active" id="wizard-os-posix" data-shell="posix">Linux / macOS</button>
-            <button type="button" class="mode-btn" id="wizard-os-windows" data-shell="windows">Windows (PowerShell)</button>
+          <div class="wizard-title-group">
+            <h2 id="wizard-title">Cluster Setup</h2>
+            <div id="wizard-status" class="wizard-live-status">Warming up</div>
           </div>
-          <div class="mode-switch">
-            <button type="button" class="mode-btn active" id="wizard-mode-simple">Simple</button>
-            <button type="button" class="mode-btn" id="wizard-mode-detailed">Detailed</button>
+          <div class="wizard-header-actions">
+            <div class="mode-switch" role="group" aria-label="Target Shell">
+              <button type="button" class="mode-btn active" id="wizard-os-posix" data-shell="posix">macOS / Linux</button>
+              <button type="button" class="mode-btn" id="wizard-os-windows" data-shell="windows">Windows PowerShell</button>
+            </div>
+            <div class="mode-switch">
+              <button type="button" class="mode-btn active" id="wizard-mode-simple">Guided</button>
+              <button type="button" class="mode-btn" id="wizard-mode-detailed">Advanced</button>
+            </div>
+            <button type="button" class="btn" id="wizard-close" aria-label="Close">&times;</button>
           </div>
-          <button type="button" class="btn" id="wizard-close" aria-label="Close">&times;</button>
         </div>
-        <div id="wizard-status" class="mono"></div>
         <div class="wizard-body">
-          <section id="wizard-simple-view">
           <div class="workload-grid">
             <button type="button" class="workload-card" data-workload="coding">Coding</button>
             <button type="button" class="workload-card" data-workload="security">Cyber Security</button>
             <button type="button" class="workload-card" data-workload="general">General</button>
             <button type="button" class="workload-card active" data-workload="all-rounder">All-Rounder</button>
           </div>
-          <div id="wizard-capacity-banner" class="capacity-banner"></div>
-          <div class="wizard-actions">
-            <button type="button" class="btn-primary" id="wizard-apply-simple">Apply Recommended Setup</button>
-          </div>
-          <div id="wizard-commands-output" hidden></div>
-        </section>
-        <section id="wizard-detailed-view" hidden>
-          <div id="wizard-hardware-table"></div>
-          <div class="preset-switch">
-            <button type="button" class="mode-btn" data-preset="light">Light</button>
-            <button type="button" class="mode-btn active" data-preset="balanced">Balanced</button>
-            <button type="button" class="mode-btn" data-preset="dedicated">Dedicated</button>
-          </div>
-          <div class="slider-row">
-            <input id="wizard-ram-slider" type="range" min="0.5" max="64" step="0.5" value="8" />
-            <span id="wizard-ram-value">8.0 GB</span>
-          </div>
-          <div class="slider-row">
-            <input id="wizard-vram-slider" type="range" min="0" max="64" step="0.5" value="0" />
-            <span id="wizard-vram-value">0.0 GB</span>
-          </div>
-          <input id="wizard-rag-tokens" type="number" min="128" max="32768" value="2048" />
-          <input id="wizard-layers-input" type="text" value="auto" />
-          <div id="wizard-models-table" class="wizard-table-wrap"></div>
-          <div id="wizard-cmd-tabs" class="cmd-tabs"></div>
-          <div id="wizard-secret-hint" class="mono" hidden></div>
-          <pre id="wizard-cmd-preview"></pre>
+          <div id="wizard-capacity-banner" class="capacity-hero"></div>
+          <div id="wizard-layer-map" class="layer-map-panel"></div>
+          <section id="wizard-simple-view">
+            <div id="wizard-guided-summary"></div>
+          </section>
+          <section id="wizard-detailed-view" hidden>
+            <div id="wizard-hardware-table"></div>
+            <div class="preset-switch">
+              <button type="button" class="mode-btn" data-preset="light">Light</button>
+              <button type="button" class="mode-btn active" data-preset="balanced">Balanced</button>
+              <button type="button" class="mode-btn" data-preset="dedicated">Dedicated</button>
+            </div>
+            <div class="slider-row">
+              <input id="wizard-ram-slider" type="range" min="0.5" max="64" step="0.5" value="8" />
+              <span id="wizard-ram-value">8.0 GB</span>
+            </div>
+            <div class="slider-row">
+              <input id="wizard-vram-slider" type="range" min="0" max="64" step="0.5" value="0" />
+              <span id="wizard-vram-value">0.0 GB</span>
+            </div>
+            <input id="wizard-rag-tokens" type="number" min="128" max="32768" value="2048" />
+            <input id="wizard-layers-input" type="text" value="auto" />
+            <div id="wizard-layers-validation"></div>
+            <select id="wizard-spillover-policy">
+              <option value="gpu-preferred">gpu-preferred</option>
+              <option value="allow-cpu-hot-path">allow-cpu-hot-path</option>
+              <option value="gpu-only">gpu-only</option>
+            </select>
+            <div id="wizard-spillover-warning" hidden></div>
+            <select id="wizard-offload-mode">
+              <option value="auto">auto</option>
+              <option value="always-cpu-ram">always-cpu-ram</option>
+              <option value="always-gpu-prefetch">always-gpu-prefetch</option>
+            </select>
+            <span id="wizard-offload-state" class="status-badge">Active</span>
+            <select id="wizard-wire-quant">
+              <option value="fp16">fp16</option>
+              <option value="int8">int8</option>
+              <option value="auto">auto</option>
+            </select>
+            <input id="wizard-no-lan-discovery" type="checkbox" />
+            <input id="wizard-hf-revision" type="text" value="" />
+            <div id="wizard-revision-warning"></div>
+            <details id="wizard-moe-details">
+              <summary><span id="wizard-moe-state">Armed (no-op for dense model)</span></summary>
+              <select id="wizard-moe-split-mode"><option value="auto">auto</option><option value="layer">layer</option><option value="role-aware">role-aware</option></select>
+              <select id="wizard-moe-cpu-repack"><option value="auto">auto</option><option value="off">off</option><option value="force">force</option></select>
+              <button type="button" id="wizard-moe-replicas-dec">-</button>
+              <input id="wizard-moe-expert-replicas" type="number" min="1" max="16" value="2" />
+              <button type="button" id="wizard-moe-replicas-inc">+</button>
+            </details>
+            <div id="wizard-models-table" class="wizard-table-wrap"></div>
+          </section>
+          <div id="wizard-restart-diff" hidden></div>
+          <section id="wizard-commands-drawer" hidden>
+            <div id="wizard-cmd-tabs" class="cmd-tabs"></div>
+            <div id="wizard-secret-hint" hidden></div>
+            <button type="button" id="wizard-copy-active-cmd">Copy</button>
+            <pre id="wizard-cmd-preview"></pre>
+          </section>
           <div id="wizard-endpoints-list" class="endpoint-pills"></div>
-          <div class="wizard-actions">
-            <button type="button" class="btn-primary" id="wizard-apply-detailed">Save Custom Setup</button>
-          </div>
-        </section>
+        </div>
+        <div class="wizard-footer">
+          <button type="button" id="wizard-toggle-commands">View Launch Commands</button>
+          <button type="button" id="wizard-download-launcher">Download Launcher</button>
+          <button type="button" class="btn-primary" id="wizard-apply-setup">Apply Live Settings</button>
         </div>
       </div>
     </div>
@@ -411,15 +448,19 @@ describe("SetupWizardController (Phase 3 Red->Green)", () => {
     const controller = new SetupWizardController();
     await controller.initOnBoot();
 
-    (document.getElementById("wizard-apply-simple") as HTMLButtonElement).click();
+    (document.getElementById("wizard-apply-setup") as HTMLButtonElement).click();
+    (document.getElementById("wizard-toggle-commands") as HTMLButtonElement).click();
     await vi.waitFor(() => {
-      const output = document.getElementById("wizard-commands-output") as HTMLElement;
-      expect(output.hidden).toBe(false);
-      expect(output.textContent).toContain("harmony serve --hf-model Qwen/Qwen2.5-Coder-7B-Instruct");
-      expect(output.textContent).toContain("/v1/chat/completions");
-      expect(output.textContent).toContain("/v1/rag/documents");
-      expect(output.textContent).toContain("/v1/a2a/tasks");
-      expect(output.textContent).toContain("@harmony-sovereign/mcp-server");
+      const drawer = document.getElementById("wizard-commands-drawer") as HTMLElement;
+      expect(drawer.hidden).toBe(false);
+      expect((document.getElementById("wizard-cmd-preview") as HTMLElement).textContent).toContain(
+        "harmony serve --hf-model Qwen/Qwen2.5-Coder-7B-Instruct",
+      );
+      const endpoints = document.getElementById("wizard-endpoints-list") as HTMLElement;
+      expect(endpoints.textContent).toContain("/v1/chat/completions");
+      expect(endpoints.textContent).toContain("/v1/rag/documents");
+      expect(endpoints.textContent).toContain("/v1/a2a/tasks");
+      expect(endpoints.textContent).toContain("@harmony-sovereign/mcp-server");
     });
 
     const postCall = fetchMock.mock.calls.find(
@@ -523,16 +564,16 @@ describe("SetupWizardController (Phase 3 Red->Green)", () => {
     const controller = new SetupWizardController();
     await controller.initOnBoot();
 
-    const output = document.getElementById("wizard-commands-output") as HTMLElement;
-    expect(output.hidden).toBe(false);
-    expect(output.querySelector(".wizard-replica-commands")).not.toBeNull();
-    expect(output.textContent).toContain("Optional: Multi-Worker / HA Replica Commands (2)");
+    (document.getElementById("wizard-toggle-commands") as HTMLButtonElement).click();
+    const drawer = document.getElementById("wizard-commands-drawer") as HTMLElement;
+    expect(drawer.hidden).toBe(false);
 
     (document.getElementById("wizard-mode-detailed") as HTMLButtonElement).click();
     const tabs = Array.from(document.querySelectorAll("#wizard-cmd-tabs button")).map(
       (el) => el.textContent,
     );
     expect(tabs).toContain("HA Replica: Worker 2 (Replica)");
+    expect(tabs).toContain("Add New Node (--join)");
   });
 
   it("syncs previewed CLI commands immediately when clicking use-case cards without calling POST /v1/swarm/profile, shows cluster-secret hint for 0.0.0.0, and formats Linux/macOS vs Windows PowerShell", async () => {
@@ -627,28 +668,30 @@ describe("SetupWizardController (Phase 3 Red->Green)", () => {
     const controller = new SetupWizardController();
     await controller.initOnBoot();
 
-    const output = document.getElementById("wizard-commands-output") as HTMLElement;
-    expect(output.hidden).toBe(false);
-    expect(output.textContent).toContain("export CLUSTER_SECRET=$(openssl rand -hex 32)");
-    expect(output.textContent).toContain("--listen-addr 0.0.0.0:7778");
-    expect(output.textContent).toContain("--cluster-secret <CLUSTER_SECRET>");
-    expect(output.textContent).toContain("RAYON_NUM_THREADS=1 harmony");
+    (document.getElementById("wizard-toggle-commands") as HTMLButtonElement).click();
+    const drawer = document.getElementById("wizard-commands-drawer") as HTMLElement;
+    const cmdPreview = document.getElementById("wizard-cmd-preview") as HTMLElement;
+    const secretHint = document.getElementById("wizard-secret-hint") as HTMLElement;
+    expect(drawer.hidden).toBe(false);
+    expect(secretHint.textContent).toContain("export HARMONY_CLUSTER_SECRET=$(openssl rand -hex 32)");
+    expect(cmdPreview.textContent).toContain("--cluster-secret <CLUSTER_SECRET>");
+    expect(cmdPreview.textContent).toContain("RAYON_NUM_THREADS=1 harmony");
 
     // Clicking Cyber Security card updates CLI commands immediately WITHOUT POST /v1/swarm/profile
     (document.querySelector('[data-workload="security"]') as HTMLElement).click();
     await vi.waitFor(() => {
-      expect(output.textContent).toContain("--hf-model fdtn-ai/Foundation-Sec-8B-Instruct");
+      expect(cmdPreview.textContent).toContain("--hf-model fdtn-ai/Foundation-Sec-8B-Instruct");
     });
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
 
     // Toggle to Windows (PowerShell) -> renders $env:RAYON_NUM_THREADS="1"; harmony.exe ...
     (document.getElementById("wizard-os-windows") as HTMLButtonElement).click();
-    expect(output.textContent).toContain('$env:RAYON_NUM_THREADS="1"; harmony.exe');
-    expect(output.textContent).toContain("$env:CLUSTER_SECRET");
+    expect(cmdPreview.textContent).toContain('$env:RAYON_NUM_THREADS="1"; harmony.exe');
+    expect(secretHint.textContent).toContain("$env:HARMONY_CLUSTER_SECRET");
 
     // Toggle back to Linux / macOS
     (document.getElementById("wizard-os-posix") as HTMLButtonElement).click();
-    expect(output.textContent).toContain("RAYON_NUM_THREADS=1 harmony");
+    expect(cmdPreview.textContent).toContain("RAYON_NUM_THREADS=1 harmony");
 
     const { detectDefaultShellTarget, formatCommandForShell } = await import("../src/dashboard/setup-wizard.js");
     expect(
@@ -664,3 +707,112 @@ describe("SetupWizardController (Phase 3 Red->Green)", () => {
     vi.stubGlobal("navigator", { platform: "Win32", userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" });
     expect(detectDefaultShellTarget()).toBe("windows");
   });
+
+describe("SetupWizardModel unit checks", () => {
+  it("detects half-open layer coverage completeness, gaps, and overlaps", async () => {
+    const { analyzeLayerCoverage } = await import("../src/dashboard/setup-wizard-model.js");
+
+    const full = analyzeLayerCoverage(
+      [
+        { label: "GTX 1660", start: 0, end: 13, isGpu: true },
+        { label: "GTX 1070", start: 13, end: 28, isGpu: true },
+      ],
+      28,
+    );
+    expect(full.coveredCount).toBe(28);
+    expect(full.missingLayers).toEqual([]);
+    expect(full.overlappingLayers).toEqual([]);
+    expect(full.isComplete).toBe(true);
+    expect(full.slices[0]?.inclusiveLabel).toBe("Layers 0-12 (13 layers)");
+    expect(full.slices[0]?.cliFlag).toBe("--layers 0-13");
+
+    const gapped = analyzeLayerCoverage(
+      [
+        { label: "GTX 1660", start: 0, end: 12, isGpu: true },
+        { label: "GTX 1070", start: 13, end: 27, isGpu: true },
+      ],
+      28,
+    );
+    expect(gapped.coveredCount).toBe(26);
+    expect(gapped.missingLayers).toEqual([12, 27]);
+    expect(gapped.isComplete).toBe(false);
+
+    const overlapped = analyzeLayerCoverage(
+      [
+        { label: "Node A", start: 0, end: 15, isGpu: true },
+        { label: "Node B", start: 13, end: 28, isGpu: false },
+      ],
+      28,
+    );
+    expect(overlapped.overlappingLayers).toEqual([13, 14]);
+    expect(overlapped.isComplete).toBe(false);
+  });
+
+  it("generates PowerShell and Bash launcher scripts with CUDA env vars and zero real secrets", async () => {
+    const { generateLauncherScript } = await import("../src/dashboard/setup-wizard-model.js");
+
+    const ps = generateLauncherScript({
+      shell: "windows",
+      command:
+        '$env:RAYON_NUM_THREADS="8"; harmony.exe --listen-addr 0.0.0.0:7777 --cluster-secret <CLUSTER_SECRET> --hf-model Qwen/Qwen2.5-Coder-1.5B-Instruct contribute',
+      hasGpu: true,
+      gpuIndex: 0,
+      modelRepoId: "Qwen/Qwen2.5-Coder-1.5B-Instruct",
+    });
+    expect(ps.filename).toBe("start-harmony-worker.ps1");
+    expect(ps.content).toContain('$env:CUDA_DEVICE_ORDER = "PCI_BUS_ID"');
+    expect(ps.content).toContain('$env:CUDA_VISIBLE_DEVICES = "0"');
+    expect(ps.content).toContain("$env:HARMONY_CLUSTER_SECRET");
+    expect(ps.content).toContain("<CLUSTER_SECRET>");
+    expect(ps.content).not.toMatch(/[0-9a-f]{64}/i);
+
+    const sh = generateLauncherScript({
+      shell: "posix",
+      command:
+        "RAYON_NUM_THREADS=4 harmony --listen-addr 0.0.0.0:7777 --cluster-secret <CLUSTER_SECRET> --hf-model Qwen/Qwen2.5-Coder-1.5B-Instruct contribute",
+      hasGpu: true,
+      modelRepoId: "Qwen/Qwen2.5-Coder-1.5B-Instruct",
+    });
+    expect(sh.filename).toBe("start-harmony-worker.sh");
+    expect(sh.content.startsWith("#!/usr/bin/env bash")).toBe(true);
+    expect(sh.content).toContain('export CUDA_DEVICE_ORDER="PCI_BUS_ID"');
+    expect(sh.content).toContain("${HARMONY_CLUSTER_SECRET}");
+  });
+
+  it("resolves dynamic base URLs from current origin instead of hardcoded 127.0.0.1:8787", async () => {
+    const { resolveDynamicEndpoints } = await import("../src/dashboard/setup-wizard-model.js");
+    const rec = makeRec();
+    const resolved = resolveDynamicEndpoints(rec.endpoints, null, "https://192.168.1.42:8787");
+    expect(resolved.http_base_url).toBe("https://192.168.1.42:8787");
+    expect(resolved.chat_completions_url).toBe("https://192.168.1.42:8787/v1/chat/completions");
+    expect(resolved.rag_documents_url).toBe("https://192.168.1.42:8787/v1/rag/documents");
+  });
+
+  it("computes Dense vs MoE and gpu-only Offload badge states accurately", async () => {
+    const { DEFAULT_ENGINE_SETTINGS, getEngineStateBadges } = await import(
+      "../src/dashboard/setup-wizard-model.js"
+    );
+    const denseModel = makeRec().recommended_models[0]!;
+    const moeModel = {
+      ...denseModel,
+      model_id: "qwen3-30b-a3b",
+      display_name: "Qwen3 30B A3B",
+      repo_id: "Qwen/Qwen3-30B-A3B",
+    };
+
+    const denseBadges = getEngineStateBadges(denseModel, DEFAULT_ENGINE_SETTINGS);
+    expect(denseBadges.moeIsActive).toBe(false);
+    expect(denseBadges.moeBadge).toBe("Armed (no-op for dense model)");
+    expect(denseBadges.offloadBadge).toBe("Active");
+
+    const moeGpuOnlyBadges = getEngineStateBadges(moeModel, {
+      ...DEFAULT_ENGINE_SETTINGS,
+      spilloverPolicy: "gpu-only",
+    });
+    expect(moeGpuOnlyBadges.moeIsActive).toBe(true);
+    expect(moeGpuOnlyBadges.moeBadge).toBe("Active");
+    expect(moeGpuOnlyBadges.offloadIsArmedNoOp).toBe(true);
+    expect(moeGpuOnlyBadges.offloadBadge).toBe("Armed (no-op with gpu-only)");
+  });
+});
+

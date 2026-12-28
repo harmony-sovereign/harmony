@@ -233,91 +233,333 @@
   </div>
 
   <div class="overlay" id="setup-wizard-overlay" aria-hidden="true">
-    <div class="modal-card wizard-card">
+    <div class="modal-card wizard-card" role="dialog" aria-modal="true" aria-labelledby="wizard-title">
       <div class="wizard-header">
-        <div>
-          <h2>Swarm Setup &amp; Model Advisor</h2>
-          <div class="mono" id="wizard-status">Ready</div>
+        <div class="wizard-title-group">
+          <h2 id="wizard-title">Cluster Setup</h2>
+          <div class="wizard-live-status" id="wizard-status">Warming up</div>
         </div>
         <div class="wizard-header-actions">
           <div class="mode-switch" role="group" aria-label="Target Shell">
-            <button type="button" class="mode-btn active" id="wizard-os-posix" data-shell="posix">Linux / macOS</button>
-            <button type="button" class="mode-btn" id="wizard-os-windows" data-shell="windows">Windows (PowerShell)</button>
+            <button type="button" class="mode-btn active" id="wizard-os-posix" data-shell="posix">macOS / Linux</button>
+            <button type="button" class="mode-btn" id="wizard-os-windows" data-shell="windows">Windows PowerShell</button>
           </div>
-          <div class="mode-switch">
-            <button type="button" class="mode-btn active" id="wizard-mode-simple">Simple</button>
-            <button type="button" class="mode-btn" id="wizard-mode-detailed">Detailed</button>
+          <div class="mode-switch" role="group" aria-label="View Density">
+            <button type="button" class="mode-btn active" id="wizard-mode-simple" aria-pressed="true">Guided</button>
+            <button type="button" class="mode-btn" id="wizard-mode-detailed" aria-pressed="false">Advanced</button>
           </div>
-          <button type="button" class="btn" id="wizard-close" aria-label="Close">&times;</button>
+          <button type="button" class="btn wizard-close-btn" id="wizard-close" aria-label="Close">&times;</button>
         </div>
       </div>
 
       <div class="wizard-body">
-        <section id="wizard-simple-view" class="wizard-section">
-        <div class="workload-grid">
-          <button type="button" class="workload-card" data-workload="coding">
-            <strong>Coding</strong>
-            <span>Code synthesis, refactoring &amp; tests</span>
-          </button>
-          <button type="button" class="workload-card" data-workload="security">
-            <strong>Cyber Security</strong>
-            <span>CVE triage, IOC &amp; log analysis</span>
-          </button>
-          <button type="button" class="workload-card" data-workload="general">
-            <strong>General</strong>
-            <span>RAG Q&amp;A, writing &amp; summarization</span>
-          </button>
-          <button type="button" class="workload-card active" data-workload="all-rounder">
-            <strong>All-Rounder</strong>
-            <span>Balanced coding, RAG &amp; tools</span>
-          </button>
-        </div>
-        <div id="wizard-capacity-banner" class="capacity-banner">Loading hardware &amp; mesh recommendation...</div>
-        <div class="wizard-actions">
-          <button type="button" class="btn-primary" id="wizard-apply-simple">Apply Recommended Setup</button>
-        </div>
-        <div id="wizard-commands-output" class="wizard-output" hidden></div>
-      </section>
+        <section class="wizard-section-block" aria-label="Workload Goal">
+          <div class="workload-grid" role="radiogroup" aria-label="Workload Goal">
+            <button type="button" class="workload-card" data-workload="coding" role="radio" aria-checked="false">
+              <strong>Coding</strong>
+              <span>Code synthesis, refactoring, and tests</span>
+            </button>
+            <button type="button" class="workload-card" data-workload="security" role="radio" aria-checked="false">
+              <strong>Cyber Security</strong>
+              <span>CVE triage, IOC, and log analysis</span>
+            </button>
+            <button type="button" class="workload-card" data-workload="general" role="radio" aria-checked="false">
+              <strong>General</strong>
+              <span>RAG Q&amp;A, writing, and summarization</span>
+            </button>
+            <button type="button" class="workload-card active" data-workload="all-rounder" role="radio" aria-checked="true">
+              <strong>All-Rounder</strong>
+              <span>Balanced coding, RAG, and tool use</span>
+            </button>
+          </div>
+        </section>
 
-      <section id="wizard-detailed-view" class="wizard-section" hidden>
-        <div id="wizard-hardware-table" class="wizard-subpanel"></div>
-        <div class="wizard-controls-grid">
-          <div class="wizard-subpanel">
-            <div class="mono">Resource Preset</div>
-            <div class="preset-switch">
-              <button type="button" class="mode-btn" data-preset="light">Light</button>
-              <button type="button" class="mode-btn active" data-preset="balanced">Balanced</button>
-              <button type="button" class="mode-btn" data-preset="dedicated">Dedicated</button>
+        <section class="wizard-section-block" id="wizard-hero-section" aria-label="Recommended Cluster Plan">
+          <div id="wizard-capacity-banner" class="capacity-hero">Loading hardware and mesh recommendation...</div>
+          <div id="wizard-layer-map" class="layer-map-panel"></div>
+        </section>
+
+        <section id="wizard-simple-view" class="wizard-section">
+          <div id="wizard-guided-summary" class="guided-summary"></div>
+        </section>
+
+        <section id="wizard-detailed-view" class="wizard-section" hidden>
+          <div id="wizard-hardware-table" class="wizard-flat-group"></div>
+
+          <div class="wizard-control-group">
+            <div class="wizard-group-header">
+              <h3>Memory &amp; Layer Placement</h3>
+              <span class="group-hint">Controls model selection, layer slicing, and GPU/RAM spillover.</span>
             </div>
-            <div class="slider-row">
-              <label for="wizard-ram-slider">RAM Pledge</label>
-              <input id="wizard-ram-slider" type="range" min="0.5" max="64" step="0.5" value="4" />
-              <span class="mono" id="wizard-ram-value">4.0 GB</span>
+
+            <div class="control-row">
+              <div class="control-label-col">
+                <div class="control-title-line">
+                  <label>Resource Preset</label>
+                  <span class="status-badge live">Applies Live</span>
+                  <button type="button" class="info-tip-btn" data-tip-toggle="tip-preset" aria-expanded="false" aria-label="About Resource Preset">i</button>
+                </div>
+                <p class="control-desc">Sets default RAM and VRAM donation ratios for this host.</p>
+                <p class="control-tooltip" id="tip-preset" hidden>What this does: Scales default RAM/VRAM caps. When to change: Use Dedicated on headless GPU servers or Light on shared laptops.</p>
+              </div>
+              <div class="control-input-col">
+                <div class="preset-switch" role="group" aria-label="Resource Preset">
+                  <button type="button" class="mode-btn" data-preset="light">Light</button>
+                  <button type="button" class="mode-btn active" data-preset="balanced">Balanced</button>
+                  <button type="button" class="mode-btn" data-preset="dedicated">Dedicated</button>
+                </div>
+              </div>
             </div>
-            <div class="slider-row">
-              <label for="wizard-vram-slider">VRAM Pledge</label>
-              <input id="wizard-vram-slider" type="range" min="0" max="64" step="0.5" value="0" />
-              <span class="mono" id="wizard-vram-value">0.0 GB</span>
+
+            <div class="control-row">
+              <div class="control-label-col">
+                <div class="control-title-line">
+                  <label for="wizard-layers-input">Layer Assignment</label>
+                  <span class="status-badge live">Applies Live</span>
+                  <span class="status-badge state-active" id="wizard-layers-state">Active</span>
+                  <button type="button" class="info-tip-btn" data-tip-toggle="tip-layers" aria-expanded="false" aria-label="About Layer Assignment">i</button>
+                </div>
+                <p class="control-desc">Half-open [start, end) slice or auto. Saved to profile; restart workers to reload.</p>
+                <p class="control-tooltip" id="tip-layers" hidden>What this does: Assigns [start, end) layers (0-13 covers 0..12). When to change: Pin exact slices on heterogeneous GPUs to prevent gaps.</p>
+              </div>
+              <div class="control-input-col">
+                <input id="wizard-layers-input" class="wizard-input" type="text" value="auto" spellcheck="false" />
+                <div id="wizard-layers-validation" class="inline-validation"></div>
+              </div>
+            </div>
+
+            <div class="control-row">
+              <div class="control-label-col">
+                <div class="control-title-line">
+                  <label for="wizard-spillover-policy">Spillover Policy</label>
+                  <span class="status-badge restart">Restart Required</span>
+                  <span class="status-badge state-active" id="wizard-spillover-state">Active</span>
+                  <button type="button" class="info-tip-btn" data-tip-toggle="tip-spillover" aria-expanded="false" aria-label="About Spillover Policy">i</button>
+                </div>
+                <p class="control-desc">Controls whether CPU RAM or CPU-only peers can absorb VRAM overflow.</p>
+                <p class="control-tooltip" id="tip-spillover" hidden>What this does: Sets --spillover-policy. gpu-only strictly excludes CPU-only workers even if GPU VRAM is insufficient.</p>
+              </div>
+              <div class="control-input-col">
+                <select id="wizard-spillover-policy" class="wizard-select">
+                  <option value="gpu-preferred">gpu-preferred (default)</option>
+                  <option value="allow-cpu-hot-path">allow-cpu-hot-path</option>
+                  <option value="gpu-only">gpu-only (strict VRAM)</option>
+                </select>
+                <div id="wizard-spillover-warning" class="inline-validation warn" hidden></div>
+              </div>
+            </div>
+
+            <div class="control-row">
+              <div class="control-label-col">
+                <div class="control-title-line">
+                  <label for="wizard-ram-slider">RAM &amp; VRAM Contribution</label>
+                  <span class="status-badge live">Applies Live</span>
+                  <button type="button" class="info-tip-btn" data-tip-toggle="tip-memory" aria-expanded="false" aria-label="About Memory Contribution">i</button>
+                </div>
+                <p class="control-desc">Memory budgets pledged by this node for layers and KV cache.</p>
+                <p class="control-tooltip" id="tip-memory" hidden>What this does: Sets --contribute-ram-gb and --contribute-vram-gb in node-profile.json.</p>
+              </div>
+              <div class="control-input-col memory-sliders">
+                <div class="slider-row">
+                  <label for="wizard-ram-slider">RAM</label>
+                  <input id="wizard-ram-slider" type="range" min="0.5" max="64" step="0.5" value="4" />
+                  <span class="mono tabular-nums" id="wizard-ram-value">4.0 GB</span>
+                </div>
+                <div class="slider-row">
+                  <label for="wizard-vram-slider">VRAM</label>
+                  <input id="wizard-vram-slider" type="range" min="0" max="64" step="0.5" value="0" />
+                  <span class="mono tabular-nums" id="wizard-vram-value">0.0 GB</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="control-row">
+              <div class="control-label-col">
+                <div class="control-title-line">
+                  <label for="wizard-offload-mode">Offload Mode</label>
+                  <span class="status-badge restart">Restart Required</span>
+                  <span class="status-badge state-active" id="wizard-offload-state">Active</span>
+                  <button type="button" class="info-tip-btn" data-tip-toggle="tip-offload" aria-expanded="false" aria-label="About Offload Mode">i</button>
+                </div>
+                <p class="control-desc">Schedules RAM-resident layers between CPU execution and PCIe GPU prefetch.</p>
+                <p class="control-tooltip" id="tip-offload" hidden>What this does: Sets --offload-mode. Prefetching saturates PCIe H2D bandwidth during large prefills; auto switches per phase.</p>
+              </div>
+              <div class="control-input-col">
+                <select id="wizard-offload-mode" class="wizard-select">
+                  <option value="auto">auto (phase-aware)</option>
+                  <option value="always-cpu-ram">always-cpu-ram</option>
+                  <option value="always-gpu-prefetch">always-gpu-prefetch</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="control-row">
+              <div class="control-label-col">
+                <div class="control-title-line">
+                  <label for="wizard-rag-tokens">RAG Max Context Tokens</label>
+                  <span class="status-badge live">Applies Live</span>
+                </div>
+                <p class="control-desc">Maximum retrieved context token budget before RAG generation.</p>
+              </div>
+              <div class="control-input-col">
+                <input id="wizard-rag-tokens" class="wizard-input" type="number" min="128" max="32768" value="2048" />
+              </div>
+            </div>
+
+            <div id="wizard-models-table" class="wizard-table-wrap"></div>
+          </div>
+
+          <div class="wizard-control-group">
+            <div class="wizard-group-header">
+              <h3>Wire &amp; Network</h3>
+              <span class="group-hint">Activation compression, peer discovery, and checkpoint pinning.</span>
+            </div>
+
+            <div class="control-row">
+              <div class="control-label-col">
+                <div class="control-title-line">
+                  <label for="wizard-wire-quant">Wire Activation Compression</label>
+                  <span class="status-badge restart">Restart Required</span>
+                  <span class="status-badge state-active">Active</span>
+                  <button type="button" class="info-tip-btn" data-tip-toggle="tip-wire" aria-expanded="false" aria-label="About Wire Compression">i</button>
+                </div>
+                <p class="control-desc">Quantizes inter-node hidden states (aswt-int8 halves LAN/Wi-Fi bandwidth vs fp16).</p>
+                <p class="control-tooltip" id="tip-wire" hidden>What this does: Sets --wire-quant. auto keeps loopback on fp16 and switches >= 1ms or non-loopback hops to aswt-int8.</p>
+              </div>
+              <div class="control-input-col">
+                <select id="wizard-wire-quant" class="wizard-select">
+                  <option value="fp16">fp16 (default precision)</option>
+                  <option value="int8">aswt-int8 (int8, ~50% bandwidth)</option>
+                  <option value="auto">auto (adaptive fp16 / int8)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="control-row">
+              <div class="control-label-col">
+                <div class="control-title-line">
+                  <label for="wizard-no-lan-discovery">Disable LAN Discovery</label>
+                  <span class="status-badge restart">Restart Required</span>
+                  <button type="button" class="info-tip-btn" data-tip-toggle="tip-lan" aria-expanded="false" aria-label="About LAN Discovery">i</button>
+                </div>
+                <p class="control-desc">Suppresses UDP LAN beacons (--no-lan-discovery) when using explicit --join or --bootstrap-peers.</p>
+                <p class="control-tooltip" id="tip-lan" hidden>What this does: Passes --no-lan-discovery. Recommended on multi-GPU hosts or strict subnets.</p>
+              </div>
+              <div class="control-input-col">
+                <label class="toggle-switch">
+                  <input id="wizard-no-lan-discovery" type="checkbox" />
+                  <span>Pass --no-lan-discovery</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="control-row">
+              <div class="control-label-col">
+                <div class="control-title-line">
+                  <label for="wizard-hf-revision">Model Revision Pinning</label>
+                  <span class="status-badge restart">Restart Required</span>
+                  <button type="button" class="info-tip-btn" data-tip-toggle="tip-rev" aria-expanded="false" aria-label="About Revision Pinning">i</button>
+                </div>
+                <p class="control-desc">40-character Hugging Face commit SHA (--hf-revision) to prevent weight drift.</p>
+                <p class="control-tooltip" id="tip-rev" hidden>What this does: Pins --hf-revision across all nodes. Leaving blank uses main and risks tokenizer/weight mismatch.</p>
+              </div>
+              <div class="control-input-col">
+                <input id="wizard-hf-revision" class="wizard-input mono" type="text" placeholder="main (unpinned - paste 40-char SHA)" spellcheck="false" />
+                <div id="wizard-revision-warning" class="inline-validation warn">Unpinned revision (main). Pin a 40-char SHA for multi-node consistency.</div>
+              </div>
             </div>
           </div>
-          <div class="wizard-subpanel">
-            <label class="mono" for="wizard-rag-tokens">RAG Max Context Tokens</label>
-            <input id="wizard-rag-tokens" type="number" min="128" max="32768" value="2048" />
-            <label class="mono" for="wizard-layers-input">Layer Slice (`auto` or `START-END`)</label>
-            <input id="wizard-layers-input" type="text" value="auto" />
-          </div>
-        </div>
-        <div id="wizard-models-table" class="wizard-table-wrap"></div>
-        <div class="wizard-subpanel">
+
+          <details class="wizard-control-group wizard-moe-details" id="wizard-moe-details">
+            <summary class="wizard-group-header moe-summary">
+              <div class="control-title-line">
+                <h3>MoE Hybrid Engine (M7)</h3>
+                <span class="status-badge state-armed" id="wizard-moe-state">Armed (no-op for dense model)</span>
+              </div>
+              <span class="group-hint">Mixture-of-Experts tensor partitioning, CPU SIMD repacking, and hot-expert replication.</span>
+            </summary>
+
+            <div class="moe-controls-body">
+              <div class="control-row">
+                <div class="control-label-col">
+                  <div class="control-title-line">
+                    <label for="wizard-moe-split-mode">Expert Split Mode</label>
+                    <span class="status-badge restart">Restart Required</span>
+                  </div>
+                  <p class="control-desc">Pins attention/router trunks in VRAM and spills cold experts to RAM (role-aware).</p>
+                </div>
+                <div class="control-input-col">
+                  <select id="wizard-moe-split-mode" class="wizard-select">
+                    <option value="auto">auto (role-aware for MoE)</option>
+                    <option value="layer">layer (contiguous split)</option>
+                    <option value="role-aware">role-aware (pin hot trunks)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="control-row">
+                <div class="control-label-col">
+                  <div class="control-title-line">
+                    <label for="wizard-moe-cpu-repack">CPU Tensor Repack</label>
+                    <span class="status-badge restart">Restart Required</span>
+                  </div>
+                  <p class="control-desc">Repacks RAM-resident quantized experts into cache-line-aligned SIMD tiles.</p>
+                </div>
+                <div class="control-input-col">
+                  <select id="wizard-moe-cpu-repack" class="wizard-select">
+                    <option value="auto">auto (SIMD-aware)</option>
+                    <option value="off">off (canonical GGUF)</option>
+                    <option value="force">force (always repack)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="control-row">
+                <div class="control-label-col">
+                  <div class="control-title-line">
+                    <label for="wizard-moe-expert-replicas">Expert Replicas</label>
+                    <span class="status-badge restart">Restart Required</span>
+                  </div>
+                  <p class="control-desc">Maximum replica slots per hot expert across nodes (1 to 16, default 2).</p>
+                </div>
+                <div class="control-input-col">
+                  <div class="stepper-control">
+                    <button type="button" class="btn" id="wizard-moe-replicas-dec" aria-label="Decrease expert replicas">-</button>
+                    <input id="wizard-moe-expert-replicas" class="wizard-input stepper-input tabular-nums" type="number" min="1" max="16" value="2" />
+                    <button type="button" class="btn" id="wizard-moe-replicas-inc" aria-label="Increase expert replicas">+</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </details>
+        </section>
+
+        <div id="wizard-restart-diff" class="restart-diff-banner" hidden></div>
+
+        <section id="wizard-commands-drawer" class="wizard-commands-drawer" hidden aria-label="Launch Commands">
           <div id="wizard-cmd-tabs" class="cmd-tabs"></div>
-          <div id="wizard-secret-hint" class="mono" hidden></div>
-          <pre id="wizard-cmd-preview" class="wizard-code"></pre>
+          <div id="wizard-secret-hint" class="secret-hint" hidden></div>
+          <div class="cmd-code-shell">
+            <button type="button" class="btn copy-icon-btn" id="wizard-copy-active-cmd" aria-label="Copy command">Copy</button>
+            <pre id="wizard-cmd-preview" class="wizard-code"></pre>
+          </div>
+          <div id="wizard-commands-output" class="wizard-output" hidden></div>
+        </section>
+
+        <details class="wizard-endpoints-disclosure">
+          <summary>API &amp; MCP Endpoints</summary>
           <div id="wizard-endpoints-list" class="endpoint-pills"></div>
+        </details>
+      </div>
+
+      <div class="wizard-footer">
+        <div class="wizard-footer-left">
+          <button type="button" class="btn" id="wizard-toggle-commands">View Launch Commands</button>
         </div>
-        <div class="wizard-actions">
-          <button type="button" class="btn-primary" id="wizard-apply-detailed">Save Custom Setup</button>
+        <div class="wizard-footer-right">
+          <button type="button" class="btn" id="wizard-download-launcher">Download Launcher</button>
+          <button type="button" class="btn-primary" id="wizard-apply-setup">Apply Live Settings</button>
         </div>
-      </section>
       </div>
     </div>
   </div>

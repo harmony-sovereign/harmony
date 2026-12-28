@@ -1569,8 +1569,313 @@
     renderInspector(inspectorEl, inspected, totalLayers);
   }
 
+  // src/dashboard/setup-wizard-model.ts
+  var DEFAULT_ENGINE_SETTINGS = {
+    spilloverPolicy: "gpu-preferred",
+    wireQuant: "fp16",
+    offloadMode: "auto",
+    noLanDiscovery: false,
+    hfRevision: "",
+    moeSplitMode: "auto",
+    moeCpuRepack: "auto",
+    moeExpertReplicas: 2
+  };
+  function analyzeLayerCoverage(slices, totalLayers) {
+    const total = Math.max(1, Math.floor(totalLayers || 28));
+    const counts = new Array(total).fill(0);
+    const normalizedSlices = slices.filter((s) => Number.isFinite(s.start) && Number.isFinite(s.end) && s.end > s.start).map((s) => {
+      const start = Math.max(0, Math.min(total, Math.floor(s.start)));
+      const end = Math.max(start, Math.min(total, Math.floor(s.end)));
+      for (let i = start; i < end; i += 1) {
+        counts[i] = (counts[i] ?? 0) + 1;
+      }
+      const count = Math.max(0, end - start);
+      const inclusiveLabel = count > 0 ? `Layers ${start}-${end - 1} (${count} layers)` : "0 layers";
+      return {
+        ...s,
+        start,
+        end,
+        count,
+        cliFlag: `--layers ${start}-${end}`,
+        inclusiveLabel
+      };
+    });
+    const missingLayers = [];
+    const overlappingLayers = [];
+    let coveredCount = 0;
+    for (let i = 0; i < total; i += 1) {
+      const c = counts[i] ?? 0;
+      if (c > 0) coveredCount += 1;
+      if (c === 0) missingLayers.push(i);
+      if (c > 1) overlappingLayers.push(i);
+    }
+    return {
+      totalLayers: total,
+      coveredCount,
+      missingLayers,
+      overlappingLayers,
+      slices: normalizedSlices,
+      isComplete: missingLayers.length === 0 && overlappingLayers.length === 0
+    };
+  }
+  function parseLayerInput(raw, totalLayers) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.toLowerCase() === "auto") {
+      return { valid: true, mode: "auto", message: "Auto-assigns an uncovered layer slice." };
+    }
+    const m = trimmed.match(/^(\d+)\s*-\s*(\d+)$/);
+    if (!m?.[1] || !m[2]) {
+      return {
+        valid: false,
+        mode: "range",
+        message: "Expected 'auto' or half-open 'START-END' (e.g. 0-13)."
+      };
+    }
+    const start = Number(m[1]);
+    const end = Number(m[2]);
+    if (start >= end) {
+      return {
+        valid: false,
+        mode: "range",
+        message: `Invalid range ${start}-${end}: START must be strictly less than END.`
+      };
+    }
+    if (totalLayers > 0 && end > totalLayers) {
+      return {
+        valid: false,
+        mode: "range",
+        message: `End layer ${end} exceeds model total_layers (${totalLayers}).`
+      };
+    }
+    const count = end - start;
+    return {
+      valid: true,
+      mode: "range",
+      start,
+      end,
+      message: `Covers layers ${start}..${end - 1} (${count} layers) via --layers ${start}-${end}.`
+    };
+  }
+  function isMoeModel(model) {
+    if (!model) return false;
+    const hay = `${model.model_id} ${model.display_name} ${model.repo_id}`.toLowerCase();
+    return /\bmoe\b|a3b|a22b|mixtral|deepseek-v[23]|qwen3-\d+b-a\d+b/.test(hay);
+  }
+  function isPinnedSha(revision) {
+    return /^[0-9a-f]{40}$/i.test(revision.trim());
+  }
+  function deriveClusterComputeSummary(rec, liveStatus, model) {
+    const localDiscreteGpus = rec.scan.local_host.gpus.filter((g) => !g.unified_memory);
+    const localVramMb = localDiscreteGpus.reduce((acc, g) => acc + (g.usable_vram_mb || 0), 0);
+    const peers = liveStatus?.peers?.length ? liveStatus.peers : rec.scan.mesh.peers;
+    let peerGpuCount = 0;
+    let peerVramMb = 0;
+    let cpuNodeCount = 0;
+    for (const p of peers) {
+      if ((p.available_vram_mb || 0) > 0) {
+        peerGpuCount += 1;
+        peerVramMb += p.available_vram_mb;
+      } else if ((p.available_ram_mb || 0) > 0) {
+        cpuNodeCount += 1;
+      }
+    }
+    const gpuCount = Math.max(peerGpuCount, localDiscreteGpus.length);
+    const totalVramMb = Math.max(peerVramMb, localVramMb);
+    const totalVramGb = Math.round(totalVramMb / 1024 * 10) / 10;
+    const hasGpu = gpuCount > 0 || totalVramMb > 0 || rec.contribute_vram_gb > 0;
+    const parts = [];
+    if (gpuCount > 0) parts.push(`${gpuCount} ${gpuCount === 1 ? "GPU" : "GPUs"}`);
+    if (cpuNodeCount > 0) parts.push(`${cpuNodeCount} CPU ${cpuNodeCount === 1 ? "node" : "nodes"}`);
+    const acceleratorLabel = parts.length > 0 ? parts.join(" + ") : "Local CPU";
+    let throughputLabel = model?.estimated_tok_per_sec_band ?? "N/A";
+    if (model && !model.fits_cluster) {
+      throughputLabel = "Needs more memory";
+    } else if (hasGpu) {
+      throughputLabel = cpuNodeCount > 0 && gpuCount > 0 ? "20-55 tok/s (Hybrid GPU + CPU)" : "30-70 tok/s (GPU)";
+    } else if ((model?.available_replicas ?? 1) >= 2) {
+      throughputLabel = "12-30 tok/s (Multi-Replica CPU)";
+    } else {
+      throughputLabel = "5-15 tok/s (CPU)";
+    }
+    return { gpuCount, cpuNodeCount, totalVramGb, hasGpu, acceleratorLabel, throughputLabel };
+  }
+  function getEngineStateBadges(model, settings) {
+    const moeIsActive = isMoeModel(model);
+    const offloadIsArmedNoOp = settings.spilloverPolicy === "gpu-only";
+    return {
+      moeBadge: moeIsActive ? "Active" : "Armed (no-op for dense model)",
+      moeIsActive,
+      offloadBadge: offloadIsArmedNoOp ? "Armed (no-op with gpu-only)" : "Active",
+      offloadIsArmedNoOp
+    };
+  }
+  function resolveDynamicBaseUrl(endpoints, liveStatus, windowOrigin) {
+    const origin = (windowOrigin ?? (typeof window !== "undefined" && window.location?.origin ? window.location.origin : "")).trim().replace(/\/+$/, "");
+    if (origin && origin !== "null" && /^https?:\/\//i.test(origin)) {
+      return origin;
+    }
+    const gwUrl = liveStatus?.credentials?.gateway_url?.trim().replace(/\/+$/, "");
+    if (gwUrl && /^https?:\/\//i.test(gwUrl)) {
+      return gwUrl;
+    }
+    return (endpoints.http_base_url || "http://127.0.0.1:8787").replace(/\/+$/, "");
+  }
+  function resolveDynamicEndpoints(endpoints, liveStatus, windowOrigin) {
+    const base = resolveDynamicBaseUrl(endpoints, liveStatus, windowOrigin);
+    return {
+      ...endpoints,
+      http_base_url: base,
+      chat_completions_url: `${base}/v1/chat/completions`,
+      models_url: `${base}/v1/models`,
+      rag_documents_url: `${base}/v1/rag/documents`,
+      rag_query_url: `${base}/v1/rag/query`,
+      deep_research_url: `${base}/v1/research/deep`,
+      a2a_tasks_url: `${base}/v1/a2a/tasks`,
+      a2a_agent_card_url: `${base}/.well-known/agent.json`,
+      dashboard_url: `${base}/dashboard`
+    };
+  }
+  function countRestartRequiredChanges(settings) {
+    let count = 0;
+    if (settings.spilloverPolicy !== DEFAULT_ENGINE_SETTINGS.spilloverPolicy) count += 1;
+    if (settings.wireQuant !== DEFAULT_ENGINE_SETTINGS.wireQuant) count += 1;
+    if (settings.offloadMode !== DEFAULT_ENGINE_SETTINGS.offloadMode) count += 1;
+    if (settings.noLanDiscovery !== DEFAULT_ENGINE_SETTINGS.noLanDiscovery) count += 1;
+    if (settings.hfRevision.trim() !== "") count += 1;
+    if (settings.moeSplitMode !== DEFAULT_ENGINE_SETTINGS.moeSplitMode) count += 1;
+    if (settings.moeCpuRepack !== DEFAULT_ENGINE_SETTINGS.moeCpuRepack) count += 1;
+    if (settings.moeExpertReplicas !== DEFAULT_ENGINE_SETTINGS.moeExpertReplicas) count += 1;
+    return count;
+  }
+  function appendGlobalAndHfFlags(rawCommand, settings, isGatewayOnly) {
+    const extra = [];
+    const rev = settings.hfRevision.trim();
+    if (rev && rawCommand.includes("--hf-model") && !rawCommand.includes("--hf-revision")) {
+      extra.push(`--hf-revision ${rev}`);
+    }
+    if (settings.wireQuant !== "fp16") {
+      extra.push(`--wire-quant ${settings.wireQuant}`);
+    }
+    if (settings.noLanDiscovery && !rawCommand.includes("--no-lan-discovery")) {
+      extra.push("--no-lan-discovery");
+    }
+    if (!isGatewayOnly) {
+      if (settings.spilloverPolicy !== "gpu-preferred") {
+        extra.push(`--spillover-policy ${settings.spilloverPolicy}`);
+      }
+      if (settings.offloadMode !== "auto") {
+        extra.push(`--offload-mode ${settings.offloadMode}`);
+      }
+      if (settings.moeSplitMode !== "auto") {
+        extra.push(`--moe-split-mode ${settings.moeSplitMode}`);
+      }
+      if (settings.moeCpuRepack !== "auto") {
+        extra.push(`--moe-cpu-repack ${settings.moeCpuRepack}`);
+      }
+      if (settings.moeExpertReplicas !== 2) {
+        extra.push(`--moe-expert-replicas ${settings.moeExpertReplicas}`);
+      }
+    }
+    if (extra.length === 0) return rawCommand;
+    const subMatch = rawCommand.match(/\s+(contribute|serve)\b/);
+    if (subMatch && subMatch.index !== void 0) {
+      const idx = subMatch.index;
+      return `${rawCommand.slice(0, idx)} ${extra.join(" ")}${rawCommand.slice(idx)}`;
+    }
+    return `${rawCommand} ${extra.join(" ")}`;
+  }
+  function buildJoinNewNodeCommand(rec, liveStatus, model, settings, layersValue) {
+    const peerId = liveStatus?.credentials?.peer_id || rec.scan.mesh.peers[0]?.peer_id || "<SEED_PEER_ID>";
+    const joinHost = liveStatus?.credentials?.join_host || rec.scan.mesh.peers[0]?.host_ip || "<SEED_HOST_IP>";
+    const repoId = model?.repo_id || "Qwen/Qwen2.5-Coder-1.5B-Instruct";
+    const layers = layersValue.trim() || "auto";
+    const raw = [
+      `RAYON_NUM_THREADS=${rec.rayon_num_threads}`,
+      `harmony --listen-addr 0.0.0.0:7777`,
+      `--hf-model ${repoId}`,
+      `--layers ${layers}`,
+      `--join "swarm://${peerId}@${joinHost}:7777?token=<CLUSTER_SECRET>"`,
+      `contribute`
+    ].join(" ");
+    return {
+      label: "Add New Node (--join)",
+      role: "worker-join",
+      command: appendGlobalAndHfFlags(raw, settings, false)
+    };
+  }
+  function buildAugmentedCommands(rec, liveStatus, model, settings, layersValue, formatShell, shell) {
+    const base = [
+      ...model?.node_commands ?? [],
+      ...(model?.replica_node_commands ?? []).map((cmd) => ({
+        ...cmd,
+        label: `HA Replica: ${cmd.label}`
+      })),
+      buildJoinNewNodeCommand(rec, liveStatus, model, settings, layersValue)
+    ];
+    return base.map((cmd) => {
+      const isGw = cmd.role === "gateway";
+      const augmented = appendGlobalAndHfFlags(cmd.command, settings, isGw);
+      return {
+        ...cmd,
+        command: formatShell(augmented, shell)
+      };
+    });
+  }
+  function generateLauncherScript(params) {
+    const cleanCmd = params.command.replace(/^RAYON_NUM_THREADS=\S+\s+/, "").replace(/^\$env:RAYON_NUM_THREADS\s*=\s*"[^"]+"\s*;\s*/, "").trim();
+    const threadsMatch = params.command.match(/^RAYON_NUM_THREADS=(\S+)\s+/) ?? params.command.match(/^\$env:RAYON_NUM_THREADS\s*=\s*"([^"]+)"/);
+    const threads = threadsMatch?.[1] ?? "4";
+    const gpuIdx = String(params.gpuIndex ?? 0);
+    if (params.shell === "windows") {
+      const lines2 = [
+        "# Harmony Sovereign Worker Launcher (PowerShell)",
+        params.modelRepoId ? `# Model: ${params.modelRepoId}` : "# Model: auto",
+        '$ErrorActionPreference = "Stop"',
+        `$env:RAYON_NUM_THREADS = "${threads}"`
+      ];
+      if (params.hasGpu) {
+        lines2.push('$env:CUDA_DEVICE_ORDER = "PCI_BUS_ID"');
+        lines2.push(`$env:CUDA_VISIBLE_DEVICES = "${gpuIdx}"`);
+      }
+      lines2.push("# Set your cluster secret before running (never commit real secrets):");
+      lines2.push('if (-not $env:HARMONY_CLUSTER_SECRET) { $env:HARMONY_CLUSTER_SECRET = "<CLUSTER_SECRET>" }');
+      lines2.push("");
+      const formattedPs = cleanCmd.replace(/<CLUSTER_SECRET>/g, "$env:HARMONY_CLUSTER_SECRET").replace(/\s+(--[a-z-]+|contribute|serve)\b/g, " `\n  $1");
+      lines2.push(formattedPs);
+      lines2.push("");
+      return {
+        filename: "start-harmony-worker.ps1",
+        content: lines2.join("\n"),
+        mimeType: "text/plain;charset=utf-8"
+      };
+    }
+    const lines = [
+      "#!/usr/bin/env bash",
+      "set -euo pipefail",
+      "# Harmony Sovereign Worker Launcher (Bash)",
+      params.modelRepoId ? `# Model: ${params.modelRepoId}` : "# Model: auto",
+      `export RAYON_NUM_THREADS="${threads}"`
+    ];
+    if (params.hasGpu) {
+      lines.push('export CUDA_DEVICE_ORDER="PCI_BUS_ID"');
+      lines.push(`export CUDA_VISIBLE_DEVICES="${gpuIdx}"`);
+    }
+    lines.push(': "${HARMONY_CLUSTER_SECRET:=<CLUSTER_SECRET>}"');
+    lines.push("export HARMONY_CLUSTER_SECRET");
+    lines.push("");
+    const formattedBash = cleanCmd.replace(/<CLUSTER_SECRET>/g, "${HARMONY_CLUSTER_SECRET}").replace(/\s+(--[a-z-]+|contribute|serve)\b/g, " \\\n  $1");
+    lines.push(`exec ${formattedBash}`);
+    lines.push("");
+    return {
+      filename: "start-harmony-worker.sh",
+      content: lines.join("\n"),
+      mimeType: "text/x-shellscript;charset=utf-8"
+    };
+  }
+
   // src/dashboard/setup-wizard.ts
   var WIZARD_DISMISSED_KEY = "harmony.wizard.dismissed";
+  var SLICE_PALETTE = ["#059669", "#0284c7", "#7c3aed", "#d97706", "#0d9488", "#db2777"];
   function detectDefaultShellTarget() {
     if (typeof navigator === "undefined") return "posix";
     const ua = navigator.userAgent ?? "";
@@ -1606,12 +1911,12 @@
     if (shell === "windows") {
       return {
         label: "Non-loopback (0.0.0.0) admission requires the same --cluster-secret on all nodes:",
-        snippet: "$env:CLUSTER_SECRET = (openssl rand -hex 32)"
+        snippet: "$env:HARMONY_CLUSTER_SECRET = (openssl rand -hex 32)"
       };
     }
     return {
       label: "Non-loopback (0.0.0.0) admission requires the same --cluster-secret on all nodes:",
-      snippet: "export CLUSTER_SECRET=$(openssl rand -hex 32)"
+      snippet: "export HARMONY_CLUSTER_SECRET=$(openssl rand -hex 32)"
     };
   }
   function resolvePhysicalCores(host) {
@@ -1628,7 +1933,7 @@
   function copyText(text, statusEl, label) {
     if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
       void navigator.clipboard.writeText(text).then(() => {
-        statusEl.textContent = `Copied ${label}.`;
+        statusEl.textContent = `Copied ${label}`;
       }).catch(() => {
         statusEl.textContent = `${label}: ${text}`;
       });
@@ -1636,6 +1941,19 @@
       statusEl.textContent = `${label}: ${text}`;
     }
   }
+  function triggerDownload(filename, content, mimeType) {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
+  var GPU_ICON_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2"/><circle cx="9" cy="12" r="2.5"/><path d="M15 10h3M15 14h3M7 18v2M17 18v2"/></svg>`;
+  var CPU_ICON_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1.5"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>`;
   var SetupWizardController = class {
     overlayEl;
     openBtn;
@@ -1648,7 +1966,8 @@
     detailedViewEl;
     statusEl;
     capacityBannerEl;
-    commandsOutputEl;
+    layerMapEl;
+    guidedSummaryEl;
     hardwareTableEl;
     modelsTableEl;
     ramSliderEl;
@@ -1657,19 +1976,43 @@
     vramValueEl;
     ragTokensEl;
     layersInputEl;
+    layersValidationEl;
+    spilloverSelectEl;
+    spilloverWarningEl;
+    offloadSelectEl;
+    offloadStateEl;
+    wireQuantSelectEl;
+    noLanDiscoveryEl;
+    hfRevisionEl;
+    revisionWarningEl;
+    moeDetailsEl;
+    moeStateEl;
+    moeSplitSelectEl;
+    moeRepackSelectEl;
+    moeReplicasInputEl;
+    moeReplicasDecBtn;
+    moeReplicasIncBtn;
+    restartDiffEl;
+    commandsDrawerEl;
+    toggleCommandsBtn;
+    copyActiveCmdBtn;
+    downloadLauncherBtn;
+    applySetupBtn;
     cmdTabsEl;
     secretHintEl;
     cmdPreviewEl;
     endpointsListEl;
-    applySimpleBtn;
-    applyDetailedBtn;
     rec = null;
+    liveStatus = null;
+    readyzReady = null;
     viewMode = "simple";
     shellTarget = detectDefaultShellTarget();
     workload = "all-rounder";
     preset = "balanced";
     selectedModelId = "";
     activeCmdIndex = 0;
+    commandsDrawerOpen = false;
+    engineSettings = { ...DEFAULT_ENGINE_SETTINGS };
     constructor() {
       this.overlayEl = mustGetElementById("setup-wizard-overlay");
       this.openBtn = mustGetElementById("open-setup-wizard");
@@ -1682,7 +2025,8 @@
       this.detailedViewEl = mustGetElementById("wizard-detailed-view");
       this.statusEl = mustGetElementById("wizard-status");
       this.capacityBannerEl = mustGetElementById("wizard-capacity-banner");
-      this.commandsOutputEl = mustGetElementById("wizard-commands-output");
+      this.layerMapEl = document.getElementById("wizard-layer-map");
+      this.guidedSummaryEl = document.getElementById("wizard-guided-summary");
       this.hardwareTableEl = mustGetElementById("wizard-hardware-table");
       this.modelsTableEl = mustGetElementById("wizard-models-table");
       this.ramSliderEl = mustGetElementById("wizard-ram-slider");
@@ -1691,21 +2035,49 @@
       this.vramValueEl = mustGetElementById("wizard-vram-value");
       this.ragTokensEl = mustGetElementById("wizard-rag-tokens");
       this.layersInputEl = mustGetElementById("wizard-layers-input");
+      this.layersValidationEl = document.getElementById("wizard-layers-validation");
+      this.spilloverSelectEl = document.getElementById("wizard-spillover-policy");
+      this.spilloverWarningEl = document.getElementById("wizard-spillover-warning");
+      this.offloadSelectEl = document.getElementById("wizard-offload-mode");
+      this.offloadStateEl = document.getElementById("wizard-offload-state");
+      this.wireQuantSelectEl = document.getElementById("wizard-wire-quant");
+      this.noLanDiscoveryEl = document.getElementById("wizard-no-lan-discovery");
+      this.hfRevisionEl = document.getElementById("wizard-hf-revision");
+      this.revisionWarningEl = document.getElementById("wizard-revision-warning");
+      this.moeDetailsEl = document.getElementById("wizard-moe-details");
+      this.moeStateEl = document.getElementById("wizard-moe-state");
+      this.moeSplitSelectEl = document.getElementById("wizard-moe-split-mode");
+      this.moeRepackSelectEl = document.getElementById("wizard-moe-cpu-repack");
+      this.moeReplicasInputEl = document.getElementById("wizard-moe-expert-replicas");
+      this.moeReplicasDecBtn = document.getElementById("wizard-moe-replicas-dec");
+      this.moeReplicasIncBtn = document.getElementById("wizard-moe-replicas-inc");
+      this.restartDiffEl = document.getElementById("wizard-restart-diff");
+      this.commandsDrawerEl = document.getElementById("wizard-commands-drawer");
+      this.toggleCommandsBtn = document.getElementById("wizard-toggle-commands");
+      this.copyActiveCmdBtn = document.getElementById("wizard-copy-active-cmd");
+      this.downloadLauncherBtn = document.getElementById("wizard-download-launcher");
+      this.applySetupBtn = mustGetElementById("wizard-apply-setup");
       this.cmdTabsEl = mustGetElementById("wizard-cmd-tabs");
       this.secretHintEl = document.getElementById("wizard-secret-hint");
       this.cmdPreviewEl = mustGetElementById("wizard-cmd-preview");
       this.endpointsListEl = mustGetElementById("wizard-endpoints-list");
-      this.applySimpleBtn = mustGetElementById("wizard-apply-simple");
-      this.applyDetailedBtn = mustGetElementById("wizard-apply-detailed");
       this.syncShellButtons();
       this.bindEvents();
     }
     hasLoaded() {
       return this.rec !== null;
     }
+    updateSwarmStatus(status) {
+      this.liveStatus = status;
+      this.updateHeaderStatus();
+      if (this.rec) {
+        this.renderHeroAndLayerMap(this.rec);
+        this.renderCommandsAndEndpoints(this.rec);
+      }
+    }
     async initOnBoot() {
       try {
-        const rec = await apiGetRecommendation();
+        const [rec] = await Promise.all([apiGetRecommendation(), this.pollReadyz()]);
         this.applyRecommendation(rec);
         const dismissed = this.isDismissed();
         if (!rec.is_configured && !dismissed) {
@@ -1716,6 +2088,15 @@
         }
       } catch (err) {
         this.statusEl.textContent = err instanceof Error ? err.message : "Advisor unavailable";
+      }
+    }
+    async pollReadyz() {
+      try {
+        const res = await fetch("/readyz", { headers: { Accept: "application/json" } });
+        const data = await res.json().catch(() => null);
+        this.readyzReady = data?.ready ?? res.ok;
+      } catch {
+        this.readyzReady = null;
       }
     }
     open() {
@@ -1748,12 +2129,13 @@
       this.detailedViewEl.hidden = isSimple;
       this.modeSimpleBtn.classList.toggle("active", isSimple);
       this.modeDetailedBtn.classList.toggle("active", !isSimple);
+      this.modeSimpleBtn.setAttribute("aria-pressed", String(isSimple));
+      this.modeDetailedBtn.setAttribute("aria-pressed", String(!isSimple));
     }
     setShellTarget(target) {
       this.shellTarget = target;
       this.syncShellButtons();
       if (this.rec) {
-        this.renderSimpleCommandsOutput(this.rec);
         this.renderCommandsAndEndpoints(this.rec);
       }
     }
@@ -1782,7 +2164,8 @@
       });
       this.modeSimpleBtn.addEventListener("click", () => this.setViewMode("simple"));
       this.modeDetailedBtn.addEventListener("click", () => this.setViewMode("detailed"));
-      for (const card of this.overlayEl.querySelectorAll("[data-workload]")) {
+      const workloadCards = Array.from(this.overlayEl.querySelectorAll("[data-workload]"));
+      workloadCards.forEach((card, idx) => {
         card.addEventListener("click", () => {
           const w = card.dataset.workload;
           if (!w) return;
@@ -1790,7 +2173,19 @@
           this.syncWorkloadActive();
           void this.refreshRecommendation(true);
         });
-      }
+        card.addEventListener("keydown", (e) => {
+          if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+            e.preventDefault();
+            workloadCards[(idx + 1) % workloadCards.length]?.focus();
+          } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+            e.preventDefault();
+            workloadCards[(idx - 1 + workloadCards.length) % workloadCards.length]?.focus();
+          } else if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            card.click();
+          }
+        });
+      });
       for (const btn of this.overlayEl.querySelectorAll("[data-preset]")) {
         btn.addEventListener("click", () => {
           const p = btn.dataset.preset;
@@ -1798,6 +2193,16 @@
           this.preset = p;
           this.syncPresetActive();
           void this.refreshRecommendation(true);
+        });
+      }
+      for (const tipBtn of this.overlayEl.querySelectorAll("[data-tip-toggle]")) {
+        tipBtn.addEventListener("click", () => {
+          const tipId = tipBtn.dataset.tipToggle;
+          const tipEl = tipId ? document.getElementById(tipId) : null;
+          if (!tipEl) return;
+          const nextHidden = !tipEl.hidden;
+          tipEl.hidden = nextHidden;
+          tipBtn.setAttribute("aria-expanded", String(!nextHidden));
         });
       }
       this.ramSliderEl.addEventListener("input", () => {
@@ -1808,19 +2213,68 @@
         const val = Number(this.vramSliderEl.value || 0);
         this.vramValueEl.textContent = `${val.toFixed(1)} GB`;
       });
-      this.applySimpleBtn.addEventListener("click", () => {
-        void this.saveProfile(false);
+      this.layersInputEl.addEventListener("input", () => this.onEngineSettingChanged());
+      this.spilloverSelectEl?.addEventListener("change", () => this.onEngineSettingChanged());
+      this.offloadSelectEl?.addEventListener("change", () => this.onEngineSettingChanged());
+      this.wireQuantSelectEl?.addEventListener("change", () => this.onEngineSettingChanged());
+      this.noLanDiscoveryEl?.addEventListener("change", () => this.onEngineSettingChanged());
+      this.hfRevisionEl?.addEventListener("input", () => this.onEngineSettingChanged());
+      this.moeSplitSelectEl?.addEventListener("change", () => this.onEngineSettingChanged());
+      this.moeRepackSelectEl?.addEventListener("change", () => this.onEngineSettingChanged());
+      this.moeReplicasInputEl?.addEventListener("input", () => this.onEngineSettingChanged());
+      this.moeReplicasDecBtn?.addEventListener("click", () => {
+        if (!this.moeReplicasInputEl) return;
+        this.moeReplicasInputEl.value = String(Math.max(1, Number(this.moeReplicasInputEl.value || 2) - 1));
+        this.onEngineSettingChanged();
       });
-      this.applyDetailedBtn.addEventListener("click", () => {
-        void this.saveProfile(true);
+      this.moeReplicasIncBtn?.addEventListener("click", () => {
+        if (!this.moeReplicasInputEl) return;
+        this.moeReplicasInputEl.value = String(Math.min(16, Number(this.moeReplicasInputEl.value || 2) + 1));
+        this.onEngineSettingChanged();
       });
+      this.toggleCommandsBtn?.addEventListener("click", () => {
+        this.commandsDrawerOpen = !this.commandsDrawerOpen;
+        if (this.commandsDrawerEl) this.commandsDrawerEl.hidden = !this.commandsDrawerOpen;
+        if (this.toggleCommandsBtn) {
+          this.toggleCommandsBtn.textContent = this.commandsDrawerOpen ? "Hide Launch Commands" : "View Launch Commands";
+        }
+      });
+      this.copyActiveCmdBtn?.addEventListener("click", () => {
+        const text = this.cmdPreviewEl.textContent ?? "";
+        if (text) copyText(text, this.statusEl, "launch command");
+      });
+      this.downloadLauncherBtn?.addEventListener("click", () => this.downloadLauncher());
+      this.applySetupBtn.addEventListener("click", () => {
+        void this.saveProfile(this.viewMode === "detailed");
+      });
+    }
+    onEngineSettingChanged() {
+      this.engineSettings = {
+        spilloverPolicy: this.spilloverSelectEl?.value ?? "gpu-preferred",
+        wireQuant: this.wireQuantSelectEl?.value ?? "fp16",
+        offloadMode: this.offloadSelectEl?.value ?? "auto",
+        noLanDiscovery: Boolean(this.noLanDiscoveryEl?.checked),
+        hfRevision: this.hfRevisionEl?.value.trim() ?? "",
+        moeSplitMode: this.moeSplitSelectEl?.value ?? "auto",
+        moeCpuRepack: this.moeRepackSelectEl?.value ?? "auto",
+        moeExpertReplicas: Math.max(
+          1,
+          Math.min(16, Math.floor(Number(this.moeReplicasInputEl?.value || 2)))
+        )
+      };
+      if (this.rec) {
+        this.syncEngineBadgesAndWarnings(this.rec);
+        this.renderHeroAndLayerMap(this.rec);
+        this.renderGuidedSummary(this.rec);
+        this.renderCommandsAndEndpoints(this.rec);
+      }
     }
     async refreshRecommendation(preferWorkloadTop = false) {
       this.statusEl.textContent = "Scanning cluster & ranking models...";
       try {
         const rec = await apiGetRecommendation({ workload: this.workload, preset: this.preset });
         this.applyRecommendation(rec, preferWorkloadTop);
-        this.statusEl.textContent = rec.is_configured ? "Active profile loaded" : "Ready";
+        this.updateHeaderStatus();
       } catch (err) {
         this.statusEl.textContent = err instanceof Error ? err.message : "Failed to fetch recommendation";
       }
@@ -1859,8 +2313,7 @@
       try {
         const saved = await apiSaveProfile(payload);
         this.applyRecommendation(saved);
-        this.renderSimpleCommandsOutput(saved);
-        this.statusEl.textContent = `Saved active profile (${model.repo_id}).`;
+        this.statusEl.textContent = `Saved profile (${model.repo_id}) - restart workers to reload weights.`;
       } catch (err) {
         this.statusEl.textContent = err instanceof Error ? err.message : "Failed to save profile";
       }
@@ -1878,19 +2331,41 @@
       this.syncWorkloadActive();
       this.syncPresetActive();
       this.syncSliders(rec);
-      this.renderSimpleBanner(rec);
+      this.syncEngineBadgesAndWarnings(rec);
+      this.updateHeaderStatus();
+      this.renderHeroAndLayerMap(rec);
+      this.renderGuidedSummary(rec);
       this.renderHardwareTable(rec);
       this.renderModelsTable(rec);
       this.renderCommandsAndEndpoints(rec);
-      this.renderSimpleCommandsOutput(rec);
     }
     selectedModel() {
       if (!this.rec) return void 0;
       return this.rec.recommended_models.find((m) => m.model_id === this.selectedModelId) ?? this.rec.recommended_models[0];
     }
+    updateHeaderStatus() {
+      if (!this.rec) return;
+      const peers = this.liveStatus?.peers?.length ? this.liveStatus.peers : this.rec.scan.mesh.peers;
+      const totalLayers = this.liveStatus?.total_layers ?? this.selectedModel()?.total_layers ?? this.rec.scan.mesh.active_total_layers ?? 28;
+      const coveredLayers = this.liveStatus?.layer_coverage?.covered_layers ?? analyzeLayerCoverage(
+        peers.map((p, idx) => ({
+          label: p.host_ip || `Peer ${idx + 1}`,
+          start: p.layer_range.start,
+          end: p.layer_range.end,
+          isGpu: (p.available_vram_mb || 0) > 0
+        })),
+        totalLayers
+      ).coveredCount;
+      const isReady = this.readyzReady === true || totalLayers > 0 && coveredLayers >= totalLayers;
+      const stateWord = isReady ? "Ready" : "Warming up";
+      const peerWord = `${peers.length} ${peers.length === 1 ? "peer" : "peers"}`;
+      this.statusEl.textContent = `${stateWord} \xB7 ${peerWord} \xB7 ${coveredLayers}/${totalLayers} layers`;
+    }
     syncWorkloadActive() {
       for (const card of this.overlayEl.querySelectorAll("[data-workload]")) {
-        card.classList.toggle("active", card.dataset.workload === this.workload);
+        const active = card.dataset.workload === this.workload;
+        card.classList.toggle("active", active);
+        card.setAttribute("aria-checked", String(active));
       }
     }
     syncPresetActive() {
@@ -1911,96 +2386,166 @@
       this.ragTokensEl.value = String(rec.rag_max_context_tokens);
       this.layersInputEl.value = rec.suggested_layers === "none" ? "auto" : rec.suggested_layers;
     }
-    renderSimpleBanner(rec) {
-      const top = rec.recommended_models[0];
-      if (!top) {
-        this.capacityBannerEl.textContent = rec.plain_english_summary;
-        return;
+    syncEngineBadgesAndWarnings(rec) {
+      const model = this.selectedModel() ?? rec.recommended_models[0];
+      const totalLayers = model?.total_layers ?? 28;
+      const layerCheck = parseLayerInput(this.layersInputEl.value, totalLayers);
+      if (this.layersValidationEl) {
+        this.layersValidationEl.textContent = layerCheck.message;
+        this.layersValidationEl.className = layerCheck.valid ? "inline-validation" : "inline-validation error";
       }
-      const replicaText = top.replica_tier_label;
-      this.capacityBannerEl.innerHTML = `
-      <div><strong>${escapeHtml2(rec.plain_english_summary)}</strong></div>
-      <div class="wizard-pills">
-        <span class="dash-badge ok">${escapeHtml2(top.provider_badge)}</span>
-        <span class="pill">${escapeHtml2(top.spdx_license)}</span>
-        <span class="pill">${escapeHtml2(replicaText)}</span>
-        <span class="pill">${escapeHtml2(top.repo_id)}</span>
-        <span class="pill">${escapeHtml2(top.estimated_tok_per_sec_band)}</span>
-      </div>
-    `;
+      if (this.spilloverWarningEl) {
+        if (this.engineSettings.spilloverPolicy === "gpu-only") {
+          this.spilloverWarningEl.textContent = "gpu-only excludes CPU-only workers and forbids RAM overflow.";
+          this.spilloverWarningEl.hidden = false;
+        } else {
+          this.spilloverWarningEl.hidden = true;
+        }
+      }
+      const badges = getEngineStateBadges(model, this.engineSettings);
+      if (this.offloadStateEl) {
+        this.offloadStateEl.textContent = badges.offloadBadge;
+        this.offloadStateEl.className = badges.offloadIsArmedNoOp ? "status-badge state-armed" : "status-badge state-active";
+      }
+      if (this.moeStateEl) {
+        this.moeStateEl.textContent = badges.moeBadge;
+        this.moeStateEl.className = badges.moeIsActive ? "status-badge state-active" : "status-badge state-armed";
+      }
+      if (this.moeDetailsEl) {
+        this.moeDetailsEl.open = badges.moeIsActive;
+      }
+      if (this.revisionWarningEl) {
+        const rev = this.engineSettings.hfRevision;
+        if (!rev) {
+          this.revisionWarningEl.textContent = "Unpinned revision (main). Pin a 40-char SHA for multi-node consistency.";
+          this.revisionWarningEl.hidden = false;
+        } else if (!isPinnedSha(rev)) {
+          this.revisionWarningEl.textContent = "Revision is not a 40-character commit SHA; weight/tokenizer drift is possible.";
+          this.revisionWarningEl.hidden = false;
+        } else {
+          this.revisionWarningEl.hidden = true;
+        }
+      }
+      const restartCount = countRestartRequiredChanges(this.engineSettings);
+      if (this.restartDiffEl) {
+        if (restartCount > 0) {
+          this.restartDiffEl.textContent = `${restartCount} restart-required ${restartCount === 1 ? "change" : "changes"} \u2014 download updated launcher or copy per-node commands to apply.`;
+          this.restartDiffEl.hidden = false;
+        } else {
+          this.restartDiffEl.hidden = true;
+        }
+      }
     }
-    renderSimpleCommandsOutput(rec) {
+    renderHeroAndLayerMap(rec) {
       const model = this.selectedModel() ?? rec.recommended_models[0];
       if (!model) {
-        this.commandsOutputEl.hidden = true;
+        this.capacityBannerEl.textContent = rec.plain_english_summary;
+        if (this.layerMapEl) this.layerMapEl.innerHTML = "";
         return;
       }
-      const formattedPrimary = model.node_commands.map((cmd) => ({
-        ...cmd,
-        command: formatCommandForShell(cmd.command, this.shellTarget)
-      }));
-      const formattedReplicas = (model.replica_node_commands ?? []).map((cmd) => ({
-        ...cmd,
-        command: formatCommandForShell(cmd.command, this.shellTarget)
-      }));
-      const needsSecretHint = [...formattedPrimary, ...formattedReplicas].some(
-        (c) => c.command.includes("--cluster-secret") || c.command.includes("0.0.0.0:")
-      );
-      const secretHint = needsSecretHint ? buildClusterSecretHint(this.shellTarget) : null;
-      const secretHintHtml = secretHint ? `<div class="wizard-cmd-card">
-          <div class="mono">${escapeHtml2(secretHint.label)}</div>
-          <pre>${escapeHtml2(secretHint.snippet)}</pre>
-        </div>` : "";
-      const headingLabel = rec.is_configured && rec.active_profile?.selected_model_id === model.model_id ? "Active Model" : "Recommended Model Preview";
-      const cmdHtml = formattedPrimary.map(
-        (cmd, idx) => `
-          <div class="wizard-cmd-card">
-            <div class="mono">${escapeHtml2(cmd.label)}</div>
-            <pre>${escapeHtml2(cmd.command)}</pre>
-            <button type="button" class="btn copy-cmd-btn" data-copy-cmd="${idx}">Copy Command</button>
-          </div>
-        `
-      ).join("");
-      const replicaHtml = formattedReplicas.length ? `<details class="wizard-replica-commands">
-          <summary class="mono">Optional: Multi-Worker / HA Replica Commands (${formattedReplicas.length})</summary>
-          ${formattedReplicas.map(
-        (cmd, idx) => `
-                <div class="wizard-cmd-card">
-                  <div class="mono">${escapeHtml2(cmd.label)}</div>
-                  <pre>${escapeHtml2(cmd.command)}</pre>
-                  <button type="button" class="btn copy-cmd-btn" data-copy-replica="${idx}">Copy Command</button>
-                </div>
-              `
-      ).join("")}
-        </details>` : "";
-      const eps = rec.endpoints;
-      this.commandsOutputEl.innerHTML = `
-      <div class="mono">${headingLabel}: <strong>${escapeHtml2(model.repo_id)}</strong></div>
-      ${secretHintHtml}
-      ${cmdHtml}
-      ${replicaHtml}
-      <div class="endpoint-pills">
-        <span class="pill">${escapeHtml2(eps.chat_completions_url)}</span>
-        <span class="pill">${escapeHtml2(eps.rag_documents_url)}</span>
-        <span class="pill">${escapeHtml2(eps.a2a_tasks_url)}</span>
-        <span class="pill">${escapeHtml2(eps.mcp_stdio_command)}</span>
+      const compute = deriveClusterComputeSummary(rec, this.liveStatus, model);
+      const icon = compute.hasGpu ? GPU_ICON_SVG : CPU_ICON_SVG;
+      const unpinnedBadge = !isPinnedSha(this.engineSettings.hfRevision) ? `<span class="inline-amber-badge">Unpinned revision (main)</span>` : "";
+      this.capacityBannerEl.innerHTML = `
+      <div class="hero-headline-row">
+        <h3 class="hero-model-title">${escapeHtml2(model.repo_id)} \xB7 ${escapeHtml2(compute.acceleratorLabel)}</h3>
+      </div>
+      <div class="hero-meta-line">
+        <span class="hero-accel-icon">${icon}</span>
+        <span>${escapeHtml2(compute.throughputLabel)}</span>
+        <span aria-hidden="true">\xB7</span>
+        <span>${escapeHtml2(model.spdx_license)}</span>
+        <span aria-hidden="true">\xB7</span>
+        <span>${escapeHtml2(model.provider_badge)}</span>
+        <span aria-hidden="true">\xB7</span>
+        <span>${escapeHtml2(model.replica_tier_label)}</span>
+        ${unpinnedBadge}
       </div>
     `;
-      this.commandsOutputEl.hidden = false;
-      for (const btn of this.commandsOutputEl.querySelectorAll("[data-copy-cmd]")) {
-        btn.addEventListener("click", () => {
-          const idx = Number(btn.dataset.copyCmd ?? 0);
-          const target = formattedPrimary[idx];
-          if (target) copyText(target.command, this.statusEl, target.label);
+      this.renderLayerMap(rec, model, compute.hasGpu);
+    }
+    renderLayerMap(rec, model, hasGpu) {
+      if (!this.layerMapEl) return;
+      const peers = this.liveStatus?.peers?.length ? this.liveStatus.peers : rec.scan.mesh.peers;
+      const totalLayers = this.liveStatus?.total_layers ?? model.total_layers ?? 28;
+      const sliceInputs = peers.filter((p) => p.layer_range.end > p.layer_range.start).map((p, idx) => ({
+        label: p.host_ip || p.peer_id.slice(0, 10) || `Node ${idx + 1}`,
+        start: p.layer_range.start,
+        end: p.layer_range.end,
+        isGpu: (p.available_vram_mb || 0) > 0
+      }));
+      if (sliceInputs.length === 0) {
+        const parsed = parseLayerInput(this.layersInputEl.value, totalLayers);
+        const start = parsed.valid && parsed.mode === "range" ? parsed.start ?? 0 : 0;
+        const end = parsed.valid && parsed.mode === "range" ? parsed.end ?? totalLayers : totalLayers;
+        sliceInputs.push({
+          label: hasGpu ? "Local GPU" : "Local CPU",
+          start,
+          end,
+          isGpu: hasGpu
         });
       }
-      for (const btn of this.commandsOutputEl.querySelectorAll("[data-copy-replica]")) {
-        btn.addEventListener("click", () => {
-          const idx = Number(btn.dataset.copyReplica ?? 0);
-          const target = formattedReplicas[idx];
-          if (target) copyText(target.command, this.statusEl, target.label);
-        });
+      const report = analyzeLayerCoverage(sliceInputs, totalLayers);
+      const segmentsHtml = [];
+      for (let i = 0; i < report.totalLayers; i += 1) {
+        const owners = report.slices.map((s, idx) => ({ s, idx })).filter(({ s }) => i >= s.start && i < s.end);
+        if (owners.length === 0) {
+          segmentsHtml.push(`<span class="layer-cell gap" title="Layer ${i}: missing"></span>`);
+        } else if (owners.length > 1) {
+          segmentsHtml.push(
+            `<span class="layer-cell overlap" title="Layer ${i}: overlap (${owners.length} nodes)"></span>`
+          );
+        } else {
+          const firstOwner = owners[0];
+          const color = SLICE_PALETTE[firstOwner.idx % SLICE_PALETTE.length];
+          segmentsHtml.push(
+            `<span class="layer-cell" style="background:${color}" title="Layer ${i}: ${escapeHtml2(firstOwner.s.label)}"></span>`
+          );
+        }
       }
+      const legendHtml = report.slices.map((s, idx) => {
+        const color = SLICE_PALETTE[idx % SLICE_PALETTE.length];
+        return `
+          <div class="layer-slice-item">
+            <span class="slice-swatch" style="background:${color}"></span>
+            <span class="slice-node">${escapeHtml2(s.label)}</span>
+            <span class="slice-range">${escapeHtml2(s.inclusiveLabel)}</span>
+            <code class="slice-cli">${escapeHtml2(s.cliFlag)}</code>
+          </div>
+        `;
+      }).join("");
+      const gapWarn = report.missingLayers.length ? `<div class="inline-validation error">Missing layers: ${report.missingLayers.join(", ")} \u2014 /readyz remains 503 warming_up</div>` : "";
+      const overlapWarn = report.overlappingLayers.length ? `<div class="inline-validation warn">Overlapping layers: ${report.overlappingLayers.join(", ")}</div>` : "";
+      this.layerMapEl.innerHTML = `
+      <div class="layer-map-header">
+        <span>Layer Allocation Map (0..${report.totalLayers - 1})</span>
+        <span class="tabular-nums">${report.coveredCount}/${report.totalLayers} covered</span>
+      </div>
+      <div class="layer-bar" role="img" aria-label="Layer allocation map ${report.coveredCount} of ${report.totalLayers} layers covered">${segmentsHtml.join("")}</div>
+      <div class="layer-slice-legend">${legendHtml}</div>
+      ${gapWarn}
+      ${overlapWarn}
+    `;
+    }
+    renderGuidedSummary(rec) {
+      if (!this.guidedSummaryEl) return;
+      const model = this.selectedModel() ?? rec.recommended_models[0];
+      const badges = getEngineStateBadges(model, this.engineSettings);
+      const revLabel = isPinnedSha(this.engineSettings.hfRevision) ? this.engineSettings.hfRevision.slice(0, 10) : "main (unpinned)";
+      this.guidedSummaryEl.innerHTML = `
+      <div class="guided-row">
+        <span class="guided-label">Placement</span>
+        <span class="guided-value">Layers: <code>${escapeHtml2(this.layersInputEl.value.trim() || "auto")}</code> \xB7 Spillover: <code>${escapeHtml2(this.engineSettings.spilloverPolicy)}</code> \xB7 Offload: <code>${escapeHtml2(this.engineSettings.offloadMode)}</code></span>
+      </div>
+      <div class="guided-row">
+        <span class="guided-label">Network</span>
+        <span class="guided-value">Wire: <code>${escapeHtml2(this.engineSettings.wireQuant === "int8" ? "aswt-int8" : this.engineSettings.wireQuant)}</code> \xB7 Revision: <code>${escapeHtml2(revLabel)}</code></span>
+      </div>
+      <div class="guided-row">
+        <span class="guided-label">MoE Engine</span>
+        <span class="guided-value">${escapeHtml2(badges.moeBadge)} (split: <code>${escapeHtml2(this.engineSettings.moeSplitMode)}</code>, repack: <code>${escapeHtml2(this.engineSettings.moeCpuRepack)}</code>, replicas: <code>${this.engineSettings.moeExpertReplicas}</code>)</span>
+      </div>
+    `;
     }
     renderHardwareTable(rec) {
       const host = rec.scan.local_host;
@@ -2070,23 +2615,24 @@
         radio.addEventListener("change", () => {
           this.selectedModelId = radio.value;
           this.activeCmdIndex = 0;
+          this.syncEngineBadgesAndWarnings(rec);
+          this.renderHeroAndLayerMap(rec);
+          this.renderGuidedSummary(rec);
           this.renderCommandsAndEndpoints(rec);
-          this.renderSimpleCommandsOutput(rec);
         });
       }
     }
     renderCommandsAndEndpoints(rec) {
       const model = this.selectedModel();
-      const commands = [
-        ...model?.node_commands ?? [],
-        ...(model?.replica_node_commands ?? []).map((cmd) => ({
-          ...cmd,
-          label: `HA Replica: ${cmd.label}`
-        }))
-      ].map((cmd) => ({
-        ...cmd,
-        command: formatCommandForShell(cmd.command, this.shellTarget)
-      }));
+      const commands = buildAugmentedCommands(
+        rec,
+        this.liveStatus,
+        model,
+        this.engineSettings,
+        this.layersInputEl.value,
+        formatCommandForShell,
+        this.shellTarget
+      );
       if (this.activeCmdIndex >= commands.length) this.activeCmdIndex = 0;
       this.cmdTabsEl.innerHTML = commands.map(
         (cmd, idx) => `<button type="button" class="mode-btn ${idx === this.activeCmdIndex ? "active" : ""}" data-cmd-index="${idx}">${escapeHtml2(cmd.label)}</button>`
@@ -2094,7 +2640,7 @@
       const activeCommand = commands[this.activeCmdIndex]?.command ?? "";
       this.cmdPreviewEl.textContent = activeCommand;
       if (this.secretHintEl) {
-        if (activeCommand.includes("--cluster-secret") || activeCommand.includes("0.0.0.0:")) {
+        if (activeCommand.includes("--cluster-secret") || activeCommand.includes("0.0.0.0:") || activeCommand.includes("--join")) {
           const hint = buildClusterSecretHint(this.shellTarget);
           this.secretHintEl.textContent = `${hint.label} ${hint.snippet}`;
           this.secretHintEl.hidden = false;
@@ -2109,7 +2655,7 @@
           this.renderCommandsAndEndpoints(rec);
         });
       }
-      const eps = rec.endpoints;
+      const eps = resolveDynamicEndpoints(rec.endpoints, this.liveStatus);
       const pills = [
         ["OpenAI Chat", eps.chat_completions_url],
         ["RAG Docs", eps.rag_documents_url],
@@ -2126,6 +2672,30 @@
           if (item) copyText(item[1], this.statusEl, item[0]);
         });
       }
+    }
+    downloadLauncher() {
+      if (!this.rec) return;
+      const model = this.selectedModel() ?? this.rec.recommended_models[0];
+      const commands = buildAugmentedCommands(
+        this.rec,
+        this.liveStatus,
+        model,
+        this.engineSettings,
+        this.layersInputEl.value,
+        formatCommandForShell,
+        this.shellTarget
+      );
+      const active = commands[this.activeCmdIndex] ?? commands[0];
+      if (!active) return;
+      const compute = deriveClusterComputeSummary(this.rec, this.liveStatus, model);
+      const script = generateLauncherScript({
+        shell: this.shellTarget,
+        command: active.command,
+        hasGpu: compute.hasGpu,
+        modelRepoId: model?.repo_id
+      });
+      triggerDownload(script.filename, script.content, script.mimeType);
+      this.statusEl.textContent = `Downloaded ${script.filename}`;
     }
   };
 
@@ -2204,6 +2774,7 @@
       authModal.hide(true);
     }
     credentialsController.updateFromStatus(status);
+    wizard.updateSwarmStatus(status);
     const metrics = parsePrometheus(metricsText);
     const peerMap = new Map((status.peers || []).map((p) => [p.peer_id, p]));
     const coverage = computeCoverage(status);
