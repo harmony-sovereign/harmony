@@ -1,20 +1,19 @@
-# Rust build cache & binaries
-target/
-**/target/
+# Rust build cache & binaries (root-anchored only)
+/target/
 
-# Local models, receipts, and runtime data
-models/
-data/
+# Local models, receipts, and runtime data (root-anchored only)
+/models/
+/data/
 *.safetensors
 *.gguf
 *.bin
 *.jsonl
 
 # Git, IDE, and planning notes
-.git/
-.github/
-.vscode/
-.idea/
+/.git/
+/.github/
+/.vscode/
+/.idea/
 
 # Environment files & keys
 .env
@@ -24,11 +23,16 @@ data/
 *.key
 
 # Node / Python caches (if present)
-node_modules/
-**/node_modules/
+/node_modules/
 __pycache__/
 *.py[cod]
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 .venv/
+
+# Keep vendored crate trees completely intact for .cargo-checksum.json
+!vendor-crates
+!vendor-crates/**
+!vendor
+!vendor/**
