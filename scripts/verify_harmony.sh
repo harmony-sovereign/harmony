@@ -14,6 +14,9 @@ CACHE_MODE="${HARMONY_CACHE_MODE:-both}"
 USE_NONCE="${HARMONY_USE_NONCE:-0}"
 BASELINES="${HARMONY_BASELINES:-27.157,18.393,14.921}"
 OFFLOAD_MODE="${HARMONY_OFFLOAD_MODE:-auto}"
+MOE_SPLIT_MODE="${HARMONY_MOE_SPLIT_MODE:-auto}"
+MOE_CPU_REPACK="${HARMONY_MOE_CPU_REPACK:-auto}"
+MOE_EXPERT_REPLICAS="${HARMONY_MOE_EXPERT_REPLICAS:-2}"
 AB_WIRE_QUANT=0
 DRY_RUN=0
 
@@ -53,7 +56,7 @@ PROMPTS=(
 )
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
-  echo "DRY_RUN gateway=${GATEWAY_URL} model=${MODEL} cache_mode=${CACHE_MODE} cold_runs=${COLD_RUNS} warm_runs=${WARM_RUNS} use_nonce=${USE_NONCE} ab_wire_quant=${AB_WIRE_QUANT} offload_mode=${OFFLOAD_MODE} baselines=${BASELINES}"
+  echo "DRY_RUN gateway=${GATEWAY_URL} model=${MODEL} cache_mode=${CACHE_MODE} cold_runs=${COLD_RUNS} warm_runs=${WARM_RUNS} use_nonce=${USE_NONCE} ab_wire_quant=${AB_WIRE_QUANT} offload_mode=${OFFLOAD_MODE} moe_split_mode=${MOE_SPLIT_MODE} moe_cpu_repack=${MOE_CPU_REPACK} moe_expert_replicas=${MOE_EXPERT_REPLICAS} baselines=${BASELINES}"
   python3 "$PARSER_PY" --build-request --model "$MODEL" --prompt "${PROMPTS[0]}" --mode cold $([[ "$USE_NONCE" == "1" ]] && echo "--use-nonce") >/dev/null
   exit 0
 fi

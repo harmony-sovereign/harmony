@@ -1213,5 +1213,6 @@ async fn execute_swarm_generation_on_target(
         draft_steps: report.draft_steps,
         draft_bypassed_steps: report.draft_bypassed_steps,
         hop_amortization_ratio: report.hop_amortization_ratio(),
+        moe_telemetry: compute_plane::MoeStepTelemetry::default(),
     })
 }

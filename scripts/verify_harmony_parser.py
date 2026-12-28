@@ -188,6 +188,15 @@ def parse_sse_capture(
         "draft_steps": _parse_optional_int(telemetry.get("draft_steps")),
         "draft_bypassed_steps": _parse_optional_int(telemetry.get("draft_bypassed_steps")),
         "hop_amortization_ratio": _parse_optional_float(telemetry.get("hop_amortization_ratio")),
+        "moe_is_active": telemetry.get("moe_is_active") if isinstance(telemetry.get("moe_is_active"), bool) else None,
+        "moe_dense_pinned_bytes": _parse_optional_int(telemetry.get("moe_dense_pinned_bytes")),
+        "moe_cpu_branch_experts": _parse_optional_int(telemetry.get("moe_cpu_branch_experts")),
+        "moe_gpu_branch_experts": _parse_optional_int(telemetry.get("moe_gpu_branch_experts")),
+        "moe_remote_expert_hops": _parse_optional_int(telemetry.get("moe_remote_expert_hops")),
+        "moe_replicated_hits": _parse_optional_int(telemetry.get("moe_replicated_hits")),
+        "moe_branch_imbalance_ms": _parse_optional_float(telemetry.get("moe_branch_imbalance_ms")),
+        "moe_migration_bytes": _parse_optional_int(telemetry.get("moe_migration_bytes")),
+        "moe_thrash_fallbacks": _parse_optional_int(telemetry.get("moe_thrash_fallbacks")),
         "preview": "".join(content_parts).replace("\n", " ")[:80],
     }
 
@@ -366,6 +375,31 @@ def format_baseline_comparison(
         out.append(
             f"| {pid} | {len(runs)} | {last.get('cache_status', 'HIT')} | {mean_hdr:.3f} | "
             f"{mean_total:.3f} | {mean_toks} | HIT (cached) | {wq} |"
+        )
+
+    moe_runs = [
+        r
+        for runs in cold_by_prompt.values()
+        for r in runs
+        if r.get("moe_is_active") is True
+    ]
+    if moe_runs:
+        last_moe = moe_runs[-1]
+        out.extend(
+            [
+                "",
+                "### MoE Telemetry Summary (`moe_is_active: true`)",
+                "| Dense Pinned (B) | CPU Experts | GPU Experts | Remote Hops | Replicated Hits | Imbalance (ms) | Migration (B) | Thrash Fallbacks |",
+                "|---:|---:|---:|---:|---:|---:|---:|---:|",
+                f"| {last_moe.get('moe_dense_pinned_bytes', '-')} | "
+                f"{last_moe.get('moe_cpu_branch_experts', '-')} | "
+                f"{last_moe.get('moe_gpu_branch_experts', '-')} | "
+                f"{last_moe.get('moe_remote_expert_hops', '-')} | "
+                f"{last_moe.get('moe_replicated_hits', '-')} | "
+                f"{_fmt_opt(last_moe.get('moe_branch_imbalance_ms'), 2)} | "
+                f"{last_moe.get('moe_migration_bytes', '-')} | "
+                f"{last_moe.get('moe_thrash_fallbacks', '-')} |",
+            ]
         )
     return "\n".join(out)
 

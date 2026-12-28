@@ -90,6 +90,7 @@ pub struct CachedCompletion {
     pub draft_steps: u64,
     pub draft_bypassed_steps: u64,
     pub hop_amortization_ratio: f64,
+    pub moe_telemetry: compute_plane::MoeStepTelemetry,
 }
 
 /// Error propagated from a singleflight leader execution to coalesced followers.
@@ -611,6 +612,15 @@ pub(super) fn telemetry_json(
         "draft_steps": c.draft_steps,
         "draft_bypassed_steps": c.draft_bypassed_steps,
         "hop_amortization_ratio": c.hop_amortization_ratio,
+        "moe_is_active": c.moe_telemetry.moe_is_active,
+        "moe_dense_pinned_bytes": c.moe_telemetry.moe_dense_pinned_bytes,
+        "moe_cpu_branch_experts": c.moe_telemetry.moe_cpu_branch_experts,
+        "moe_gpu_branch_experts": c.moe_telemetry.moe_gpu_branch_experts,
+        "moe_remote_expert_hops": c.moe_telemetry.moe_remote_expert_hops,
+        "moe_replicated_hits": c.moe_telemetry.moe_replicated_hits,
+        "moe_branch_imbalance_ms": c.moe_telemetry.moe_branch_imbalance_ms,
+        "moe_migration_bytes": c.moe_telemetry.moe_migration_bytes,
+        "moe_thrash_fallbacks": c.moe_telemetry.moe_thrash_fallbacks,
     })
 }
 

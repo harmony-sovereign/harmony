@@ -7,6 +7,7 @@
 
 pub mod activation_map;
 pub mod coordinator;
+pub mod cpu_kernel;
 pub mod geometry;
 pub mod plan;
 pub mod splitter;
@@ -16,6 +17,8 @@ mod activation_map_tests;
 #[cfg(test)]
 mod coordinator_tests;
 #[cfg(test)]
+mod cpu_kernel_tests;
+#[cfg(test)]
 mod geometry_plan_tests;
 #[cfg(test)]
 mod splitter_tests;
@@ -24,6 +27,10 @@ pub use activation_map::{ExpertActivationMap, DEFAULT_ACTIVATION_DECAY, MAX_ACTI
 pub use coordinator::{
     merge_expert_outputs, DualMicroBatchCoordinator, ExpertContribution, ExpertOutputAccumulator,
     MicroBatchRange, DEFAULT_MAX_MERGE_SCRATCH_BYTES,
+};
+pub use cpu_kernel::{
+    CanonicalExpertTensor, CpuRepackDecision, CpuSimdCapability, DualLayoutPolicy,
+    QuantWeightDType, QuantizedMoeCpuKernel, RepackedExpertWeight, TensorLayout,
 };
 
 pub use geometry::{classify_tensor_role, extract_gguf_moe_geometries, extract_hf_moe_geometries};

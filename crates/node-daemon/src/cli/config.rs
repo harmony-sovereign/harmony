@@ -194,6 +194,8 @@ pub struct Config {
     pub offload_max_staging_mb: Option<u32>,
     /// Effective PCIe H2D bandwidth override in GB/s (`--pcie-h2d-gbps`).
     pub pcie_h2d_gbps: Option<f64>,
+    /// Validated Hybrid MoE engine configuration (`--moe-*` / `HARMONY_MOE_*`).
+    pub moe: super::moe_args::MoeCliConfig,
     /// Internal flag preventing recursive supervision in child worker processes (`--supervisor-child`).
     pub supervisor_child: bool,
 }
@@ -416,6 +418,7 @@ impl Default for Config {
             offload_ring_slots: compute_plane::offload::DEFAULT_STAGING_RING_SLOTS,
             offload_max_staging_mb: None,
             pcie_h2d_gbps: None,
+            moe: super::moe_args::MoeCliConfig::default(),
             supervisor_child: false,
         }
     }
@@ -1067,6 +1070,13 @@ impl From<CliArgs> for Config {
                         .and_then(|v| v.trim().parse::<f64>().ok())
                 })
                 .filter(|v| v.is_finite() && *v > 0.0),
+            moe: super::moe_args::resolve_moe_config(
+                a.moe_split_mode,
+                a.moe_cpu_repack,
+                a.moe_expert_replicas,
+                a.moe_activation_decay,
+                a.moe_max_migration_mb,
+            ),
             supervisor_child: a.supervisor_child,
         }
     }

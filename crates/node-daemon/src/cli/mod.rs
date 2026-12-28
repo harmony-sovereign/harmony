@@ -4,10 +4,12 @@ pub mod banner;
 pub(crate) mod config;
 pub mod launch;
 mod launch_anim;
+pub mod moe_args;
 pub mod swarm_config;
 pub mod wizard;
 
 pub use config::Config;
+pub use moe_args::MoeCliConfig;
 
 use crate::orchestrator::model_catalog::WorkloadKind;
 use crate::orchestrator::scanner::ResourcePreset;
@@ -919,6 +921,26 @@ pub struct CliArgs {
     /// Effective PCIe H2D bandwidth in GB/s for the offload-cliff cost model (default `6.5`; also `HARMONY_PCIE_H2D_GBPS`).
     #[arg(long, value_name = "GBPS", global = true)]
     pub pcie_h2d_gbps: Option<f64>,
+
+    /// MoE tensor partitioning mode: `auto` (default), `layer`, or `role-aware` (also `HARMONY_MOE_SPLIT_MODE`).
+    #[arg(long, value_parser = moe_args::parse_moe_split_mode, value_name = "MODE", global = true)]
+    pub moe_split_mode: Option<protocol::moe::MoeSplitMode>,
+
+    /// MoE CPU cache-line repacking policy: `auto` (default), `off`, or `force` (also `HARMONY_MOE_CPU_REPACK`).
+    #[arg(long, value_parser = moe_args::parse_moe_cpu_repack, value_name = "MODE", global = true)]
+    pub moe_cpu_repack: Option<protocol::moe::CpuRepackMode>,
+
+    /// Maximum hot-expert replica slots per layer (`1..=16`, default `2`; also `HARMONY_MOE_EXPERT_REPLICAS`).
+    #[arg(long, value_parser = moe_args::parse_moe_expert_replicas, value_name = "N", global = true)]
+    pub moe_expert_replicas: Option<u16>,
+
+    /// EWMA activation decay factor in `(0.0, 1.0]` for MoE routing stats (default `0.25`; also `HARMONY_MOE_ACTIVATION_DECAY`).
+    #[arg(long, value_parser = moe_args::parse_moe_activation_decay, value_name = "DECAY", global = true)]
+    pub moe_activation_decay: Option<f64>,
+
+    /// Maximum MoE expert migration budget per window in MiB (`>= 1`, default `512`; also `HARMONY_MOE_MAX_MIGRATION_MB`).
+    #[arg(long, value_parser = moe_args::parse_moe_max_migration_mb, value_name = "MB", global = true)]
+    pub moe_max_migration_mb: Option<u64>,
 
     /// Internal guard flag set by the multi-GPU supervisor when spawning per-GPU child workers.
     #[arg(long, hide = true, action = ArgAction::SetTrue, global = true)]

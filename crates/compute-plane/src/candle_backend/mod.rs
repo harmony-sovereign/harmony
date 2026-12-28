@@ -34,14 +34,18 @@ mod config;
 mod drafter;
 mod kv_state;
 mod model;
+pub mod moe_ext;
 mod verify;
 mod weights;
 
+#[cfg(test)]
+mod moe_ext_tests;
 #[cfg(test)]
 mod tests;
 
 pub use config::CandleConfig;
 pub use drafter::CandleDrafter;
+pub use moe_ext::{MoeCandleExtension, MoeStepTelemetry};
 pub use verify::apply_repetition_penalty;
 pub use weights::{GgufWeights, Layout, SafetensorsWeights, WeightSource};
 
