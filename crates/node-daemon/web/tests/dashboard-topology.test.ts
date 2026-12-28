@@ -174,7 +174,7 @@ describe("Dashboard Topology & ExponentialBackoffPoller (Phase 8 Red->Green)", (
     });
 
     const svgHtml = (document.getElementById("pipeline-svg") as HTMLElement).innerHTML;
-    expect(svgHtml).toContain("animateMotion");
+    expect(svgHtml).toContain("pulse-edge");
     expect(svgHtml).toContain("FP16");
     expect(svgHtml).toContain("INT4");
 
@@ -273,8 +273,8 @@ describe("Dashboard Topology & ExponentialBackoffPoller (Phase 8 Red->Green)", (
 
     const emptyMetrics = { help: {}, type: {}, samples: [] };
     updateKpis(kpisEl, baseStatus, emptyMetrics, 18.5, computeCoverage(baseStatus));
-    expect(kpisEl.textContent).toContain("2 / 2 nodes");
-    expect(kpisEl.textContent).toContain("1 local · 1 remote peer");
+    expect(kpisEl.textContent).toContain("2 / 2");
+    expect(kpisEl.textContent).toContain("2 CPU");
     expect(kpisEl.textContent).not.toContain("1 mesh / 2 known");
 
     const singleStatus: SwarmStatus = {
@@ -285,8 +285,8 @@ describe("Dashboard Topology & ExponentialBackoffPoller (Phase 8 Red->Green)", (
       stages: [baseStatus.stages[0]!],
     };
     updateKpis(kpisEl, singleStatus, emptyMetrics, 0, computeCoverage(singleStatus));
-    expect(kpisEl.textContent).toContain("1 / 1 node");
-    expect(kpisEl.textContent).toContain("1 local · 0 remote peers");
+    expect(kpisEl.textContent).toContain("1 / 1");
+    expect(kpisEl.textContent).toContain("1 CPU");
     expect(kpisEl.textContent).not.toContain("NO MESH");
 
     const degradedStatus: SwarmStatus = {
@@ -295,8 +295,7 @@ describe("Dashboard Topology & ExponentialBackoffPoller (Phase 8 Red->Green)", (
       peers: [localNode, { ...remoteNode, health_status: "DEGRADED" }],
     };
     updateKpis(kpisEl, degradedStatus, emptyMetrics, 0, computeCoverage(degradedStatus));
-    expect(kpisEl.textContent).toContain("1 / 2 nodes");
-    expect(kpisEl.textContent).toContain("DEGRADED");
+    expect(kpisEl.textContent).toContain("1 / 2");
 
     const emptyStatus: SwarmStatus = {
       ...baseStatus,
@@ -306,8 +305,8 @@ describe("Dashboard Topology & ExponentialBackoffPoller (Phase 8 Red->Green)", (
       stages: [],
     };
     updateKpis(kpisEl, emptyStatus, emptyMetrics, 0, computeCoverage(emptyStatus));
-    expect(kpisEl.textContent).toContain("0 / 0 nodes");
-    expect(kpisEl.textContent).toContain("NO NODES");
+    expect(kpisEl.textContent).toContain("0 / 0");
+    expect(kpisEl.textContent).toContain("No workers yet");
   });
 
   it("normalizes 0.0.0.0, 127.0.0.1, and ::1 into Local Host (127.0.0.1) while keeping LAN/WAN hosts separate", () => {
@@ -316,7 +315,7 @@ describe("Dashboard Topology & ExponentialBackoffPoller (Phase 8 Red->Green)", (
     expect(normalizeHostIp("[::]")).toBe("127.0.0.1");
     expect(normalizeHostIp("localhost")).toBe("127.0.0.1");
     expect(normalizeHostIp("10.0.0.42")).toBe("10.0.0.42");
-    expect(formatHostLabel("127.0.0.1")).toBe("Local Host (127.0.0.1)");
+    expect(formatHostLabel("127.0.0.1")).toBe("Local host (127.0.0.1)");
     expect(formatHostLabel("10.0.0.42")).toBe("Host 10.0.0.42");
 
     const gw = makePeer({
@@ -399,8 +398,8 @@ describe("Dashboard Topology & ExponentialBackoffPoller (Phase 8 Red->Green)", (
     });
 
     const machinesHtml = (document.getElementById("pipeline-machines") as HTMLElement).innerHTML;
-    expect(machinesHtml).toContain("Local Host (127.0.0.1)");
-    expect(machinesHtml).toContain("3 node(s)");
+    expect(machinesHtml).toContain("Local host (127.0.0.1)");
+    expect(machinesHtml).toContain("3 nodes");
     expect(machinesHtml).toContain("Host 192.168.1.44");
     expect(machinesHtml).not.toContain("Host 0.0.0.0");
   });
@@ -470,12 +469,12 @@ describe("Dashboard Topology & ExponentialBackoffPoller (Phase 8 Red->Green)", (
 
     expect(rttSvg.querySelector(`[data-series="${localPeer.peer_id}"]`)).toBeNull();
     expect(rttSvg.querySelector(`[data-series="${remotePeer.peer_id}"]`)).not.toBeNull();
-    expect(rttLegend.textContent).toContain("8d0f84de [0..18) in-process (no QUIC hop)");
-    expect(rttLegend.textContent).toContain("7a20b9c3 [18..28) 0.42ms");
-    expect(rttSvg.textContent).toContain("0.50");
+    expect(rttLegend.textContent).toContain("8d0f84de [0, 18) in-process");
+    expect(rttLegend.textContent).toContain("7a20b9c3 [18, 28) 0.4 ms");
+    expect(rttSvg.textContent).toContain("0.5");
 
     updateKpis(kpisEl, status, { help: {}, type: {}, samples: [] }, 12.0, computeCoverage(status));
-    expect(kpisEl.textContent).toContain("0.42 ms");
+    expect(kpisEl.textContent).toContain("0.4 ms");
   });
 
   it("renders dual-scale Y-axes on Throughput And KV Sessions so kv=1 is not pinned to the top border", () => {
@@ -497,8 +496,8 @@ describe("Dashboard Topology & ExponentialBackoffPoller (Phase 8 Red->Green)", (
 
     const kvPath = svg.querySelector('path[data-series="kv"]')?.getAttribute("d") ?? "";
     expect(kvPath).toContain(",130");
-    expect(legend.textContent).toContain("throughput 10.00 tok/s");
-    expect(legend.textContent).toContain("kv sessions 1");
+    expect(legend.textContent).toContain("Throughput 10.0 tok/s");
+    expect(legend.textContent).toContain("KV sessions 1");
   });
 
   it("smooths Live Token Throughput over a 5-second rolling window without snapping to 0.00 between polls", () => {
@@ -589,13 +588,12 @@ describe("Dashboard Topology & ExponentialBackoffPoller (Phase 8 Red->Green)", (
 
     const stage0El = document.querySelector(`[data-peer-id="${intermediatePeer.peer_id}"].stage`) as HTMLElement;
     const stage1El = document.querySelector(`[data-peer-id="${exitPeer.peer_id}"].stage`) as HTMLElement;
-    expect(stage0El.textContent).toContain("fwd=100");
+    expect(stage0El.textContent).toContain("fwd 100");
     expect(stage0El.textContent).toContain("steps/s");
     expect(stage0El.textContent).not.toContain("verified=0");
     expect(stage0El.textContent).not.toContain("tok/s");
 
-    expect(stage1El.textContent).toContain("fwd=100");
-    expect(stage1El.textContent).toContain("verified=40");
+    expect(stage1El.textContent).toContain("fwd 100");
     expect(stage1El.textContent).toContain("tok/s");
 
     const inspectorEl = document.getElementById("node-inspector") as HTMLElement;

@@ -682,7 +682,7 @@ export class SetupWizardController {
     const restartCount = countRestartRequiredChanges(this.engineSettings);
     if (this.restartDiffEl) {
       if (restartCount > 0) {
-        this.restartDiffEl.textContent = `${restartCount} restart-required ${restartCount === 1 ? "change" : "changes"} — download updated launcher or copy per-node commands to apply.`;
+        this.restartDiffEl.textContent = `${restartCount} restart-required ${restartCount === 1 ? "change" : "changes"}. Download updated launcher or copy per-node commands to apply.`;
         this.restartDiffEl.hidden = false;
       } else {
         this.restartDiffEl.hidden = true;
@@ -790,7 +790,7 @@ export class SetupWizardController {
       .join("");
 
     const gapWarn = report.missingLayers.length
-      ? `<div class="inline-validation error">Missing layers: ${report.missingLayers.join(", ")} — /readyz remains 503 warming_up</div>`
+      ? `<div class="inline-validation error">Missing layers: ${report.missingLayers.join(", ")} (/readyz remains 503 warming_up)</div>`
       : "";
     const overlapWarn = report.overlappingLayers.length
       ? `<div class="inline-validation warn">Overlapping layers: ${report.overlappingLayers.join(", ")}</div>`

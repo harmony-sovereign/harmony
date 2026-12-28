@@ -1,5 +1,6 @@
 import { normalizeHealthStatus } from "../shared/api-client.js";
 import type { PeerDetail, SwarmStatus } from "../shared/types.js";
+import { escapeHtml } from "../chat/message-list.js";
 import type { CoverageSummary } from "./pipeline-topology.js";
 
 export interface PromSample {
@@ -14,10 +15,6 @@ export interface ParsedPrometheus {
   samples: PromSample[];
 }
 
-function badge(kind: "ok" | "warn" | "bad", label: string): string {
-  return `<span class="dash-badge ${kind}">${label}</span>`;
-}
-
 function mean(values: number[]): number {
   if (!values.length) return Number.NaN;
   return values.reduce((a, b) => a + b, 0) / values.length;
@@ -29,8 +26,31 @@ export function metricValue(metrics: ParsedPrometheus, name: string): number {
 }
 
 function formatBytes(bytes: number): string {
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-  return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${Math.round(bytes)} B`;
+}
+
+function infoPopover(
+  label: string,
+  what: string,
+  target: string,
+  metricName: string,
+  alignRight = false,
+): string {
+  return `
+    <div class="info-popover-wrap${alignRight ? " align-right" : ""}">
+      <button type="button" class="info-trigger" aria-label="About ${escapeHtml(label)}" aria-expanded="false">?</button>
+      <div class="info-popover" role="tooltip">
+        <strong>What it is</strong>
+        <p>${escapeHtml(what)}</p>
+        <strong>Healthy target</strong>
+        <p>${escapeHtml(target)}</p>
+        <div class="info-metric-name">${escapeHtml(metricName)}</div>
+      </div>
+    </div>
+  `;
 }
 
 export function updateKpis(
@@ -48,16 +68,15 @@ export function updateKpis(
     peers.length > 0
       ? peers.filter((p) => normalizeHealthStatus(p.health_status) === "HEALTHY").length
       : knownPeers;
-  const localNodes =
-    peers.length > 0
-      ? status.peer_id
-        ? peers.filter((p) => p.peer_id === status.peer_id).length
-        : Math.max(0, totalNodes - meshPeers)
-      : Math.max(0, totalNodes - meshPeers);
-  const remoteNodes =
-    peers.length > 0 ? Math.max(0, totalNodes - localNodes) : meshPeers;
+
+  const gpuNodes = peers.filter((p) => Number(p.available_vram_mb || 0) > 0).length;
+  const cpuNodes = Math.max(0, totalNodes - gpuNodes);
+  const hwSummaryParts: string[] = [];
+  if (gpuNodes > 0) hwSummaryParts.push(`${gpuNodes} GPU`);
+  if (cpuNodes > 0) hwSummaryParts.push(`${cpuNodes} CPU`);
+  const hwSummary = hwSummaryParts.length > 0 ? hwSummaryParts.join(" · ") : "No workers yet";
+
   const totalLayers = Number(status.total_layers || 0);
-  const modelCount = Number(status.model_count || 0);
   const verifiedTotal = Number(
     metricValue(metrics, "harmony_verified_tokens_total") || status.verified_tokens_total || 0,
   );
@@ -73,119 +92,189 @@ export function updateKpis(
       .map((p: PeerDetail) => Number(p.rtt_ms))
       .filter((v) => Number.isFinite(v)),
   );
-  const kvSessions = Number(
-    metricValue(metrics, "harmony_active_kv_sessions") || status.active_kv_sessions || 0,
-  );
-  const requests = Number(metricValue(metrics, "harmony_requests_total") || status.requests_total || 0);
-  const failovers = Number(
-    metricValue(metrics, "harmony_failovers_total") || status.failovers_total || 0,
-  );
 
-  const coverageBadge =
+  const covPct = totalLayers > 0 ? Math.min(100, Math.round((coverage.covered / totalLayers) * 100)) : 0;
+  const hasOverlap = (coverage.overlaps?.length ?? 0) > 0;
+  const hasGap = coverage.gaps.length > 0;
+  const covSub =
     coverage.covered === 0
-      ? badge("bad", "NO WORKERS")
-      : totalLayers > 0 && coverage.covered >= totalLayers
-        ? badge("ok", "100% READY")
-        : badge("warn", "PARTIAL");
+      ? "Waiting for layer assignments"
+      : hasOverlap && hasGap
+        ? `${coverage.gaps.length} gap(s) and ${coverage.overlaps.length} overlap(s) detected`
+        : hasOverlap
+          ? `Overlap on ${coverage.overlaps.length} layer(s)`
+          : totalLayers > 0 && coverage.covered >= totalLayers
+            ? "Every transformer layer is assigned"
+            : `${coverage.gaps.length} uncovered gap(s) · /readyz warming up`;
+  const covBarClass =
+    coverage.covered === 0 ? "bad" : hasGap || hasOverlap ? "warn" : "";
 
-  const meshBadge =
-    totalNodes === 0
-      ? badge("bad", "NO NODES")
-      : healthyNodes >= totalNodes
-        ? badge("ok", "HEALTHY")
-        : healthyNodes > 0
-          ? badge("warn", "DEGRADED")
-          : badge("bad", "UNHEALTHY");
-  const rttBadge = !Number.isFinite(meanRtt)
-    ? badge("bad", "NO RTT")
-    : meanRtt < 5
-      ? badge("ok", "LAN")
+  const rttDisplay = Number.isFinite(meanRtt) ? `${meanRtt.toFixed(1)} ms` : "Local only";
+  const rttSub = !Number.isFinite(meanRtt)
+    ? "In-process execution"
+    : meanRtt < 10
+      ? "Target < 10 ms LAN"
       : meanRtt <= 50
-        ? badge("warn", "WAN")
-        : badge("bad", "HIGH RTT");
-  const failoverBadge =
-    failovers === 0 ? badge("ok", "STABLE") : failovers <= 2 ? badge("warn", "DEGRADED") : badge("bad", "UNSTABLE");
+        ? "Elevated RTT · check Wi-Fi or link"
+        : "High RTT · > 50 ms";
 
-  const kvCompression = Number(
-    metricValue(metrics, "harmony_kv_compression_ratio") || status.kv_compression_ratio || 1.0,
-  );
-  const kvSavedBytes = Number(metricValue(metrics, "harmony_kv_saved_bytes") || status.kv_saved_bytes || 0);
-  const kvQuantMode = status.kv_quant_mode || "auto";
-  const cacheHit = status.cache_hit || "none";
-  const exactHits = status.cache_hits_total?.exact ?? 0;
-  const semanticHits = status.cache_hits_total?.semantic ?? 0;
-  const earlyExitLayer = status.early_exit_layer ?? null;
-  const earlyExitsTotal = Number(
-    status.early_exits_total ?? metricValue(metrics, "harmony_early_exits_total") ?? 0,
-  );
-  const activeAdapter = status.active_adapter || (status.available_adapters?.join(",") || "none");
+  const throughputState = throughputToks > 0 ? "Active" : "Idle";
+  const throughputSub = `${throughputState} · ${Math.floor(verifiedTotal).toLocaleString()} verified tokens`;
 
-  const ragSilos = Number(
-    status.rag_silos ?? (Array.isArray(status.rag_route_peers) ? status.rag_route_peers.length : 0),
-  );
-  const indexedDocs = Number(status.indexed_documents || 0);
-  const indexedChunks = Number(status.indexed_chunks || 0);
-  const ragTopPeers = Number(status.rag_route_top_peers || 3);
-  const clusterAuth = Boolean(status.cluster_auth_enabled);
-  const apiAuth = Boolean(status.api_auth_enabled);
-  const allowedPeers = Number(status.allowed_peers_count || 0);
-  const auditRate = Number(status.audit_rate ?? 0.05);
-  const queueTier = status.queue_tier || "consumer";
-
-  const cards: Array<{ title: string; value: string; sublabel?: string; badge: string }> = [
-    {
-      title: "Pipeline Layer Coverage",
-      value: `${coverage.covered} / ${totalLayers || "unknown"}   models=${modelCount}`,
-      badge: coverageBadge,
-    },
-    {
-      title: "Healthy Mesh Peers",
-      value: `${healthyNodes} / ${totalNodes} ${totalNodes === 1 ? "node" : "nodes"}`,
-      sublabel: `${localNodes} local · ${remoteNodes} remote ${remoteNodes === 1 ? "peer" : "peers"}`,
-      badge: meshBadge,
-    },
-    {
-      title: "Live Token Throughput",
-      value: `${throughputToks.toFixed(2)} tok/s   verified=${Math.floor(verifiedTotal)}`,
-      badge: throughputToks > 0 ? badge("ok", "ACTIVE") : badge("warn", "IDLE"),
-    },
-    {
-      title: "Mean Inter-Stage QUIC RTT",
-      value: Number.isFinite(meanRtt) ? `${meanRtt.toFixed(2)} ms` : "n/a",
-      badge: rttBadge,
-    },
-    {
-      title: "KV Sessions And Failovers",
-      value: `kv=${kvSessions}   req=${Math.floor(requests)}   failovers=${Math.floor(failovers)}`,
-      badge: failoverBadge,
-    },
-    {
-      title: "TurboQuant KV Compression",
-      value: `${kvCompression.toFixed(2)}x   saved=${formatBytes(kvSavedBytes)} (${kvQuantMode})`,
-      badge: kvCompression >= 2.0 ? badge("ok", "TURBOQUANT") : badge("warn", kvQuantMode.toUpperCase()),
-    },
-    {
-      title: "Cache, Early Exit & LoRA",
-      value: `cache=${cacheHit} (ex=${exactHits}/sem=${semanticHits})   exit=${earlyExitLayer ?? "none"} (${earlyExitsTotal})   lora=${activeAdapter}`,
-      badge: badge("ok", queueTier.toUpperCase()),
-    },
-    {
-      title: "RAGRoute & Governance Tier",
-      value: `silos=${ragSilos} (top=${ragTopPeers}) · docs=${indexedDocs}/${indexedChunks}ch · auth=${clusterAuth || apiAuth ? "on" : "open"} · allow=${allowedPeers} · audit=${(auditRate * 100).toFixed(0)}%`,
-      badge: queueTier === "contributor" ? badge("ok", "CONTRIBUTOR") : badge("warn", "CONSUMER"),
-    },
-  ];
-
-  kpisEl.innerHTML = cards
-    .map(
-      (c) => `
-    <div class="kpi">
-      <h3>${c.title}</h3>
-      <div class="value">${c.value}</div>
-      ${c.sublabel ? `<div class="mono">${c.sublabel}</div>` : ""}
-      ${c.badge}
+  kpisEl.innerHTML = `
+    <div class="metric-block">
+      <div class="metric-label-row">
+        <span class="metric-label">Layer coverage</span>
+        ${infoPopover(
+          "Layer coverage",
+          "Half-open [start, end) layer slices assigned across workers. Gaps or overlaps prevent clean pipeline routing.",
+          "100% coverage holds /readyz in ready state; < 100% holds /readyz in warming_up.",
+          "harmony_total_layers",
+        )}
+      </div>
+      <div class="metric-value tabular-nums">${coverage.covered} / ${totalLayers || "--"}</div>
+      <div class="metric-bar"><div class="metric-bar-fill ${covBarClass}" style="width:${covPct}%"></div></div>
+      <div class="metric-sub">${escapeHtml(covSub)}</div>
     </div>
-  `,
-    )
-    .join("");
+
+    <div class="metric-block">
+      <div class="metric-label-row">
+        <span class="metric-label">Healthy nodes</span>
+        ${infoPopover(
+          "Healthy nodes",
+          "Gateway and compute workers passing heartbeat health checks, split by GPU (VRAM > 0) vs CPU.",
+          "All registered peers healthy with 0 quarantined nodes.",
+          "harmony_active_peers",
+        )}
+      </div>
+      <div class="metric-value tabular-nums">${healthyNodes} / ${totalNodes}</div>
+      <div class="metric-sub">${escapeHtml(hwSummary)}</div>
+    </div>
+
+    <div class="metric-block">
+      <div class="metric-label-row">
+        <span class="metric-label">Throughput</span>
+        ${infoPopover(
+          "Throughput",
+          "Rolling verified token generation rate across the pipeline.",
+          "Steady decode speed matching GPU/CPU tier; 0.0 tok/s when idle.",
+          "harmony_tokens_per_second",
+        )}
+      </div>
+      <div class="metric-value tabular-nums">${throughputToks.toFixed(1)} tok/s</div>
+      <div class="metric-sub">${escapeHtml(throughputSub)}</div>
+    </div>
+
+    <div class="metric-block">
+      <div class="metric-label-row">
+        <span class="metric-label">Inter-stage RTT</span>
+        ${infoPopover(
+          "Inter-stage RTT",
+          "Mean QUIC round-trip latency between pipeline hops. Spikes come from Wi-Fi jitter, CPU stalls, or firewall hairpinning.",
+          "Target < 10 ms on wired LAN.",
+          "harmony_peer_rtt_ms",
+          true,
+        )}
+      </div>
+      <div class="metric-value tabular-nums">${escapeHtml(rttDisplay)}</div>
+      <div class="metric-sub">${escapeHtml(rttSub)}</div>
+    </div>
+  `;
+
+  const capEl = document.getElementById("capabilities-row");
+  if (capEl) {
+    const kvSessions = Number(
+      metricValue(metrics, "harmony_active_kv_sessions") || status.active_kv_sessions || 0,
+    );
+    const requests = Number(metricValue(metrics, "harmony_requests_total") || status.requests_total || 0);
+    const failovers = Number(metricValue(metrics, "harmony_failovers_total") || status.failovers_total || 0);
+    const kvCompression = Number(
+      metricValue(metrics, "harmony_kv_compression_ratio") || status.kv_compression_ratio || 1.0,
+    );
+    const kvSavedBytes = Number(metricValue(metrics, "harmony_kv_saved_bytes") || status.kv_saved_bytes || 0);
+    const kvQuantMode = status.kv_quant_mode || "auto";
+
+    const exactHits = status.cache_hits_total?.exact ?? 0;
+    const semanticHits = status.cache_hits_total?.semantic ?? 0;
+    const cacheText =
+      exactHits + semanticHits === 0
+        ? "No cache hits yet"
+        : `${exactHits} exact · ${semanticHits} semantic`;
+    const earlyExitLayer = status.early_exit_layer ?? null;
+    const earlyExitsTotal = Number(
+      status.early_exits_total ?? metricValue(metrics, "harmony_early_exits_total") ?? 0,
+    );
+    const exitText =
+      earlyExitLayer !== null ? `Early exit L${earlyExitLayer} (${earlyExitsTotal})` : "Early exit off";
+    const activeAdapter = status.active_adapter || (status.available_adapters?.length ? status.available_adapters.join(", ") : "No LoRA");
+
+    const ragSilos = Number(
+      status.rag_silos ?? (Array.isArray(status.rag_route_peers) ? status.rag_route_peers.length : 0),
+    );
+    const indexedDocs = Number(status.indexed_documents || 0);
+    const indexedChunks = Number(status.indexed_chunks || 0);
+    const auditRate = Number(status.audit_rate ?? 0.05);
+    const queueTier = status.queue_tier || "consumer";
+
+    capEl.innerHTML = `
+      <div class="cap-item">
+        <div class="cap-title-row">
+          <span class="cap-title">KV sessions &amp; failovers</span>
+          ${infoPopover(
+            "KV sessions and failovers",
+            "Active KV cache sessions, total served requests, and automatic route failovers triggered by peer timeouts or faults.",
+            "0 failovers indicates stable pipeline routing.",
+            "harmony_active_kv_sessions · harmony_failovers_total",
+          )}
+        </div>
+        <div class="cap-detail">${kvSessions} active · ${Math.floor(requests)} req · ${Math.floor(failovers)} failovers</div>
+      </div>
+
+      <div class="cap-item">
+        <div class="cap-title-row">
+          <span class="cap-title">KV compression (TurboQuant)</span>
+          ${infoPopover(
+            "KV compression",
+            "TurboQuant shrinks KV cache memory on RAM-constrained workers while keeping GPU attention in FP16 where supported.",
+            "Higher ratio saves RAM for longer context windows.",
+            "harmony_kv_compression_ratio · harmony_kv_saved_bytes",
+          )}
+        </div>
+        <div class="cap-detail">${kvCompression.toFixed(2)}x · ${formatBytes(kvSavedBytes)} saved · ${escapeHtml(kvQuantMode)}</div>
+      </div>
+
+      <div class="cap-item">
+        <div class="cap-title-row">
+          <span class="cap-title">Cache, early exit &amp; LoRA</span>
+          ${infoPopover(
+            "Cache, early exit and LoRA",
+            "Exact and semantic prompt cache hits, confidence-gated early-exit layer count, and active hot-swappable LoRA adapter.",
+            "Cache hits and early exits reduce latency without sacrificing quality.",
+            "harmony_cache_hits_total · harmony_early_exits_total",
+          )}
+        </div>
+        <div class="cap-detail">${escapeHtml(cacheText)} · ${escapeHtml(exitText)} · ${escapeHtml(activeAdapter)}</div>
+      </div>
+
+      <div class="cap-item">
+        <div class="cap-title-row">
+          <span class="cap-title">Retrieval &amp; governance</span>
+          ${infoPopover(
+            "Retrieval and governance",
+            "Federated RAG silos, indexed documents/chunks, risk-adaptive audit sampling rate, and queue tier (consumer = standard single-user/small-team scheduling).",
+            "Contributors earn priority scheduling; audit rate decays to 5% on healthy peers.",
+            "harmony_rag_silos · harmony_queue_requests_total",
+            true,
+          )}
+        </div>
+        <div class="cap-detail">${ragSilos} silos · ${indexedDocs} docs (${indexedChunks} ch) · ${(auditRate * 100).toFixed(0)}% audit · ${escapeHtml(queueTier)}</div>
+      </div>
+    `;
+  }
+
+  const summaryEl = document.getElementById("cluster-summary-line");
+  if (summaryEl) {
+    const modelName = status.models?.[0] ?? "swarm-auto";
+    summaryEl.textContent = `${modelName} · ${totalNodes} ${totalNodes === 1 ? "node" : "nodes"} · ${coverage.covered}/${totalLayers || "--"} layers`;
+  }
 }

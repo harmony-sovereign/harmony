@@ -329,9 +329,31 @@ export class CredentialsController {
   }
 
   private bindEvents(): void {
-    this.openBtn.addEventListener("click", () => {
-      if (typeof this.drawerEl.scrollIntoView === "function") {
+    const backdrop = document.getElementById("access-drawer-backdrop");
+    const closeBtn = document.getElementById("access-drawer-close");
+    const openDrawer = (): void => {
+      if (backdrop) {
+        backdrop.classList.add("open");
+        backdrop.setAttribute("aria-hidden", "false");
+      } else if (typeof this.drawerEl.scrollIntoView === "function") {
         this.drawerEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+    };
+    const closeDrawer = (): void => {
+      if (backdrop) {
+        backdrop.classList.remove("open");
+        backdrop.setAttribute("aria-hidden", "true");
+      }
+    };
+
+    this.openBtn.addEventListener("click", openDrawer);
+    closeBtn?.addEventListener("click", closeDrawer);
+    backdrop?.addEventListener("click", (ev) => {
+      if (ev.target === backdrop) closeDrawer();
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && backdrop?.classList.contains("open")) {
+        closeDrawer();
       }
     });
     this.regenBtn.addEventListener("click", () => {

@@ -35,7 +35,8 @@ export interface CoverageSummary {
   covered: number;
   ratio: number;
   gaps: LayerRange[];
-  spans: Array<{ start: number; end: number; peer: PeerDetail }>;
+  overlaps: LayerRange[];
+  spans: Array<{ start: number; end: number; peer: PeerDetail; overlaps: boolean }>;
 }
 
 function shortPeer(id: string): string {
@@ -64,7 +65,7 @@ export function normalizeHostIp(rawHost: string): string {
 
 export function formatHostLabel(hostIp: string): string {
   if (hostIp === "127.0.0.1") {
-    return "Local Host (127.0.0.1)";
+    return "Local host (127.0.0.1)";
   }
   if (hostIp === "quarantined") {
     return "Quarantined";
@@ -114,23 +115,16 @@ export function groupPeersByMachine(peers: readonly PeerDetail[]): MachineGroup[
 
 export function resolveWirePrecision(peer: PeerDetail | undefined): {
   precision: WirePrecision;
-  color: "#06b6d4" | "#10b981" | "#f59e0b";
+  color: string;
 } {
   const rtt = peer?.rtt_ms !== null && peer?.rtt_ms !== undefined ? Number(peer.rtt_ms) : Number.NaN;
   if (Number.isFinite(rtt) && rtt > 15) {
-    return { precision: "INT4", color: "#f59e0b" };
+    return { precision: "INT4", color: "var(--status-warn)" };
   }
   if (peer?.quantization_capable === false || (peer?.token_input && (!Number.isFinite(rtt) || rtt <= 15))) {
-    return { precision: "FP16", color: "#06b6d4" };
+    return { precision: "FP16", color: "var(--status-info)" };
   }
-  return { precision: "INT8", color: "#10b981" };
-}
-
-function classForRtt(rtt: number | null): string {
-  if (rtt === null || Number.isNaN(rtt)) return "";
-  if (rtt < 5) return "rtt-good";
-  if (rtt <= 50) return "rtt-warn";
-  return "rtt-bad";
+  return { precision: "INT8", color: "var(--accent)" };
 }
 
 function healthBadgeClass(status: NodeHealthStatus): "ok" | "warn" | "bad" {
@@ -139,33 +133,55 @@ function healthBadgeClass(status: NodeHealthStatus): "ok" | "warn" | "bad" {
   return "ok";
 }
 
+function groupContiguousRanges(flags: readonly boolean[]): LayerRange[] {
+  const ranges: LayerRange[] = [];
+  let i = 0;
+  while (i < flags.length) {
+    if (!flags[i]) {
+      i += 1;
+      continue;
+    }
+    const start = i;
+    while (i < flags.length && flags[i]) i += 1;
+    ranges.push({ start, end: i });
+  }
+  return ranges;
+}
+
 export function computeCoverage(status: SwarmStatus): CoverageSummary {
   const totalLayers = Number(status.total_layers || 0);
   const peers = (status.peers || []).slice().sort((a, b) => (a.layer_range?.start || 0) - (b.layer_range?.start || 0));
-  if (!totalLayers || totalLayers <= 0) return { covered: 0, ratio: 0, gaps: [], spans: [] };
-  const marks = Array<boolean>(totalLayers).fill(false);
-  const spans: Array<{ start: number; end: number; peer: PeerDetail }> = [];
+  if (!totalLayers || totalLayers <= 0) return { covered: 0, ratio: 0, gaps: [], overlaps: [], spans: [] };
+  const counts = Array<number>(totalLayers).fill(0);
+  const rawSpans: Array<{ start: number; end: number; peer: PeerDetail }> = [];
   for (const peer of peers) {
     const start = Math.max(0, Math.min(totalLayers, Number(peer.layer_range?.start || 0)));
     const end = Math.max(start, Math.min(totalLayers, Number(peer.layer_range?.end || start)));
     if (peer.execution_mode === "TensorSlice") {
-      for (let i = start; i < end; i++) marks[i] = true;
+      for (let i = start; i < end; i += 1) counts[i] = (counts[i] ?? 0) + 1;
     }
-    spans.push({ start, end, peer });
+    rawSpans.push({ start, end, peer });
   }
-  const gaps: LayerRange[] = [];
-  let i = 0;
-  while (i < totalLayers) {
-    if (marks[i]) {
-      i++;
-      continue;
+  const gaps = groupContiguousRanges(counts.map((c) => c === 0));
+  const overlaps = groupContiguousRanges(counts.map((c) => c > 1));
+  const spans = rawSpans.map((s) => {
+    let hasOverlap = false;
+    for (let i = s.start; i < s.end; i += 1) {
+      if ((counts[i] ?? 0) > 1) {
+        hasOverlap = true;
+        break;
+      }
     }
-    const start = i;
-    while (i < totalLayers && !marks[i]) i++;
-    gaps.push({ start, end: i });
-  }
-  const covered = marks.filter(Boolean).length;
-  return { covered, ratio: covered / totalLayers, gaps, spans };
+    return { ...s, overlaps: hasOverlap };
+  });
+  const covered = counts.filter((c) => c > 0).length;
+  return { covered, ratio: covered / totalLayers, gaps, overlaps, spans };
+}
+
+function formatLayerSpanText(range: LayerRange): string {
+  const count = Math.max(0, range.end - range.start);
+  if (count <= 1) return `layer ${range.start}`;
+  return `layers ${range.start} to ${range.end - 1}`;
 }
 
 interface TopoSvgNode {
@@ -202,7 +218,7 @@ function renderTopologySvg(
       return {
         id: s.peer_id,
         label: `Stage ${s.stage_index}`,
-        sub: `[${s.layer_range.start}..${s.layer_range.end})`,
+        sub: `[${s.layer_range.start}, ${s.layer_range.end})`,
         status: normalizeHealthStatus(s.status),
         steps: s.forward_steps || 0,
         active,
@@ -213,7 +229,7 @@ function renderTopologySvg(
     nodes.push({
       id: `${status.peer_id}#ret`,
       label: "Gateway",
-      sub: "Verify/SSE",
+      sub: "Output",
       status: "HEALTHY",
       active: tokRate > 0,
     });
@@ -223,20 +239,19 @@ function renderTopologySvg(
   const padX = 72;
   const stepX = count > 1 ? (w - padX * 2) / (count - 1) : 0;
   const cy = 84;
-  const strokeWidth = Math.max(2, Math.min(5, 2 + tokRate / 12));
+  const strokeWidth = Math.max(2, Math.min(4, 2 + tokRate / 12));
   const peerById = new Map((status.peers || []).map((p) => [p.peer_id, p]));
 
   const edges: string[] = [];
-  for (let i = 0; i < nodes.length - 1; i++) {
+  for (let i = 0; i < nodes.length - 1; i += 1) {
     const left = nodes[i];
     const right = nodes[i + 1];
     if (!left || !right) continue;
-    const x1 = padX + i * stepX + 34;
-    const x2 = padX + (i + 1) * stepX - 34;
+    const x1 = padX + i * stepX + 42;
+    const x2 = padX + (i + 1) * stepX - 42;
     const p = peerById.get(right.id) ?? peerById.get(left.id);
     const { precision, color } = resolveWirePrecision(p);
     const pulsing = left.active || right.active;
-    const dur = Math.max(0.45, Math.min(2.0, 14 / Math.max(tokRate, 6))).toFixed(2);
     const midX = (x1 + x2) / 2;
     edges.push(
       `<line x1="${x1}" y1="${cy}" x2="${x2}" y2="${cy}" stroke="${color}" stroke-width="${strokeWidth}" class="${
@@ -244,13 +259,8 @@ function renderTopologySvg(
       }" />`,
     );
     edges.push(
-      `<text x="${midX}" y="${cy - 10}" text-anchor="middle" fill="${color}" font-size="9" font-family="var(--mono)">${precision}</text>`,
+      `<text x="${midX}" y="${cy - 10}" text-anchor="middle" fill="${color}" font-size="10" font-family="var(--mono)">${precision}</text>`,
     );
-    if (pulsing) {
-      edges.push(
-        `<circle r="4.5" fill="${color}"><animateMotion dur="${dur}s" repeatCount="indefinite" path="M${x1},${cy} L${x2},${cy}" /></circle>`,
-      );
-    }
   }
 
   const boxes = nodes.map((n, idx) => {
@@ -258,25 +268,25 @@ function renderTopologySvg(
     const baseId = n.id.replace("#ret", "");
     const stroke =
       baseId === selectedPeerId
-        ? "#06b6d4"
+        ? "var(--accent)"
         : n.status === "QUARANTINED"
-          ? "#ef4444"
+          ? "var(--status-err)"
           : n.status === "DEGRADED"
-            ? "#f59e0b"
-            : "#1e293b";
+            ? "var(--status-warn)"
+            : "var(--stroke-strong)";
     return `
       <g class="topo-node" data-peer-id="${escapeHtml(baseId)}" style="cursor:pointer">
-        <rect x="${cx - 42}" y="${cy - 30}" width="84" height="60" rx="10" fill="#161d26" stroke="${stroke}" stroke-width="2" />
-        <text x="${cx}" y="${cy - 8}" text-anchor="middle" fill="#06b6d4" font-size="11" font-family="var(--mono)">${escapeHtml(n.label)}</text>
-        <text x="${cx}" y="${cy + 9}" text-anchor="middle" fill="#e2e8f0" font-size="10" font-family="var(--mono)">${escapeHtml(n.sub)}</text>
-        <text x="${cx}" y="${cy + 23}" text-anchor="middle" fill="#94a3b8" font-size="9" font-family="var(--mono)">${
-          n.steps !== undefined ? `fwd=${n.steps}` : escapeHtml(n.status)
+        <rect x="${cx - 44}" y="${cy - 30}" width="88" height="60" rx="8" fill="var(--elevated)" stroke="${stroke}" stroke-width="1.5" />
+        <text x="${cx}" y="${cy - 9}" text-anchor="middle" fill="var(--accent)" font-size="11" font-weight="600" font-family="var(--sans)">${escapeHtml(n.label)}</text>
+        <text x="${cx}" y="${cy + 8}" text-anchor="middle" fill="var(--ink)" font-size="10" font-family="var(--mono)">${escapeHtml(n.sub)}</text>
+        <text x="${cx}" y="${cy + 23}" text-anchor="middle" fill="var(--muted)" font-size="9" font-family="var(--mono)">${
+          n.steps !== undefined ? `fwd ${n.steps}` : escapeHtml(n.status.toLowerCase())
         }</text>
       </g>
     `;
   });
 
-  svgEl.innerHTML = `<rect x="0" y="0" width="${w}" height="${h}" fill="#0b0f14" />${edges.join("")}${boxes.join("")}`;
+  svgEl.innerHTML = `<rect x="0" y="0" width="${w}" height="${h}" fill="var(--chart-bg)" />${edges.join("")}${boxes.join("")}`;
   for (const g of Array.from(svgEl.querySelectorAll<SVGGElement>(".topo-node"))) {
     g.addEventListener("click", () => {
       const pid = g.dataset.peerId;
@@ -332,7 +342,7 @@ function computePeerRates(
 
 function renderInspector(inspectorEl: HTMLElement, peer: PeerDetail | null, totalLayers = 0): void {
   if (!peer) {
-    inspectorEl.textContent = "Select a stage or node card to inspect hardware, KV, and audit telemetry.";
+    inspectorEl.textContent = "Select a stage or node row to inspect hardware, KV, and audit telemetry.";
     return;
   }
   const adapters =
@@ -341,14 +351,14 @@ function renderInspector(inspectorEl: HTMLElement, peer: PeerDetail | null, tota
       : "none";
   const intermediate = isIntermediatePipelineStage(peer, totalLayers);
   const stageMetricsLine = intermediate
-    ? `slice=[${Number(peer.layer_range?.start || 0)}..${Number(peer.layer_range?.end || 0)}) · forward_steps=${Number(peer.forward_steps || 0)} · forwarded=${Number(peer.forwarded_tokens || 0)} · stage=intermediate (activation pass)`
-    : `slice=[${Number(peer.layer_range?.start || 0)}..${Number(peer.layer_range?.end || 0)}) · forward_steps=${Number(peer.forward_steps || 0)} · verified=${Number(peer.verified_tokens || 0)} · forwarded=${Number(peer.forwarded_tokens || 0)}`;
+    ? `slice=[${Number(peer.layer_range?.start || 0)}, ${Number(peer.layer_range?.end || 0)}) · forward_steps=${Number(peer.forward_steps || 0)} · forwarded=${Number(peer.forwarded_tokens || 0)} · stage=intermediate`
+    : `slice=[${Number(peer.layer_range?.start || 0)}, ${Number(peer.layer_range?.end || 0)}) · forward_steps=${Number(peer.forward_steps || 0)} · verified=${Number(peer.verified_tokens || 0)} · forwarded=${Number(peer.forwarded_tokens || 0)}`;
   inspectorEl.innerHTML = `
     <div><strong>Node ${escapeHtml(peer.peer_id)}</strong> (${escapeHtml(peer.health_status || "HEALTHY")})</div>
-    <div>addr=${escapeHtml(peer.listen_addr || "local")} · role=${escapeHtml(peer.role || "Worker")} · spec=${escapeHtml(peer.specialization || "Balanced")} · mode=${escapeHtml(peer.execution_mode)}</div>
+    <div>addr=${escapeHtml(peer.listen_addr || "local")} · role=${escapeHtml(peer.role || "Worker")} · mode=${escapeHtml(peer.execution_mode)}</div>
     <div>${stageMetricsLine}</div>
     <div>kv=${escapeHtml(peer.kv_quant_mode || "auto")} (${Number(peer.kv_compression_ratio || 1).toFixed(2)}x, saved=${Number(peer.kv_saved_bytes || 0)} B) · sessions=${Number(peer.active_sessions || 0)} · queue=${Number(peer.queue_depth || 0)}</div>
-    <div>cpu=${Number(peer.cpu_load_pct || 0).toFixed(1)}% · ram=${Number(peer.ram_used_mb || 0)}/${Number(peer.available_ram_mb || 0)} MB · vram=${Number(peer.available_vram_mb || 0)} MB · audit_rate=${(Number(peer.audit_rate ?? 1) * 100).toFixed(1)}% · rag=${Number(peer.rag_documents || 0)}docs/${Number(peer.rag_chunks || 0)}ch · adapters=${escapeHtml(adapters)}</div>
+    <div>cpu=${Number(peer.cpu_load_pct || 0).toFixed(1)}% · ram=${Number(peer.ram_used_mb || 0)}/${Number(peer.available_ram_mb || 0)} MB · vram=${Number(peer.available_vram_mb || 0)} MB · audit=${(Number(peer.audit_rate ?? 1) * 100).toFixed(1)}% · adapters=${escapeHtml(adapters)}</div>
   `;
 }
 
@@ -358,12 +368,11 @@ function renderMachineCard(
   selectedPeerId: string | null,
   peerCounters: Map<string, PeerCounterSample>,
 ): string {
-  const cards = group.peers
+  const rows = group.peers
     .map((peer) => {
       const start = Number(peer.layer_range?.start || 0);
       const end = Number(peer.layer_range?.end || 0);
       const layerCount = Math.max(0, end - start);
-      const pct = totalLayers > 0 ? (layerCount / totalLayers) * 100 : 0;
       const nowTokens = Number(peer.verified_tokens || 0);
       const nowSteps = Number(peer.forward_steps || 0);
       const nowAt = Date.now();
@@ -371,44 +380,46 @@ function renderMachineCard(
       const intermediate = isIntermediatePipelineStage(peer, totalLayers);
 
       const hasGpu = Number(peer.available_vram_mb || 0) > 0;
-      const computeBadge = hasGpu
-        ? `GPU · ${(peer.available_vram_mb / 1024).toFixed(1)}G VRAM`
-        : `CPU · ${(peer.available_ram_mb / 1024).toFixed(1)}G RAM`;
+      const hwLabel = hasGpu
+        ? `GPU · ${(peer.available_vram_mb / 1024).toFixed(1)} GB VRAM`
+        : `CPU · ${(peer.available_ram_mb / 1024).toFixed(1)} GB RAM`;
       const health = normalizeHealthStatus(peer.health_status);
       const sel = peer.peer_id === selectedPeerId ? "stage selected" : "stage";
-      const stageLabel = layerCount > 0 ? `[${start}..${end})` : peer.role || "Edge";
+      const stageLabel =
+        layerCount > 0
+          ? `Layers ${start} to ${end - 1} · --layers ${start}-${end}`
+          : peer.role || "Gateway";
       const rttLabel =
         peer.rtt_ms !== null && Number.isFinite(Number(peer.rtt_ms))
-          ? `${Number(peer.rtt_ms).toFixed(2)} ms`
-          : "rtt n/a";
+          ? `${Number(peer.rtt_ms).toFixed(1)} ms`
+          : "local";
+      const offloadMs = Number((peer as PeerDetail & { offload_h2d_ms?: number }).offload_h2d_ms || 0);
       const telemetryLine = intermediate
-        ? `fwd=${nowSteps} · q=${Number(peer.queue_depth || 0)} · ${stepRate.toFixed(1)} steps/s`
-        : `fwd=${nowSteps} · verified=${Math.floor(nowTokens)} · q=${Number(peer.queue_depth || 0)} · ${tokRate.toFixed(1)} tok/s`;
+        ? `CPU ${Number(peer.cpu_load_pct || 0).toFixed(0)}% · RAM ${Number(peer.ram_used_mb || 0)}/${Number(peer.available_ram_mb || 0)} MB · fwd ${nowSteps} · offload ${offloadMs.toFixed(1)} ms · ${stepRate.toFixed(1)} steps/s`
+        : `CPU ${Number(peer.cpu_load_pct || 0).toFixed(0)}% · RAM ${Number(peer.ram_used_mb || 0)}/${Number(peer.available_ram_mb || 0)} MB · fwd ${nowSteps} · offload ${offloadMs.toFixed(1)} ms · ${tokRate.toFixed(1)} tok/s`;
       return `
         <div class="${sel}" data-peer-id="${escapeHtml(peer.peer_id)}">
-          <div class="stage-head">
-            <span class="stage-title">${escapeHtml(shortPeer(peer.peer_id))} · ${escapeHtml(stageLabel)}</span>
-            <span class="dash-badge ${healthBadgeClass(health)}">${escapeHtml(health)}</span>
+          <div>
+            <div class="stage-title">${escapeHtml(shortPeer(peer.peer_id))} · ${escapeHtml(stageLabel)}</div>
+            <div class="stage-meta-line">${escapeHtml(hwLabel)} · ${escapeHtml(telemetryLine)}</div>
           </div>
-          <div class="stage-head">
-            <span class="pill">${escapeHtml(computeBadge)}</span>
-            <span class="pill ${classForRtt(peer.rtt_ms)}">${rttLabel}</span>
+          <div class="stage-right">
+            <span class="mono">${escapeHtml(rttLabel)}</span>
+            <span class="status-cell ${healthBadgeClass(health)}">${escapeHtml(health)}</span>
           </div>
-          <div class="stage-meter"><div class="stage-fill" style="width:${Math.max(4, Math.min(100, pct))}%"></div></div>
-          <div class="mono">${telemetryLine}</div>
         </div>
       `;
     })
     .join("");
   return `
-    <div class="machine-card">
+    <div class="machine-group">
       <div class="machine-head">
         <span>${escapeHtml(formatHostLabel(group.hostIp))}</span>
-        <span class="pill">${group.peers.length} node(s) · ${(group.totalRamMb / 1024).toFixed(1)}G RAM${
-          group.totalVramMb > 0 ? ` / ${(group.totalVramMb / 1024).toFixed(1)}G VRAM` : ""
+        <span class="mono tabular-nums">${group.peers.length} ${group.peers.length === 1 ? "node" : "nodes"} · ${(group.totalRamMb / 1024).toFixed(1)} GB RAM${
+          group.totalVramMb > 0 ? ` · ${(group.totalVramMb / 1024).toFixed(1)} GB VRAM` : ""
         }</span>
       </div>
-      <div class="stage-row">${cards}</div>
+      <div class="stage-row">${rows}</div>
     </div>
   `;
 }
@@ -443,7 +454,7 @@ export function renderPipelineTopology(
             forward_steps: p.forward_steps || 0,
           }));
 
-  pipelineMetaEl.textContent = `peer=${shortPeer(status.peer_id)} mode=${status.local_model?.execution_mode ?? "Gateway"} total_layers=${totalLayers || "unknown"}`;
+  pipelineMetaEl.textContent = `Gateway ${shortPeer(status.peer_id)} · ${status.local_model?.execution_mode ?? "TensorSlice"} · ${totalLayers || "--"} layers`;
 
   coverageEl.innerHTML =
     !totalLayers || totalLayers <= 0
@@ -452,15 +463,25 @@ export function renderPipelineTopology(
           .filter((s) => s.end > s.start)
           .map(
             (s) =>
-              `<div class="coverage-span" style="left:${(s.start / totalLayers) * 100}%;width:${Math.max(
+              `<div class="coverage-span${s.overlaps ? " overlap" : ""}" style="left:${(s.start / totalLayers) * 100}%;width:${Math.max(
                 1,
                 ((s.end - s.start) / totalLayers) * 100,
               )}%"></div>`,
           )
           .join("");
-  gapsEl.innerHTML = coverage.gaps.length
-    ? coverage.gaps.map((g) => `<div class="gap">Layer gap detected: [${g.start}..${g.end})</div>`).join("")
-    : "";
+
+  const alerts: string[] = [];
+  for (const ov of coverage.overlaps || []) {
+    alerts.push(
+      `<div class="overlap-alert">Overlap detected: ${escapeHtml(formatLayerSpanText(ov))} hosted on multiple nodes. Adjust --layers to eliminate duplicate work.</div>`,
+    );
+  }
+  for (const g of coverage.gaps) {
+    alerts.push(
+      `<div class="gap-alert">Missing ${escapeHtml(formatLayerSpanText(g))} ([${g.start}, ${g.end})). Assign a worker to complete the pipeline.</div>`,
+    );
+  }
+  gapsEl.innerHTML = alerts.join("");
 
   const selectPeer = (pid: string): void => {
     onSelect(pid);
@@ -470,7 +491,7 @@ export function renderPipelineTopology(
   for (const s of stages) prevForwards.set(s.peer_id, Number(s.forward_steps || 0));
 
   if (!peers.length) {
-    machinesEl.innerHTML = `<div class="gap">No registered peers available.</div>`;
+    machinesEl.innerHTML = `<div class="gap-alert">No registered peers available.</div>`;
     renderInspector(inspectorEl, null);
     return;
   }
@@ -489,6 +510,3 @@ export function renderPipelineTopology(
   const inspected = peers.find((p) => p.peer_id === selectedPeerId) ?? peers[0] ?? null;
   renderInspector(inspectorEl, inspected, totalLayers);
 }
-
-
-

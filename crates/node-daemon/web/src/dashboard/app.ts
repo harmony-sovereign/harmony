@@ -5,11 +5,13 @@ import {
   mustGetElementById,
   setAuthToken,
 } from "../shared/api-client.js";
-import type { PeerDetail } from "../shared/types.js";
+import { initThemeSwitcher } from "../shared/theme.js";
+import type { PeerDetail, SwarmStatus } from "../shared/types.js";
 import { AuthModalController } from "./auth-modal.js";
 import {
   computeRollingThroughputToks,
   isLocalInProcessPeer,
+  type MetricCategory,
   renderMetricsTable,
   type TelemetryHistoryPoint,
   updateRttChart,
@@ -19,6 +21,7 @@ import { refreshCorpusTable } from "./corpus-table.js";
 import { CredentialsController } from "./credentials-panel.js";
 import { metricValue, type ParsedPrometheus, updateKpis } from "./kpi-grid.js";
 import { computeCoverage, type PeerCounterSample, renderPipelineTopology } from "./pipeline-topology.js";
+import { RawDataController } from "./raw-data-view.js";
 import { SetupWizardController } from "./setup-wizard.js";
 
 const HISTORY_LIMIT = 60;
@@ -29,6 +32,9 @@ const refreshRateEl = mustGetElementById<HTMLSelectElement>("refresh-rate");
 const toggleRefreshEl = mustGetElementById<HTMLButtonElement>("toggle-refresh");
 const lastRefreshEl = mustGetElementById("last-refresh");
 const connBadgeEl = mustGetElementById("connection-badge");
+const connDotEl = document.getElementById("connection-dot");
+const metricsSearchEl = document.getElementById("metrics-search") as HTMLInputElement | null;
+const metricsCategoryEl = document.getElementById("metrics-category") as HTMLSelectElement | null;
 const wizard = new SetupWizardController();
 
 const history: TelemetryHistoryPoint[] = [];
@@ -36,6 +42,53 @@ const peerCounters = new Map<string, PeerCounterSample>();
 const prevForwards = new Map<string, number>();
 const hiddenRttPeers = new Set<string>();
 let selectedPeerId: string | null = null;
+let lastStatus: SwarmStatus | null = null;
+let lastMetrics: ParsedPrometheus | null = null;
+let lastPeerMap = new Map<string, PeerDetail>();
+
+function initPopoverHandlers(): void {
+  document.addEventListener("click", (ev) => {
+    const target = ev.target as HTMLElement | null;
+    const trigger = target?.closest<HTMLButtonElement>(".info-trigger");
+    const openWraps = Array.from(document.querySelectorAll<HTMLElement>(".info-popover-wrap.open"));
+    if (trigger) {
+      const wrap = trigger.closest<HTMLElement>(".info-popover-wrap");
+      const wasOpen = wrap?.classList.contains("open") ?? false;
+      for (const w of openWraps) {
+        w.classList.remove("open");
+        w.querySelector(".info-trigger")?.setAttribute("aria-expanded", "false");
+      }
+      if (wrap && !wasOpen) {
+        wrap.classList.add("open");
+        trigger.setAttribute("aria-expanded", "true");
+      }
+      return;
+    }
+    if (!target?.closest(".info-popover")) {
+      for (const w of openWraps) {
+        w.classList.remove("open");
+        w.querySelector(".info-trigger")?.setAttribute("aria-expanded", "false");
+      }
+    }
+  });
+
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      for (const w of Array.from(document.querySelectorAll<HTMLElement>(".info-popover-wrap.open"))) {
+        w.classList.remove("open");
+        w.querySelector(".info-trigger")?.setAttribute("aria-expanded", "false");
+      }
+    }
+  });
+}
+
+initPopoverHandlers();
+initThemeSwitcher(document, () => {
+  if (lastStatus) {
+    updateRttChart(lastStatus, history, hiddenRttPeers);
+    updateThroughputChart(history);
+  }
+});
 
 export function parsePrometheus(text: string): ParsedPrometheus {
   const help: Record<string, string> = {};
@@ -71,9 +124,30 @@ export function parsePrometheus(text: string): ParsedPrometheus {
 }
 
 function setConnectionStatus(live: boolean, detail = ""): void {
-  connBadgeEl.className = live ? "dash-badge ok" : "dash-badge warn";
-  connBadgeEl.textContent = live ? "Live" : detail ? `Reconnecting (${detail})` : "Reconnecting";
+  if (connDotEl) {
+    connDotEl.className = live ? "status-dot" : "status-dot warn";
+  }
+  connBadgeEl.textContent = live ? "Connected" : detail ? `Reconnecting (${detail})` : "Reconnecting";
 }
+
+const rawDataController = new RawDataController({
+  onOpenAccess: () => {
+    const backdrop = document.getElementById("access-drawer-backdrop");
+    backdrop?.classList.add("open");
+    backdrop?.setAttribute("aria-hidden", "false");
+  },
+});
+
+function renderFilteredMetrics(): void {
+  if (!lastMetrics) return;
+  renderMetricsTable(metricsBodyEl, lastMetrics, lastPeerMap, {
+    query: metricsSearchEl?.value ?? "",
+    category: (metricsCategoryEl?.value as MetricCategory) || "all",
+  });
+}
+
+metricsSearchEl?.addEventListener("input", renderFilteredMetrics);
+metricsCategoryEl?.addEventListener("change", renderFilteredMetrics);
 
 const credentialsController = new CredentialsController({
   onCredentialsRotated: () => {
@@ -104,6 +178,9 @@ async function pollOnce(): Promise<void> {
   wizard.updateSwarmStatus(status);
   const metrics = parsePrometheus(metricsText);
   const peerMap = new Map<string, PeerDetail>((status.peers || []).map((p) => [p.peer_id, p]));
+  lastStatus = status;
+  lastMetrics = metrics;
+  lastPeerMap = peerMap;
   const coverage = computeCoverage(status);
 
   const totalVerified = Number(
@@ -152,10 +229,10 @@ async function pollOnce(): Promise<void> {
   });
   updateRttChart(status, history, hiddenRttPeers);
   updateThroughputChart(history);
-  renderMetricsTable(metricsBodyEl, metrics, peerMap);
+  renderFilteredMetrics();
   await refreshCorpusTable(corpusBodyEl, () => poller.runOnce()).catch(() => {});
 
-  lastRefreshEl.textContent = `Last refresh: ${new Date().toLocaleTimeString()}`;
+  lastRefreshEl.textContent = `· Updated ${new Date().toLocaleTimeString()}`;
 }
 
 export const poller = new ExponentialBackoffPoller(
@@ -175,7 +252,19 @@ toggleRefreshEl.addEventListener("click", () => {
   }
 });
 
-refreshRateEl.addEventListener("change", () => poller.setIntervalMs(Number(refreshRateEl.value || 1500)));
+refreshRateEl.addEventListener("change", () => {
+  const val = Number(refreshRateEl.value || 1500);
+  if (val <= 0) {
+    poller.pause();
+    toggleRefreshEl.textContent = "Resume";
+  } else {
+    poller.setIntervalMs(val);
+    if (poller.isPaused()) {
+      poller.resume();
+      toggleRefreshEl.textContent = "Pause";
+    }
+  }
+});
 mustGetElementById("set-token").addEventListener("click", () => authModal.openManual());
 mustGetElementById("clear-token").addEventListener("click", () => {
   setAuthToken("");
@@ -184,6 +273,7 @@ mustGetElementById("clear-token").addEventListener("click", () => {
   void poller.runOnce();
 });
 
+void rawDataController;
 poller.start();
 void wizard.initOnBoot();
 
