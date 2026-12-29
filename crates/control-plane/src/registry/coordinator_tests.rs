@@ -140,6 +140,56 @@ fn expected_peers_finalizes_after_3x_debounce_cap_even_if_fewer_peers_joined() {
 }
 
 #[test]
+fn second_peer_polling_after_3x_cap_convergence_receives_assignment_without_reverting_to_debouncing()
+{
+    let mut coord = ClusterPlanCoordinator::new(
+        test_model(28),
+        ClusterPlanOptions::default(),
+        Some(3),
+        5000,
+        false,
+    );
+    let t0 = Instant::now();
+
+    // Register Peer A and Peer B (2/3 peers).
+    let r_a = coord.handle_assignment_request(auto_req("peer-a", 8000), "10.0.0.1".into(), t0);
+    assert_eq!(r_a.planner_state, PlannerState::Debouncing);
+    let r_b = coord.handle_assignment_request(
+        auto_req("peer-b", 4000),
+        "10.0.0.2".into(),
+        t0 + Duration::from_millis(100),
+    );
+    assert_eq!(r_b.planner_state, PlannerState::Debouncing);
+
+    // Advance past 3x debounce_cap_deadline (15000ms) and poll Peer A -> converges.
+    let past_cap = t0 + Duration::from_millis(15_001);
+    let conv_a =
+        coord.handle_assignment_request(auto_req("peer-a", 8000), "10.0.0.1".into(), past_cap);
+    assert_eq!(conv_a.planner_state, PlannerState::Converged);
+    assert_eq!(conv_a.plan_epoch, 1);
+    let range_a = conv_a.assignment.expect("Peer A should have assignment").range;
+    assert!(range_a.is_some());
+
+    // Poll Peer B right after (still 2/3 peers) -> must stay Converged and return Peer B's assignment.
+    let conv_b = coord.handle_assignment_request(
+        auto_req("peer-b", 4000),
+        "10.0.0.2".into(),
+        past_cap + Duration::from_millis(50),
+    );
+    assert_eq!(conv_b.planner_state, PlannerState::Converged);
+    assert_eq!(conv_b.plan_epoch, 1);
+    assert!(conv_b.layer_overlaps.is_empty());
+    let range_b = conv_b.assignment.expect("Peer B should have assignment").range;
+    assert!(range_b.is_some());
+    assert_eq!(
+        range_a.unwrap().layer_count() + range_b.unwrap().layer_count(),
+        28
+    );
+    assert!(coord.snapshot().layer_gaps.is_empty());
+    assert!(coord.snapshot().layer_overlaps.is_empty());
+}
+
+#[test]
 fn fourth_auto_peer_enters_standby_when_rebalance_on_join_is_false_and_recovers_on_loss() {
     let mut coord = ClusterPlanCoordinator::new(
         test_model(28),

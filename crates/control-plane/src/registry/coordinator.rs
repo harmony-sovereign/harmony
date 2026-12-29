@@ -327,8 +327,39 @@ impl ClusterPlanCoordinator {
             },
         );
         let is_manual = matches!(req.allocation_request, AllocationRequest::Manual { .. });
+        if !is_manual && !is_new_peer && self.planner_state == PlannerState::Converged {
+            if let Some(plan) = self.last_plan.clone() {
+                if plan.assignments.iter().any(|a| a.peer_id == peer_id)
+                    || plan.rejected_peers.iter().any(|(id, _)| id == &peer_id)
+                {
+                    let assignment = plan
+                        .assignments
+                        .iter()
+                        .find(|a| a.peer_id == peer_id)
+                        .cloned();
+                    let reason = plan
+                        .rejected_peers
+                        .iter()
+                        .find(|(id, _)| id == &peer_id)
+                        .map(|(_, r)| r.clone())
+                        .unwrap_or_else(|| self.planner_state.as_str().to_string());
+                    return ClusterAssignmentResponse {
+                        gateway_boot_id: self.gateway_boot_id.clone(),
+                        plan_epoch: self.plan_epoch,
+                        planner_state: plan.planner_state,
+                        total_layers: self.model_spec.total_layers,
+                        model_hash: self.model_spec.model_hash.clone(),
+                        assignment,
+                        reason,
+                        retry_after_ms: 0,
+                        layer_overlaps: plan.layer_overlaps,
+                    };
+                }
+            }
+        }
+
         let debounce = Duration::from_millis(self.plan_debounce_ms);
-        if !is_manual && is_new_peer && self.planner_state != PlannerState::Converged {
+        if !is_manual && (is_new_peer || self.debounce_cap_deadline.is_none()) {
             let started = *self.debounce_started_at.get_or_insert(now);
             let cap = started + debounce.saturating_mul(3);
             self.debounce_cap_deadline = Some(cap);
