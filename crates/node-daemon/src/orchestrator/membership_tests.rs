@@ -347,6 +347,7 @@ async fn worker_auto_reregisters_after_gateway_state_wipe_without_duplicates_and
     let range = Arc::new(std::sync::RwLock::new(Some(LayerRange { start: 0, end: 16 })));
     let sup = spawn_membership_supervisor(
         worker.clone(),
+        false,
         vec![gw_spec.clone()],
         Vec::new(),
         range,
@@ -387,3 +388,171 @@ async fn worker_auto_reregisters_after_gateway_state_wipe_without_duplicates_and
     gw.shutdown().await;
 }
 
+
+
+#[test]
+fn serve_coordinator_with_empty_bootstrap_peers_skips_worker_reregistration() {
+    assert!(!should_run_worker_reregister(
+        true,
+        &[],
+        &["harmony-headless.default.svc.cluster.local:7777".to_string()],
+    ));
+    assert!(should_run_worker_reregister(
+        false,
+        &[],
+        &["harmony-headless.default.svc.cluster.local:7777".to_string()],
+    ));
+    assert!(should_run_worker_reregister(
+        true,
+        &["peer@192.168.0.10:7777".to_string()],
+        &[],
+    ));
+    assert!(!should_run_worker_reregister(false, &[], &[]));
+}
+
+#[test]
+fn format_advertised_quic_addr_resolves_unspecified_to_lan_ip() {
+    let lan: std::net::IpAddr = "192.168.0.10".parse().unwrap();
+    assert_eq!(
+        super::super::runner::format_advertised_quic_addr(
+            "0.0.0.0:7777".parse().unwrap(),
+            None,
+            lan
+        ),
+        "192.168.0.10:7777"
+    );
+    assert_eq!(
+        super::super::runner::format_advertised_quic_addr(
+            "0.0.0.0:7777".parse().unwrap(),
+            Some("10.0.0.5:7777"),
+            lan
+        ),
+        "10.0.0.5:7777"
+    );
+    assert_eq!(
+        super::super::runner::format_advertised_quic_addr(
+            "127.0.0.1:7777".parse().unwrap(),
+            None,
+            lan
+        ),
+        "127.0.0.1:7777"
+    );
+}
+
+#[tokio::test]
+async fn dns_seed_only_worker_resolves_dns_seed_and_reregisters_without_no_bootstrap_peers_error() {
+    use control_plane::{
+        ControlPlaneNetwork, LayerPlan, NetworkConfig, RequestHandler, TransportConfig,
+    };
+    use protocol::Message;
+
+    struct NoopHandler;
+    #[async_trait::async_trait]
+    impl RequestHandler for NoopHandler {
+        async fn handle(&self, _from: &protocol::PeerId, _msg: Message) -> Message {
+            Message::Ack(protocol::Ack)
+        }
+    }
+
+    let gw_cfg = NetworkConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        plan: LayerPlan {
+            total_layers: 16,
+            layer_mem_mb: 16,
+            max_slice_layers: 16,
+            vocab_fingerprint: 1,
+        },
+        lan_discovery: false,
+        dns_seeds: Vec::new(),
+        transport: TransportConfig {
+            connect_timeout: Duration::from_secs(2),
+            request_timeout: Duration::from_secs(2),
+            ..TransportConfig::default()
+        },
+        ..NetworkConfig::default()
+    };
+    let gw = ControlPlaneNetwork::start(gw_cfg, Arc::new(NoopHandler))
+        .await
+        .unwrap();
+    let gw_addr = gw.local_addr().unwrap();
+    let dns_seed = gw_addr.to_string();
+
+    let worker_cfg = NetworkConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        plan: LayerPlan {
+            total_layers: 16,
+            layer_mem_mb: 16,
+            max_slice_layers: 16,
+            vocab_fingerprint: 1,
+        },
+        lan_discovery: false,
+        dns_seeds: vec![dns_seed.clone()],
+        transport: TransportConfig {
+            connect_timeout: Duration::from_secs(2),
+            request_timeout: Duration::from_secs(2),
+            ..TransportConfig::default()
+        },
+        ..NetworkConfig::default()
+    };
+    let worker = ControlPlaneNetwork::start(worker_cfg, Arc::new(NoopHandler))
+        .await
+        .unwrap();
+    worker.set_local_capability(protocol::PeerCapability {
+        peer_id: worker.local_peer_id().clone(),
+        available_ram_mb: 4096,
+        available_vram_mb: 0,
+        compute_score: 1.0,
+        rtt_bucket_ms: 1,
+        layer_range: LayerRange { start: 0, end: 16 },
+        quantization_capable: true,
+        uptime_pct: 100.0,
+        execution_mode: ExecutionMode::TensorSlice,
+        listen_addr: String::new(),
+        vocab_fingerprint: 1,
+        answers_subqueries: false,
+        token_input: true,
+        total_layers: Some(16),
+        advertised_models: vec!["test-model".to_string()],
+        specialization: protocol::ComputeSpecialization::Balanced,
+        advertised_adapters: Vec::new(),
+        activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+        build_sha: Some("abc123def456".to_string()),
+        compiled_backends: vec!["cpu".to_string()],
+    });
+    assert!(worker.bootstrap_peers().is_empty());
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let range = Arc::new(std::sync::RwLock::new(Some(LayerRange { start: 0, end: 16 })));
+    let sup = spawn_membership_supervisor(
+        worker.clone(),
+        false,
+        Vec::new(),
+        vec![dns_seed],
+        range,
+        false,
+        false,
+        Duration::from_millis(500),
+        shutdown_rx,
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if gw.registry().contains(worker.local_peer_id()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        gw.registry().contains(worker.local_peer_id()),
+        "dns-seed-only worker must resolve --dns-seed and register with gateway"
+    );
+
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(2), sup)
+        .await
+        .expect("supervisor must stop promptly")
+        .expect("supervisor clean exit");
+
+    worker.shutdown().await;
+    gw.shutdown().await;
+}

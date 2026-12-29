@@ -813,6 +813,7 @@ impl Orchestrator {
         ));
         node.tasks.push(spawn_membership_supervisor(
             node.net.clone(),
+            node.config.serve_http && node.config.bootstrap_peers.is_empty(),
             node.config.bootstrap_peers.clone(),
             node.config.dns_seed.clone(),
             node.range.clone(),

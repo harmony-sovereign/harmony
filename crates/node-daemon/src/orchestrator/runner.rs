@@ -35,23 +35,46 @@ pub(super) fn run_plan(
     }
 }
 
+/// Format the advertised QUIC `HOST:PORT` for `join with:` banners, resolving
+/// unspecified bind addresses (`0.0.0.0` / `[::]`) to the primary LAN IP.
+pub(crate) fn format_advertised_quic_addr(
+    local_addr: std::net::SocketAddr,
+    advertise_addr: Option<&str>,
+    lan_ip: std::net::IpAddr,
+) -> String {
+    if let Some(adv) = advertise_addr.map(str::trim).filter(|s| !s.is_empty()) {
+        return adv.to_string();
+    }
+    if local_addr.ip().is_unspecified() {
+        return match lan_ip {
+            std::net::IpAddr::V4(v4) => format!("{v4}:{}", local_addr.port()),
+            std::net::IpAddr::V6(v6) => format!("[{v6}]:{}", local_addr.port()),
+        };
+    }
+    local_addr.to_string()
+}
+
 impl Orchestrator {
     /// Run until finished: client mode exits after its query or demo run;
     /// other modes serve until Ctrl-C.
     pub async fn run(&self) -> Result<()> {
+        let local_addr = self.local_addr()?;
+        let advertised_addr = format_advertised_quic_addr(
+            local_addr,
+            self.config.advertise_addr.as_deref(),
+            crate::cli::swarm_config::detect_primary_lan_ip(),
+        );
         println!("node id:   {}", self.peer_id());
-        println!("listening: {}", self.local_addr()?);
+        println!("listening: {local_addr}");
         if self.cluster_secret.is_some() {
             println!(
-                "join with: harmony --join \"swarm://{}@{}?token=<CLUSTER_SECRET>\" contribute",
+                "join with: harmony --join \"swarm://{}@{advertised_addr}?token=<CLUSTER_SECRET>\" contribute",
                 self.peer_id(),
-                self.local_addr()?
             );
         } else {
             println!(
-                "join with: --bootstrap-peers {}@{}",
+                "join with: --bootstrap-peers {}@{advertised_addr}",
                 self.peer_id(),
-                self.local_addr()?
             );
         }
         if self.config.serve_http {

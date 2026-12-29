@@ -1116,6 +1116,21 @@ async fn attempt_bootstrap_reregister(
             let _ = net.bootstrap_dns_seeds().await;
         }
 
+        if net.bootstrap_peers().is_empty() {
+            let delay = backoff.next_delay(false);
+            debug!(
+                attempt = backoff.attempts(),
+                backoff_ms = delay.as_millis() as u64,
+                dns_seeds = ?dns_seeds,
+                "no remote bootstrap peers resolved yet; backing off"
+            );
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = shutdown.changed() => return false,
+            }
+            continue;
+        }
+
         match net.register_with_bootstrap().await {
             Ok(accepted) if accepted > 0 => {
                 if has_knowledge && !rag_private {
@@ -1182,6 +1197,21 @@ async fn attempt_bootstrap_reregister(
     }
 }
 
+/// Return `true` when this node should run worker-style bootstrap
+/// re-registration. A `serve` coordinator with no upstream `--bootstrap-peers`
+/// is the cluster seed itself and must never try to re-register against an
+/// empty bootstrap list (even when `--dns-seed` is set for K8s peer discovery).
+pub(crate) fn should_run_worker_reregister(
+    is_serve_coordinator: bool,
+    bootstrap_specs: &[String],
+    dns_seeds: &[String],
+) -> bool {
+    if is_serve_coordinator && bootstrap_specs.is_empty() {
+        return false;
+    }
+    !bootstrap_specs.is_empty() || !dns_seeds.is_empty()
+}
+
 /// Background supervisor that:
 /// 1. Watches for peer build SHA mismatches / changes on the gateway registry.
 /// 2. Detects gateway restarts or transport drops and drives exponential-backoff
@@ -1189,6 +1219,7 @@ async fn attempt_bootstrap_reregister(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_membership_supervisor(
     net: Arc<ControlPlaneNetwork>,
+    is_serve_coordinator: bool,
     bootstrap_specs: Vec<String>,
     dns_seeds: Vec<String>,
     range: Arc<std::sync::RwLock<Option<LayerRange>>>,
@@ -1218,7 +1249,7 @@ pub(super) fn spawn_membership_supervisor(
                 crate::cli::HARMONY_GIT_SHA,
             );
 
-            if bootstrap_specs.is_empty() && dns_seeds.is_empty() {
+            if !should_run_worker_reregister(is_serve_coordinator, &bootstrap_specs, &dns_seeds) {
                 continue;
             }
 
