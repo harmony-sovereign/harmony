@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
 pub(super) struct CachedExpertWeights {
+    pub(super) linear_device: Option<Device>,
     pub(super) gate_linear: Option<LinearWeight>,
     pub(super) up_linear: Option<LinearWeight>,
     pub(super) down_linear: Option<LinearWeight>,
@@ -111,18 +112,56 @@ pub(super) enum LinearWeight {
 }
 
 impl LinearWeight {
-    pub(super) fn forward(&self, x: &Tensor) -> CResult<Tensor> {
+    pub(super) fn device(&self) -> Device {
         match self {
+            Self::Dense(w) => w.device().clone(),
+            Self::Quantized(QMatMul::QTensor(qt)) => qt.device(),
+            Self::Quantized(QMatMul::Tensor(t) | QMatMul::TensorF16(t)) => t.device().clone(),
+        }
+    }
+
+    pub(super) fn kind_label(&self) -> &'static str {
+        match self {
+            Self::Dense(_) => "dense",
+            Self::Quantized(QMatMul::QTensor(_)) => "qtensor",
+            Self::Quantized(QMatMul::Tensor(_)) => "qmatmul_tensor",
+            Self::Quantized(QMatMul::TensorF16(_)) => "qmatmul_tensor_f16",
+        }
+    }
+
+    pub(super) fn forward(&self, x: &Tensor) -> CResult<Tensor> {
+        self.forward_with_context(x, "linear")
+    }
+
+    pub(super) fn forward_with_context(&self, x: &Tensor, context: &str) -> CResult<Tensor> {
+        let w_dev = self.device();
+        if !x.device().same_device(&w_dev) {
+            return Err(engine_err(format!(
+                "{context}: device mismatch between input ({:?}) and {} weight ({:?})",
+                x.device(),
+                self.kind_label(),
+                w_dev
+            )));
+        }
+        let res = match self {
             Self::Dense(w) => {
                 if w.dtype() == x.dtype() {
-                    Ok(x.broadcast_matmul(w)?)
+                    x.broadcast_matmul(w)
                 } else {
                     let x_cast = x.to_dtype(w.dtype())?;
-                    Ok(x_cast.broadcast_matmul(w)?.to_dtype(x.dtype())?)
+                    x_cast.broadcast_matmul(w)?.to_dtype(x.dtype())
                 }
             }
-            Self::Quantized(w) => Ok(w.forward(x)?),
-        }
+            Self::Quantized(w) => w.forward(x),
+        };
+        res.map_err(|err| {
+            engine_err(format!(
+                "{context} ({} input={:?}, weight={:?}): {err}",
+                self.kind_label(),
+                x.device(),
+                w_dev
+            ))
+        })
     }
 }
 
@@ -525,8 +564,14 @@ impl MoeLayer {
         {
             let cache = lock(&self.expert_cache);
             if let Some(entry) = cache.get(&expert_id) {
-                let has_linear =
-                    entry.gate_linear.is_some() && entry.up_linear.is_some() && entry.down_linear.is_some();
+                let device_matches = entry
+                    .linear_device
+                    .as_ref()
+                    .is_some_and(|d| d.same_device(device));
+                let has_linear = device_matches
+                    && entry.gate_linear.is_some()
+                    && entry.up_linear.is_some()
+                    && entry.down_linear.is_some();
                 let has_raw =
                     entry.gate_raw.is_some() && entry.up_raw.is_some() && entry.down_raw.is_some();
                 if (!need_raw && has_linear) || (need_raw && (has_raw || has_linear)) {
@@ -592,6 +637,7 @@ impl MoeLayer {
 
         let mut cache = lock(&self.expert_cache);
         let entry = cache.entry(expert_id).or_insert_with(|| CachedExpertWeights {
+            linear_device: None,
             gate_linear: None,
             up_linear: None,
             down_linear: None,
@@ -603,6 +649,7 @@ impl MoeLayer {
             down_repacked: None,
         });
         if gate_linear.is_some() {
+            entry.linear_device = Some(device.clone());
             entry.gate_linear = gate_linear;
             entry.up_linear = up_linear;
             entry.down_linear = down_linear;
@@ -732,7 +779,7 @@ impl MoeLayer {
         Ok(Some(down_out))
     }
 
-    fn exec_expert_linear(
+    pub(super) fn exec_expert_linear(
         &self,
         cfg: &CandleConfig,
         source: &dyn WeightSource,
@@ -752,8 +799,17 @@ impl MoeLayer {
                 engine_err(format!("missing down weight for expert {expert_id}"))
             })?,
         );
-        let gated = silu(&g.forward(tok_tensor)?)?.mul(&u.forward(tok_tensor)?)?;
-        Ok(d.forward(&gated)?
+        let tok_aligned = if tok_tensor.device().same_device(device) {
+            tok_tensor.clone()
+        } else {
+            tok_tensor.to_device(device)?
+        };
+        let gate_ctx = format!("layer={} moe_expert={} op=gate_proj", self.layer_idx, expert_id);
+        let up_ctx = format!("layer={} moe_expert={} op=up_proj", self.layer_idx, expert_id);
+        let down_ctx = format!("layer={} moe_expert={} op=down_proj", self.layer_idx, expert_id);
+        let gated = silu(&g.forward_with_context(&tok_aligned, &gate_ctx)?)?
+            .mul(&u.forward_with_context(&tok_aligned, &up_ctx)?)?;
+        Ok(d.forward_with_context(&gated, &down_ctx)?
             .to_dtype(DType::F32)?
             .flatten_all()?
             .to_vec1::<f32>()?)
@@ -846,9 +902,13 @@ impl MoeLayer {
             let tok_tensor_cpu = h_2d_cpu.narrow(0, tok, 1)?;
 
             for (rank, &(expert_id, weight)) in routes.iter().enumerate() {
-                let branch = decision
-                    .branch_of(expert_id)
-                    .unwrap_or(ExpertExecBranch::CpuRam);
+                let branch = if !h.device().is_cuda() {
+                    ExpertExecBranch::CpuRam
+                } else {
+                    decision
+                        .branch_of(expert_id)
+                        .unwrap_or(ExpertExecBranch::CpuRam)
+                };
                 let out_vec = if branch == ExpertExecBranch::CpuRam {
                     let mut cached = self.load_or_get_expert(
                         cfg,

@@ -1032,34 +1032,32 @@ impl Inner {
                                 packed_3d_experts: false,
                             }
                         });
-                    let layer_split = moe_plan
-                        .and_then(|p| {
-                            p.per_layer_splits
-                                .iter()
-                                .find(|s| s.layer_idx == global_layer_idx)
-                                .cloned()
-                        })
-                        .unwrap_or_else(|| {
-                            if layer_dev.is_cuda() {
-                                crate::moe::LayerExpertSplit {
-                                    layer_idx: global_layer_idx,
-                                    hot_trunk_on_gpu: true,
-                                    gpu_resident_experts: 0..cfg.num_experts,
-                                    cpu_ram_experts: 0..0,
-                                    vram_bytes: geometry.routed_experts_total_bytes,
-                                    ram_bytes: 0,
-                                }
-                            } else {
-                                crate::moe::LayerExpertSplit {
-                                    layer_idx: global_layer_idx,
-                                    hot_trunk_on_gpu: false,
-                                    gpu_resident_experts: 0..0,
-                                    cpu_ram_experts: 0..cfg.num_experts,
-                                    vram_bytes: 0,
-                                    ram_bytes: geometry.routed_experts_total_bytes,
-                                }
-                            }
-                        });
+                    let layer_split = if !layer_dev.is_cuda() {
+                        crate::moe::LayerExpertSplit {
+                            layer_idx: global_layer_idx,
+                            hot_trunk_on_gpu: false,
+                            gpu_resident_experts: 0..0,
+                            cpu_ram_experts: 0..cfg.num_experts,
+                            vram_bytes: 0,
+                            ram_bytes: geometry.routed_experts_total_bytes,
+                        }
+                    } else {
+                        moe_plan
+                            .and_then(|p| {
+                                p.per_layer_splits
+                                    .iter()
+                                    .find(|s| s.layer_idx == global_layer_idx)
+                                    .cloned()
+                            })
+                            .unwrap_or_else(|| crate::moe::LayerExpertSplit {
+                                layer_idx: global_layer_idx,
+                                hot_trunk_on_gpu: true,
+                                gpu_resident_experts: 0..cfg.num_experts,
+                                cpu_ram_experts: 0..0,
+                                vram_bytes: geometry.routed_experts_total_bytes,
+                                ram_bytes: 0,
+                            })
+                    };
                     let mut moe_ctx = super::model::MoeForwardCtx {
                         source: source_ref,
                         ext,
@@ -1069,17 +1067,33 @@ impl Inner {
                         offload_tel: &offload_tel_snap,
                         phase: moe_phase,
                     };
-                    layer.forward(
-                        cfg,
-                        rope_t,
-                        x,
-                        offset,
-                        prev_dense.as_ref(),
-                        lora_ctx,
-                        Some(&mut moe_ctx),
-                    )?
+                    layer
+                        .forward(
+                            cfg,
+                            rope_t,
+                            x,
+                            offset,
+                            prev_dense.as_ref(),
+                            lora_ctx,
+                            Some(&mut moe_ctx),
+                        )
+                        .map_err(|err| match err {
+                            super::CandleError::Tensor(t_err) => engine_err(format!(
+                                "layer={global_layer_idx} op=moe_layer_forward device={layer_dev:?} input_device={:?}: {t_err}",
+                                x.device()
+                            )),
+                            other => other,
+                        })?
                 } else {
-                    layer.forward(cfg, rope_t, x, offset, prev_dense.as_ref(), lora_ctx, None)?
+                    layer
+                        .forward(cfg, rope_t, x, offset, prev_dense.as_ref(), lora_ctx, None)
+                        .map_err(|err| match err {
+                            super::CandleError::Tensor(t_err) => engine_err(format!(
+                                "layer={global_layer_idx} op=dense_layer_forward device={layer_dev:?} input_device={:?}: {t_err}",
+                                x.device()
+                            )),
+                            other => other,
+                        })?
                 };
                 *x = y;
 
@@ -1303,7 +1317,7 @@ impl Inner {
                 let rows = t.min(MAX_LOGIT_ROWS);
                 let tail = x.narrow(1, t - rows, rows)?.contiguous()?;
                 let normed = rms_norm(&tail, &head.norm, cfg.rms_eps as f32)?;
-                let logits = head.lm_head.forward(&normed)?;
+                let logits = head.lm_head.forward_with_context(&normed, "op=lm_head")?;
                 tensor_to_wire_payload(&logits, WireDType::F32, (offset + t - rows) as u32)?
             }
             None => tensor_to_wire_payload(&x, target_wire_dtype, offset as u32)?,
@@ -1678,7 +1692,9 @@ impl Inner {
         let seq = hidden.shape[1] as usize;
         let t = full_t.narrow(1, seq - 1, 1)?.contiguous()?;
         let normed = rms_norm(&t, &exit_head.norm, self.cfg.rms_eps as f32)?;
-        let logits = exit_head.lm_head.forward(&normed)?;
+        let logits = exit_head
+            .lm_head
+            .forward_with_context(&normed, "op=exit_head")?;
         let logits_row = logits.flatten_all()?.to_vec1::<f32>()?;
         Ok(gate.evaluate(&logits_row, exited_at_layer, total_layers, threshold))
     }

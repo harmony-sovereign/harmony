@@ -426,3 +426,132 @@ async fn qwen3_moe_multistage_half_open_slicing_matches_unsplit_logits() {
     );
 }
 
+#[test]
+fn linear_weight_device_inspection_and_context_error_reporting() {
+    use super::model::LinearWeight;
+    use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
+
+    let w = Tensor::zeros((8, 32), candle_core::DType::F32, &Device::Cpu).unwrap();
+    let qt = QTensor::quantize(&w, GgmlDType::Q4_0).unwrap();
+    let lw = LinearWeight::Quantized(QMatMul::from_qtensor(qt).unwrap());
+    assert!(lw.device().is_cpu());
+    assert_eq!(lw.kind_label(), "qtensor");
+
+    // Deliberate k-dimension mismatch (input k=31 vs weight k=32) must include structured context.
+    let bad_x = Tensor::zeros((1, 31), candle_core::DType::F32, &Device::Cpu).unwrap();
+    let err = lw
+        .forward_with_context(&bad_x, "layer=7 moe_expert=2 op=gate_proj")
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("layer=7 moe_expert=2 op=gate_proj")
+            && msg.contains("qtensor")
+            && msg.contains("input=Cpu")
+            && msg.contains("weight=Cpu"),
+        "expected structured context in error, got: {msg}"
+    );
+}
+
+#[test]
+fn moe_expert_cache_respects_linear_device_and_reloads_on_mismatch() {
+    use super::model::{CachedExpertWeights, LinearWeight, MoeLayer};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    let cfg = tiny_qwen3_moe_cfg(1);
+    let weights = TinyWeights {
+        cfg: cfg.clone(),
+        seed: 55,
+    };
+    let router = Tensor::zeros(
+        (cfg.num_experts as usize, cfg.hidden_size),
+        candle_core::DType::F32,
+        &Device::Cpu,
+    )
+    .unwrap();
+    let moe = MoeLayer {
+        layer_idx: 0,
+        router,
+        router_bias: None,
+        expert_cache: Arc::new(Mutex::new(HashMap::new())),
+    };
+
+    // Seed expert 0 with linear weights whose `linear_device` is `None` (simulating a
+    // different/unknown device) and wrong shape, so reusing it would fail.
+    let bad_w = LinearWeight::Dense(
+        Tensor::zeros((1, 1), candle_core::DType::F32, &Device::Cpu).unwrap(),
+    );
+    {
+        let mut cache = super::lock(&moe.expert_cache);
+        cache.insert(
+            0,
+            CachedExpertWeights {
+                linear_device: None,
+                gate_linear: Some(bad_w.clone()),
+                up_linear: Some(bad_w.clone()),
+                down_linear: Some(bad_w),
+                gate_raw: None,
+                up_raw: None,
+                down_raw: None,
+                gate_repacked: None,
+                up_repacked: None,
+                down_repacked: None,
+            },
+        );
+    }
+
+    let tok = Tensor::ones((1, cfg.hidden_size), candle_core::DType::F32, &Device::Cpu).unwrap();
+    let out = moe
+        .exec_expert_linear(&cfg, &weights, 0, &tok, &Device::Cpu)
+        .expect("load_or_get_expert must reload when cached linear_device does not match");
+    assert_eq!(out.len(), cfg.hidden_size);
+    assert!(out.iter().all(|v| v.is_finite()));
+
+    let cache = super::lock(&moe.expert_cache);
+    let entry = cache.get(&0).expect("expert 0 cached");
+    assert!(
+        entry
+            .linear_device
+            .as_ref()
+            .is_some_and(|d| d.same_device(&Device::Cpu)),
+        "cached linear_device must be updated to Cpu"
+    );
+}
+
+#[tokio::test]
+async fn moe_cpu_ram_offload_and_role_aware_split_survive_prefill_and_decode() {
+    let cfg = tiny_qwen3_moe_cfg(2);
+    let mut backend = CandleSliceBackend::from_tiny_config(cfg.clone(), 88)
+        .unwrap()
+        .with_moe_split_mode(MoeSplitMode::RoleAware)
+        .with_moe_cpu_repack(CpuRepackMode::Auto)
+        .with_moe_expert_replicas(2)
+        .with_ram_offload_bytes(64 * 1024 * 1024)
+        .with_usable_vram_bytes(0);
+    backend.load_layer_slice(0, 2).await.unwrap();
+
+    // Prefill (t = 3 > 1)
+    let prefill = backend
+        .forward_activations(TensorPayload::from_token_ids(&[1, 4, 9]), SessionId(11))
+        .await
+        .unwrap()
+        .to_f32()
+        .unwrap();
+    assert_eq!(prefill.len(), 3 * cfg.vocab_size);
+    assert!(prefill.iter().all(|v| v.is_finite()));
+
+    // Decode (t = 1 at offset = 3)
+    let decode = backend
+        .forward_activations(
+            TensorPayload::from_token_ids(&[6]).with_sequence_offset(3),
+            SessionId(11),
+        )
+        .await
+        .unwrap()
+        .to_f32()
+        .unwrap();
+    assert_eq!(decode.len(), cfg.vocab_size);
+    assert!(decode.iter().all(|v| v.is_finite()));
+}
+
+
