@@ -106,6 +106,9 @@ pub fn format_effective_config(config: &Config) -> String {
         "  profile:               {HARMONY_BUILD_PROFILE} ({HARMONY_TARGET})"
     );
     let _ = writeln!(out, "  role:                  {role}");
+    if let Some(cfg_path) = &config.config_file {
+        let _ = writeln!(out, "  config_file:           {}", cfg_path.display());
+    }
     let _ = writeln!(out, "  listen_addr:           {}", config.listen_addr);
     if let Some(adv) = &config.advertise_addr {
         let _ = writeln!(out, "  advertise_addr:        {adv}");

@@ -170,6 +170,75 @@ pub(super) fn candle_device_preference(
     }
 }
 
+/// Select the best CUDA ordinal when `gpu_count > 1` and `--gpu-index` was omitted,
+/// logging a one-line hint showing how to start a second worker on the other GPU.
+pub(super) fn select_default_cuda_ordinal(
+    profile: &HardwareProfile,
+    config: &Config,
+) -> Option<usize> {
+    if let Some([ordinal]) = config.gpu_index.as_deref() {
+        return Some(*ordinal);
+    }
+    if profile.gpus.len() > 1 && !config.supervisor_child {
+        let best = profile
+            .gpus
+            .iter()
+            .enumerate()
+            .max_by_key(|(idx, g)| (g.vram_free_mb, std::cmp::Reverse(*idx)))
+            .map(|(idx, _)| idx)?;
+        let other = (0..profile.gpus.len()).find(|&i| i != best).unwrap_or(1);
+        info!(
+            selected_gpu = best,
+            gpu_count = profile.gpus.len(),
+            "detected {} CUDA GPUs; auto-selected --gpu-index {best} (most free VRAM). Start a second worker with `--gpu-index {other}`",
+            profile.gpus.len()
+        );
+        return Some(best);
+    }
+    if profile.gpus.len() == 1 {
+        return Some(0);
+    }
+    None
+}
+
+/// Build [`protocol::WorkerHardwareTelemetry`] from probed hardware, pledge, and CLI overrides.
+pub(super) fn build_worker_hardware_telemetry(
+    profile: &HardwareProfile,
+    pledge: &ResourcePledge,
+    config: &Config,
+) -> protocol::WorkerHardwareTelemetry {
+    let selected_ordinal = select_default_cuda_ordinal(profile, config);
+    let selected_gpu = selected_ordinal.and_then(|i| profile.gpus.get(i));
+    let is_cuda = cfg!(feature = "cuda") && pledge.vram_mb > 0 && selected_gpu.is_some();
+    let vram_usable_mb = effective_usable_vram_mb(pledge, config);
+    let ram_total_mb = u32::try_from(profile.total_ram_mb).unwrap_or(u32::MAX);
+    let ram_free_mb = u32::try_from(profile.available_ram_mb).unwrap_or(u32::MAX);
+    let ram_usable_mb = pledge.ram_mb;
+    protocol::WorkerHardwareTelemetry {
+        backend: if is_cuda || pledge.vram_mb > 0 {
+            "cuda".to_string()
+        } else {
+            "cpu".to_string()
+        },
+        gpu_name: selected_gpu.map(|g| g.name.clone()),
+        gpu_ordinal: selected_ordinal.and_then(|i| u32::try_from(i).ok()),
+        gpu_count: u32::try_from(profile.gpus.len()).unwrap_or(0),
+        vram_total_mb: selected_gpu.map_or(pledge.vram_mb, |g| g.vram_total_mb),
+        vram_free_mb: selected_gpu.map_or(pledge.vram_mb, |g| g.vram_free_mb),
+        vram_usable_mb,
+        ram_total_mb,
+        ram_free_mb,
+        ram_usable_mb,
+        cpu_cores: profile.cpu_cores,
+        pcie_h2d_gbps: config.pcie_h2d_gbps.unwrap_or(6.5) as f32,
+        spillover_override: config
+            .spillover_policy_explicit
+            .then_some(config.spillover_policy),
+        ram_offload_override_mb: (config.ram_offload_mb > 0)
+            .then_some(u64::from(config.ram_offload_mb)),
+    }
+}
+
 pub(super) async fn read_cluster_secret_from_file(path: &std::path::Path) -> Result<String> {
     let path_owned = path.to_path_buf();
     let trimmed = tokio::task::spawn_blocking(move || std::fs::read_to_string(path_owned))

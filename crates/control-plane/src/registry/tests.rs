@@ -34,6 +34,9 @@ fn register_msg(id: &str, start: u16, end: u16) -> PeerRegister {
         knowledge: None,
         kv_prefix_bloom: Vec::new(),
         kv_block_tokens: 0,
+        allocation_request: protocol::AllocationRequest::Auto,
+        hardware: None,
+        link_rtt_ms: None,
     }
 }
 
@@ -177,6 +180,8 @@ fn heartbeat_requires_registration_and_keeps_local_facts() {
             load: LoadMetrics::default(),
             kv_prefix_bloom: Vec::new(),
             kv_block_tokens: 0,
+            hardware: None,
+            link_rtt_ms: None,
         }
     };
     assert!(reg.heartbeat("a", hb("a")).is_err());
@@ -344,6 +349,8 @@ fn unhealthy_peers_are_unroutable_until_they_register_again() {
         load: LoadMetrics::default(),
         kv_prefix_bloom: Vec::new(),
         kv_block_tokens: 0,
+        hardware: None,
+        link_rtt_ms: None,
     };
     reg.heartbeat("a", hb).unwrap();
     assert_eq!(reg.registered().len(), 1, "a heartbeat proves liveness");
@@ -450,6 +457,8 @@ fn heartbeat_propagates_and_sanitizes_kv_prefix_bloom() {
             load: LoadMetrics::default(),
             kv_prefix_bloom: bloom.clone(),
             kv_block_tokens: 16,
+            hardware: None,
+            link_rtt_ms: None,
         },
     )
     .unwrap();
@@ -465,6 +474,8 @@ fn heartbeat_propagates_and_sanitizes_kv_prefix_bloom() {
             load: LoadMetrics::default(),
             kv_prefix_bloom: vec![1, 2, 3],
             kv_block_tokens: 16,
+            hardware: None,
+            link_rtt_ms: None,
         },
     )
     .unwrap();

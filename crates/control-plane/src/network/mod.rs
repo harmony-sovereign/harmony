@@ -636,6 +636,9 @@ impl ControlPlaneNetwork {
             knowledge: None,
             kv_prefix_bloom: Vec::new(),
             kv_block_tokens: 0,
+            allocation_request: protocol::AllocationRequest::Auto,
+            hardware: None,
+            link_rtt_ms: None,
         };
         let request_nonce = pre_reg.admission.as_ref().map_or(0, |a| a.nonce);
         match self
@@ -679,6 +682,24 @@ impl ControlPlaneNetwork {
         });
         match self.transport.request(peer, &request).await? {
             Message::ClaimLayersResponse(r) => Ok(r),
+            other => Err(DiscoveryError::Rejected(format!(
+                "unexpected reply {:?}",
+                other.message_type()
+            ))),
+        }
+    }
+
+    /// Ask the coordinator `peer` for this worker's global cluster layer assignment.
+    pub async fn request_cluster_assignment(
+        &self,
+        peer: &str,
+        req: protocol::GetClusterAssignmentRequest,
+    ) -> DiscoveryResult<protocol::ClusterAssignmentResponse> {
+        self.authenticate_pre_claim(peer).await?;
+        let request = Message::GetClusterAssignmentRequest(req);
+        match self.transport.request(peer, &request).await? {
+            Message::ClusterAssignmentResponse(r) => Ok(r),
+            Message::Error(e) => Err(DiscoveryError::Rejected(e.message)),
             other => Err(DiscoveryError::Rejected(format!(
                 "unexpected reply {:?}",
                 other.message_type()
@@ -744,6 +765,9 @@ impl ControlPlaneNetwork {
             knowledge: local.knowledge.clone(),
             kv_prefix_bloom: local.kv_prefix_bloom.clone(),
             kv_block_tokens: local.kv_block_tokens,
+            allocation_request: protocol::AllocationRequest::Auto,
+            hardware: None,
+            link_rtt_ms: None,
         })
     }
 
@@ -890,6 +914,9 @@ impl ControlPlaneNetwork {
                     knowledge: record.knowledge,
                     kv_prefix_bloom: Vec::new(),
                     kv_block_tokens: 0,
+                    allocation_request: protocol::AllocationRequest::Auto,
+                    hardware: None,
+                    link_rtt_ms: None,
                 };
                 if let Err(reason) = self.registry.register(peer, registration) {
                     warn!(peer = %short(peer), %reason, "ignoring invalid peer record");

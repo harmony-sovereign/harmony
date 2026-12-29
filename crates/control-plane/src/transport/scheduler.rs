@@ -51,6 +51,8 @@ impl StreamClass {
             | Message::Error(_)
             | Message::SplitSliceRequest(_)
             | Message::SplitSliceResponse(_)
+            | Message::GetClusterAssignmentRequest(_)
+            | Message::ClusterAssignmentResponse(_)
             | Message::PublishCentroids(_) => Self::Control,
 
             Message::ForwardRequest(_)

@@ -129,6 +129,41 @@ impl RequestHandler for ControlHandler {
                     observed_ip,
                 ))
             }
+            Message::GetClusterAssignmentRequest(mut req) => {
+                if let Some(net) = self.network() {
+                    if !net.registry.is_allowed_peer(from) {
+                        let reason = if net.is_peer_revoked(from) {
+                            RejectionReason::PeerRevoked
+                        } else {
+                            RejectionReason::PeerNotInAllowlist
+                        };
+                        net.revoke_peer_admission(from);
+                        Self::disconnect_soon(&net, from);
+                        net.rejection_limiter.emit_rejection_warn(
+                            Some(from),
+                            net.transport.remote_addr(from),
+                            RejectionStage::RpcAllowlist,
+                            reason,
+                        );
+                        return Message::error(
+                            RpcErrorCode::Rejected,
+                            "peer is not in the allowlist",
+                        );
+                    }
+                }
+                if let Some(err) = self.reject_if_unadmitted(from) {
+                    return err;
+                }
+                req.peer_id = from.clone();
+                let host_ip = self
+                    .network()
+                    .and_then(|n| n.transport.remote_addr(from))
+                    .map(|addr| addr.ip().to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                Message::ClusterAssignmentResponse(
+                    self.registry.handle_cluster_assignment(req, host_ip),
+                )
+            }
             Message::PeerRegister(mut reg) => {
                 if reg.kv_prefix_bloom.len() > 64 {
                     return Message::error(

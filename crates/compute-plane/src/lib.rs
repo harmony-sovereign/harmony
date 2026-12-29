@@ -30,6 +30,7 @@ pub mod moe;
 pub mod offload;
 pub mod path_safety;
 pub mod prompt_lookup;
+pub mod sizing;
 pub mod speculation;
 pub mod speculative_verifier;
 pub mod tokenizer;

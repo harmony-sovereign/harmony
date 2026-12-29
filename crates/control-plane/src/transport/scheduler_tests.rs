@@ -68,6 +68,8 @@ fn stream_class_priorities_and_message_mapping() {
         },
         kv_prefix_bloom: vec![],
         kv_block_tokens: 16,
+        hardware: None,
+        link_rtt_ms: None,
     });
     assert_eq!(StreamClass::for_message(&hb), StreamClass::Control);
 

@@ -754,6 +754,112 @@ impl PeerCapability {
     }
 }
 
+/// Worker's layer allocation mode requested at join time (`Auto` vs explicit `Manual`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AllocationRequest {
+    #[default]
+    Auto,
+    Manual {
+        start: u16,
+        end: u16,
+    },
+}
+
+/// Hardware and override telemetry advertised by a worker on join and heartbeat.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WorkerHardwareTelemetry {
+    /// `"cuda"` or `"cpu"`.
+    pub backend: String,
+    pub gpu_name: Option<String>,
+    pub gpu_ordinal: Option<u32>,
+    pub gpu_count: u32,
+    pub vram_total_mb: u32,
+    pub vram_free_mb: u32,
+    pub vram_usable_mb: u32,
+    pub ram_total_mb: u32,
+    pub ram_free_mb: u32,
+    pub ram_usable_mb: u32,
+    pub cpu_cores: u32,
+    pub pcie_h2d_gbps: f32,
+    pub spillover_override: Option<SpilloverPolicy>,
+    pub ram_offload_override_mb: Option<u64>,
+}
+
+/// Global coordinator planner state exposed on `/v1/swarm/status` and assignment replies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannerState {
+    #[default]
+    Debouncing,
+    Converged,
+    Degraded,
+    Conflict,
+}
+
+impl PlannerState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Debouncing => "debouncing",
+            Self::Converged => "converged",
+            Self::Degraded => "degraded",
+            Self::Conflict => "conflict",
+        }
+    }
+}
+
+/// Assignment mode decided by the coordinator for a peer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssignmentMode {
+    #[default]
+    Auto,
+    Manual,
+    Standby,
+}
+
+impl AssignmentMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Manual => "manual",
+            Self::Standby => "standby",
+        }
+    }
+}
+
+/// Per-peer assignment produced by the coordinator's global cluster planner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerLayerAssignment {
+    pub peer_id: PeerId,
+    pub mode: AssignmentMode,
+    pub range: Option<LayerRange>,
+    pub recommended_spillover: SpilloverPolicy,
+    pub recommended_ram_offload_mb: u64,
+    pub standby_reason: Option<String>,
+}
+
+/// Contiguous layer span where two or more peers overlap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerOverlap {
+    pub start: u16,
+    pub end: u16,
+    pub peers: Vec<PeerId>,
+    pub host_ips: Vec<String>,
+}
+
+/// Wire/planner-ready model memory specification (dense or MoE) without compute-plane deps.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterModelSpec {
+    pub total_layers: u16,
+    pub tie_word_embeddings: bool,
+    pub embed_bytes: u64,
+    pub head_bytes: u64,
+    pub per_layer_pinned_bytes: Vec<u64>,
+    pub per_layer_expert_bytes: Vec<u64>,
+    pub kv_bytes_per_token_per_layer_fp16: u64,
+    pub model_hash: String,
+}
+
 /// FNV-1a, 64-bit. Stable across platforms and releases (unlike `DefaultHasher`),
 /// so it is safe for fingerprints and persisted hashes.
 pub fn fnv1a64(bytes: &[u8]) -> u64 {

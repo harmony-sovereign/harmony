@@ -8,6 +8,7 @@ pub mod moe_args;
 pub mod print_config;
 pub mod swarm_config;
 pub mod wizard;
+pub mod worker_toml;
 
 /// Short Git SHA embedded at compile time (`HARMONY_GIT_SHA`).
 pub const HARMONY_GIT_SHA: &str = env!("HARMONY_GIT_SHA");
@@ -881,8 +882,28 @@ pub struct CliArgs {
     pub p2p_weights: bool,
 
     /// Dynamically split the most-loaded worker's layer slice when a `--layers auto` worker joins a 100%-covered cluster.
-    #[arg(long, default_value_t = true, action = ArgAction::Set, value_name = "BOOL", global = true)]
+    #[arg(long, default_value_t = false, action = ArgAction::Set, value_name = "BOOL", global = true)]
     pub rebalance_on_join: bool,
+
+    /// Path to a `worker.toml` configuration file (also `HARMONY_CONFIG`).
+    #[arg(long = "config", value_name = "PATH", global = true)]
+    pub config: Option<PathBuf>,
+
+    /// Expected compute worker count on the coordinator to finalize planning immediately without waiting for debounce.
+    #[arg(long, value_name = "N", global = true)]
+    pub expected_peers: Option<usize>,
+
+    /// Coordinator join debounce window in milliseconds (default `5000`; also `HARMONY_PLAN_DEBOUNCE_MS`).
+    #[arg(long, value_name = "MS", global = true)]
+    pub plan_debounce_ms: Option<u64>,
+
+    /// Maximum seconds an `auto` worker waits for coordinator layer assignment (default `30`; also `HARMONY_PLAN_WAIT_TIMEOUT_SECS`).
+    #[arg(long, value_name = "SECS", global = true)]
+    pub plan_wait_timeout_secs: Option<u64>,
+
+    /// Opt-in to allow overlapping manual layer ranges instead of failing closed (`Conflict`).
+    #[arg(long, default_value_t = false, action = ArgAction::SetTrue, global = true)]
+    pub allow_layer_overlap: bool,
 
     /// Directory for persistent node state (`node-profile.json`) and disk capacity checks.
     #[arg(long, value_name = "PATH", global = true)]

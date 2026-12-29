@@ -202,6 +202,16 @@ pub struct Config {
     pub supervisor_child: bool,
     /// Dry-run flag: print redacted effective config and exit 0.
     pub print_config: bool,
+    /// Optional `worker.toml` path loaded via `--config` / `HARMONY_CONFIG`.
+    pub config_file: Option<PathBuf>,
+    /// Optional coordinator `--expected-peers` count for immediate plan finalization.
+    pub expected_peers: Option<usize>,
+    /// Coordinator join debounce window in milliseconds (default `5000`).
+    pub plan_debounce_ms: u64,
+    /// Maximum seconds an `auto` worker waits for coordinator assignment (default `30`).
+    pub plan_wait_timeout_secs: u64,
+    /// Allow overlapping manual layer ranges instead of failing closed.
+    pub allow_layer_overlap: bool,
 }
 
 pub(crate) fn env_optional_bool(name: &str) -> Option<bool> {
@@ -397,7 +407,7 @@ impl Default for Config {
             contributor_priority: true,
             max_concurrent_generations: 4,
             p2p_weights: false,
-            rebalance_on_join: true,
+            rebalance_on_join: false,
             data_dir: None,
             identity_file: None,
             trusted_providers: vec!["huggingface".to_string()],
@@ -426,6 +436,11 @@ impl Default for Config {
             moe: super::moe_args::MoeCliConfig::default(),
             supervisor_child: false,
             print_config: false,
+            config_file: None,
+            expected_peers: None,
+            plan_debounce_ms: 5000,
+            plan_wait_timeout_secs: 30,
+            allow_layer_overlap: false,
         }
     }
 }
@@ -828,13 +843,28 @@ impl From<CliArgs> for Config {
                 }
                 pld
             },
-            contribute_ram_gb: a.contribute_ram_gb,
-            contribute_vram_gb: a.contribute_vram_gb,
+            contribute_ram_gb: a.contribute_ram_gb.or_else(|| {
+                std::env::var("HARMONY_CONTRIBUTE_RAM_GB")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+            }),
+            contribute_vram_gb: a.contribute_vram_gb.or_else(|| {
+                std::env::var("HARMONY_CONTRIBUTE_VRAM_GB")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+            }),
             local_runtime_url: a.local_runtime_url,
             model_path: a.model_path,
             candle_model: a.candle_model,
             candle_draft_model: a.candle_draft_model,
-            hf_model: a.hf_model,
+            hf_model: a.hf_model.or_else(|| {
+                std::env::var("HARMONY_HF_MODEL")
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            }),
             hf_revision: a.hf_revision.or_else(|| {
                 std::env::var("HARMONY_HF_REVISION")
                     .ok()
@@ -1088,7 +1118,49 @@ impl From<CliArgs> for Config {
             ),
             supervisor_child: a.supervisor_child,
             print_config: a.print_config,
+            config_file: a.config.clone().or_else(|| {
+                std::env::var("HARMONY_CONFIG")
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            }),
+            expected_peers: a.expected_peers.or_else(|| {
+                std::env::var("HARMONY_EXPECTED_PEERS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+            }),
+            plan_debounce_ms: a
+                .plan_debounce_ms
+                .or_else(|| {
+                    std::env::var("HARMONY_PLAN_DEBOUNCE_MS")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                })
+                .unwrap_or(5000),
+            plan_wait_timeout_secs: a
+                .plan_wait_timeout_secs
+                .or_else(|| {
+                    std::env::var("HARMONY_PLAN_WAIT_TIMEOUT_SECS")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                })
+                .unwrap_or(30),
+            allow_layer_overlap: a.allow_layer_overlap
+                || env_flag_is_true("HARMONY_ALLOW_LAYER_OVERLAP"),
         }
+    }
+}
+
+impl Config {
+    /// Construct [`Config`] from [`CliArgs`], loading `--config` / `HARMONY_CONFIG`
+    /// (`worker.toml`) when set while preserving `CLI > env > worker.toml > defaults`.
+    pub fn from_cli_with_worker_toml(args: CliArgs) -> anyhow::Result<Self> {
+        let mut cfg = Config::from(args.clone());
+        if let Some(path) = cfg.config_file.clone() {
+            super::worker_toml::load_worker_toml_into_config(&mut cfg, &args, &path)?;
+        }
+        Ok(cfg)
     }
 }
 

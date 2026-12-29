@@ -5,9 +5,10 @@
 //! tag, so the payload structs below are encoded on their own.
 
 use crate::{
-    AdapterDescriptor, DataType, DraftId, EarlyExitDecision, ExecutionMode, GrammarConstraint,
-    KvSessionSnapshot, LayerRange, NodeRole, PeerCapability, PeerId, SequenceOffset, SessionId,
-    SpeculativeBatch, TensorPayload, TurboQuantVector, VerificationResult, WireDType,
+    AdapterDescriptor, AllocationRequest, DataType, DraftId, EarlyExitDecision, ExecutionMode,
+    GrammarConstraint, KvSessionSnapshot, LayerOverlap, LayerRange, NodeRole, PeerCapability,
+    PeerId, PeerLayerAssignment, PlannerState, SequenceOffset, SessionId, SpeculativeBatch,
+    TensorPayload, TurboQuantVector, VerificationResult, WireDType, WorkerHardwareTelemetry,
 };
 use serde::{Deserialize, Serialize};
 
@@ -73,6 +74,15 @@ pub struct PeerRegister {
     /// Tokens per PrefixKV block on this worker (e.g., `16`; `0` = no prefix cache advertised).
     #[serde(default)]
     pub kv_block_tokens: u16,
+    /// Layer allocation mode requested by this worker (`Auto` vs `Manual`).
+    #[serde(default)]
+    pub allocation_request: AllocationRequest,
+    /// Optional hardware & override telemetry advertised on join.
+    #[serde(default)]
+    pub hardware: Option<WorkerHardwareTelemetry>,
+    /// Measured QUIC RTT to the gateway in ms.
+    #[serde(default)]
+    pub link_rtt_ms: Option<f32>,
 }
 
 /// Keyed admission tag proving the sender knows the shared cluster secret.
@@ -112,6 +122,12 @@ pub struct PeerHeartbeat {
     /// Tokens per PrefixKV block on this worker (e.g., `16`; `0` = no prefix cache advertised).
     #[serde(default)]
     pub kv_block_tokens: u16,
+    /// Optional hardware & override telemetry updated on heartbeat.
+    #[serde(default)]
+    pub hardware: Option<WorkerHardwareTelemetry>,
+    /// Measured QUIC RTT to the gateway in ms.
+    #[serde(default)]
+    pub link_rtt_ms: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -614,6 +630,8 @@ pub enum MessageType {
     ForwardRequestBin = 51,
     ForwardResponseBin = 52,
     VerifyBatchRequestBin = 53,
+    GetClusterAssignmentRequest = 54,
+    ClusterAssignmentResponse = 55,
     Error = 255,
 }
 
@@ -665,6 +683,8 @@ impl MessageType {
             51 => Self::ForwardRequestBin,
             52 => Self::ForwardResponseBin,
             53 => Self::VerifyBatchRequestBin,
+            54 => Self::GetClusterAssignmentRequest,
+            55 => Self::ClusterAssignmentResponse,
             255 => Self::Error,
             _ => return None,
         })
@@ -738,6 +758,33 @@ pub struct RagDocDeleteResponse {
     pub total_documents: u32,
 }
 
+/// Worker request to join/poll the coordinator's global cluster plan (`MessageType = 54`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetClusterAssignmentRequest {
+    pub peer_id: PeerId,
+    pub allocation_request: AllocationRequest,
+    pub hardware: WorkerHardwareTelemetry,
+    pub link_rtt_ms: Option<f32>,
+    pub total_layers_hint: Option<u16>,
+    pub model_hash: Option<String>,
+    pub currently_loaded_range: Option<LayerRange>,
+}
+
+/// Coordinator reply carrying the global assignment for this peer (`MessageType = 55`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterAssignmentResponse {
+    pub gateway_boot_id: String,
+    pub plan_epoch: u64,
+    pub planner_state: PlannerState,
+    pub total_layers: u16,
+    pub model_hash: String,
+    pub assignment: Option<PeerLayerAssignment>,
+    pub reason: String,
+    pub retry_after_ms: u64,
+    #[serde(default)]
+    pub layer_overlaps: Vec<LayerOverlap>,
+}
+
 /// Every message that can appear on the wire.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Message {
@@ -783,6 +830,8 @@ pub enum Message {
     RagDocDeleteResponse(RagDocDeleteResponse),
     SplitSliceRequest(SplitSliceRequest),
     SplitSliceResponse(SplitSliceResponse),
+    GetClusterAssignmentRequest(GetClusterAssignmentRequest),
+    ClusterAssignmentResponse(ClusterAssignmentResponse),
     Error(RpcError),
 }
 
@@ -831,6 +880,8 @@ impl Message {
             Message::RagDocDeleteResponse(_) => MessageType::RagDocDeleteResponse,
             Message::SplitSliceRequest(_) => MessageType::SplitSliceRequest,
             Message::SplitSliceResponse(_) => MessageType::SplitSliceResponse,
+            Message::GetClusterAssignmentRequest(_) => MessageType::GetClusterAssignmentRequest,
+            Message::ClusterAssignmentResponse(_) => MessageType::ClusterAssignmentResponse,
             Message::Error(_) => MessageType::Error,
         }
     }

@@ -492,6 +492,9 @@ async fn prefix_session_cache_reuses_exact_pinned_route_preventing_offset_mismat
                     admission: None,
                     kv_prefix_bloom: Vec::new(),
                     kv_block_tokens: 0,
+                    allocation_request: protocol::AllocationRequest::Auto,
+                    hardware: None,
+                    link_rtt_ms: None,
                 },
             )
             .unwrap();
@@ -562,6 +565,9 @@ async fn models_and_chat_completions_merge_peer_advertised_models() {
                 admission: None,
                 kv_prefix_bloom: Vec::new(),
                 kv_block_tokens: 0,
+                allocation_request: protocol::AllocationRequest::Auto,
+                hardware: None,
+                link_rtt_ms: None,
             },
         )
         .unwrap();
@@ -1230,6 +1236,9 @@ async fn test_swarm_status_exposes_stage_forward_steps_rag_silos_and_governance_
         admission: None,
         kv_prefix_bloom: Vec::new(),
         kv_block_tokens: 0,
+        allocation_request: protocol::AllocationRequest::Auto,
+        hardware: None,
+        link_rtt_ms: None,
     };
     net.registry().register("w0", reg0).unwrap();
     net.registry().record_stage_forward("w0", 7);
@@ -1310,6 +1319,8 @@ async fn test_swarm_status_exposes_stage_forward_steps_rag_silos_and_governance_
         load: LoadMetrics::default(),
         kv_prefix_bloom: Vec::new(),
         kv_block_tokens: 0,
+        hardware: None,
+        link_rtt_ms: None,
     };
     net.shutdown().await;
 }
@@ -1993,6 +2004,9 @@ async fn test_status_marks_is_local_and_throughput_smooths_across_concurrent_pol
                 admission: None,
                 kv_prefix_bloom: Vec::new(),
                 kv_block_tokens: 0,
+                allocation_request: protocol::AllocationRequest::Auto,
+                hardware: None,
+                link_rtt_ms: None,
             },
         )
         .unwrap();

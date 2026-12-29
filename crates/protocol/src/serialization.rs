@@ -86,6 +86,25 @@ fn ser_into<T: Serialize>(buf: &mut BytesMut, value: &T) -> Result<()> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct PeerRegisterLegacyOwned {
+    capability: crate::PeerCapability,
+    role: crate::NodeRole,
+    load: LoadMetrics,
+    knowledge: Option<PublishCentroids>,
+    admission: Option<AdmissionProof>,
+    kv_prefix_bloom: Vec<u64>,
+    kv_block_tokens: u16,
+}
+
+#[derive(Deserialize)]
+struct PeerHeartbeatLegacyOwned {
+    capability: crate::PeerCapability,
+    load: LoadMetrics,
+    kv_prefix_bloom: Vec<u64>,
+    kv_block_tokens: u16,
+}
+
 #[derive(Serialize)]
 struct ForwardRequestControl<'a> {
     session_id: SessionId,
@@ -554,6 +573,8 @@ fn encode_bincode_frame_bytes(msg: &Message) -> Result<Bytes> {
         Message::RagDocDeleteResponse(m) => encode_into!(m),
         Message::SplitSliceRequest(m) => encode_into!(m),
         Message::SplitSliceResponse(m) => encode_into!(m),
+        Message::GetClusterAssignmentRequest(m) => encode_into!(m),
+        Message::ClusterAssignmentResponse(m) => encode_into!(m),
         Message::Error(m) => encode_into!(m),
     }
 
@@ -860,9 +881,43 @@ pub fn decode_frame_body_with_limit(body: &[u8], max_len: usize) -> Result<Messa
     }
 
     Ok(match kind {
-        MessageType::PeerRegister => Message::PeerRegister(de!(payload)?),
+        MessageType::PeerRegister => {
+            if let Ok(reg) = de_with_limit::<PeerRegister>(payload, effective_max) {
+                Message::PeerRegister(reg)
+            } else {
+                let legacy: PeerRegisterLegacyOwned =
+                    de_bin_ctrl_with_limit(MessageType::PeerRegister, payload, effective_max)?;
+                Message::PeerRegister(PeerRegister {
+                    capability: legacy.capability,
+                    role: legacy.role,
+                    load: legacy.load,
+                    knowledge: legacy.knowledge,
+                    admission: legacy.admission,
+                    kv_prefix_bloom: legacy.kv_prefix_bloom,
+                    kv_block_tokens: legacy.kv_block_tokens,
+                    allocation_request: crate::AllocationRequest::Auto,
+                    hardware: None,
+                    link_rtt_ms: None,
+                })
+            }
+        }
         MessageType::RegisterAck => Message::RegisterAck(de!(payload)?),
-        MessageType::PeerHeartbeat => Message::PeerHeartbeat(de!(payload)?),
+        MessageType::PeerHeartbeat => {
+            if let Ok(hb) = de_with_limit::<PeerHeartbeat>(payload, effective_max) {
+                Message::PeerHeartbeat(hb)
+            } else {
+                let legacy: PeerHeartbeatLegacyOwned =
+                    de_bin_ctrl_with_limit(MessageType::PeerHeartbeat, payload, effective_max)?;
+                Message::PeerHeartbeat(PeerHeartbeat {
+                    capability: legacy.capability,
+                    load: legacy.load,
+                    kv_prefix_bloom: legacy.kv_prefix_bloom,
+                    kv_block_tokens: legacy.kv_block_tokens,
+                    hardware: None,
+                    link_rtt_ms: None,
+                })
+            }
+        }
         MessageType::Ping => Message::Ping(de!(payload)?),
         MessageType::Pong => Message::Pong(de!(payload)?),
         MessageType::ClaimLayersRequest => Message::ClaimLayersRequest(de!(payload)?),
@@ -921,6 +976,10 @@ pub fn decode_frame_body_with_limit(body: &[u8], max_len: usize) -> Result<Messa
         MessageType::RagDocDeleteResponse => Message::RagDocDeleteResponse(de!(payload)?),
         MessageType::SplitSliceRequest => Message::SplitSliceRequest(de!(payload)?),
         MessageType::SplitSliceResponse => Message::SplitSliceResponse(de!(payload)?),
+        MessageType::GetClusterAssignmentRequest => {
+            Message::GetClusterAssignmentRequest(de!(payload)?)
+        }
+        MessageType::ClusterAssignmentResponse => Message::ClusterAssignmentResponse(de!(payload)?),
         MessageType::ForwardRequestBin
         | MessageType::ForwardResponseBin
         | MessageType::VerifyBatchRequestBin => {

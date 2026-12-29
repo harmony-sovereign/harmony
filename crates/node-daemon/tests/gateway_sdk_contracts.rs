@@ -1483,6 +1483,9 @@ async fn test_readyz_reports_warming_up_then_ready_without_auth_or_sensitive_met
         admission: None,
         kv_prefix_bloom: Vec::new(),
         kv_block_tokens: 0,
+        allocation_request: protocol::AllocationRequest::Auto,
+        hardware: None,
+        link_rtt_ms: None,
     };
 
     gateway

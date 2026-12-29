@@ -319,7 +319,7 @@ async fn main() -> Result<()> {
                 run_invite_command(&cli_args, &data_dir, ttl, host.as_deref(), *port)?;
                 return Ok(());
             }
-            _ => Config::from(cli_args),
+            _ => Config::from_cli_with_worker_toml(cli_args)?,
         };
         let open = cfg.open_dashboard;
         (cfg, None, open)

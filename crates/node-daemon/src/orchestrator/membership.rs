@@ -180,6 +180,13 @@ impl Orchestrator {
         let assigned = claim.as_ref().map(|c| c.range);
 
         if let Some(layers) = assigned {
+          if self.loaded_range == Some(layers) {
+            info!(
+                start = layers.start,
+                end = layers.end,
+                "assigned slice matches already-loaded weights; skipping reload"
+            );
+          } else {
             let early_exit_enabled = self.config.early_exit_threshold < 1.0;
             if let Some(repo_id) = &self.config.hf_model {
                 let cache_dir = hf_fetch::fetch_slice_artifacts_with_options(
@@ -452,7 +459,9 @@ impl Orchestrator {
             if let Ok(mut slot) = self.range.write() {
                 *slot = Some(layers);
             }
+            self.loaded_range = Some(layers);
             info!(start = layers.start, end = layers.end, mode = ?self.kind.execution_mode(), "hosting layers");
+          }
         }
 
         let capability = PeerCapability {
@@ -643,10 +652,39 @@ impl Orchestrator {
     }
 
     /// Decide which layers this node hosts.
-    async fn choose_layers(&self) -> Result<Option<ClaimedLayers>> {
+    async fn choose_layers(&mut self) -> Result<Option<ClaimedLayers>> {
         if let Some((start, end)) = self.config.layers {
+            let range = LayerRange::new(start, end).context("invalid --layers")?;
+            let hw = super::builders::build_worker_hardware_telemetry(
+                &self.profile,
+                &self.pledge,
+                &self.config,
+            );
+            for peer in self.net.bootstrap_peers() {
+                let req = protocol::GetClusterAssignmentRequest {
+                    peer_id: self.net.local_peer_id().clone(),
+                    allocation_request: protocol::AllocationRequest::Manual { start, end },
+                    hardware: hw.clone(),
+                    link_rtt_ms: None,
+                    total_layers_hint: (self.total_layers > 0).then_some(self.total_layers),
+                    model_hash: self.config.hf_model.clone(),
+                    currently_loaded_range: self.loaded_range,
+                };
+                if let Ok(resp) = self.net.request_cluster_assignment(&peer, req).await {
+                    if resp.assignment.is_none() && !resp.reason.is_empty() {
+                        bail!("coordinator rejected manual --layers: {}", resp.reason);
+                    }
+                    if !resp.layer_overlaps.is_empty() {
+                        warn!(
+                            overlaps = ?resp.layer_overlaps,
+                            "coordinator reported manual layer overlap conflict"
+                        );
+                    }
+                    break;
+                }
+            }
             return Ok(Some(ClaimedLayers {
-                range: LayerRange::new(start, end).context("invalid --layers")?,
+                range,
                 split_donor_peer: None,
                 split_donor_retained: None,
             }));
@@ -696,7 +734,7 @@ impl Orchestrator {
         };
 
         let bootstrap = self.net.bootstrap_peers();
-        if bootstrap.is_empty() {
+        if bootstrap.is_empty() && self.config.dns_seed.is_empty() {
             if self.total_layers == 0 {
                 bail!(
                     "total layer count is unknown; pass --total-layers or start from a model that reports its layer count"
@@ -710,24 +748,6 @@ impl Orchestrator {
                 .layer_mem_mb
                 .max(self.config.layer_mem_mb)
                 .max(1);
-            if !self.config.dns_seed.is_empty() {
-                if let Some(range) = self.net.registry().recommend_layer_slice(
-                    self.total_layers,
-                    layer_mem,
-                    pledged_mb,
-                ) {
-                    info!(
-                        start = range.start,
-                        end = range.end,
-                        "no remote DNS seed peers reachable yet; claiming initial slice locally"
-                    );
-                    return Ok(Some(ClaimedLayers {
-                        range,
-                        split_donor_peer: None,
-                        split_donor_retained: None,
-                    }));
-                }
-            }
             let fit_layers = (pledged_mb / layer_mem).min(u32::from(self.total_layers)) as u16;
             if fit_layers == 0 {
                 bail!("local memory budget is too small to auto-assign at least 1 layer");
@@ -746,105 +766,130 @@ impl Orchestrator {
             }));
         }
 
-        let mut last_reason = String::from("no bootstrap peer answered");
-        let mut saw_unknown_total = false;
-        for peer in bootstrap {
-            match self
-                .net
-                .claim_layers_with_rebalance(
-                    &peer,
-                    effective_ram_mb,
-                    effective_vram_mb,
-                    self.kind.execution_mode(),
-                    self.config.rebalance_on_join,
-                )
-                .await
-            {
-                Ok(claim) => {
-                    saw_unknown_total |= claim.total_layers == 0;
-                    match claim.range {
-                        Some(range) => {
-                            let layer_mem = if claim.layer_mem_mb > 0 {
-                                claim.layer_mem_mb
-                            } else {
-                                self.config.layer_mem_mb
-                            };
-                            let total_layers = if claim.total_layers > 0 {
-                                claim.total_layers
-                            } else {
-                                self.total_layers
-                            };
-                            let extended = extend_tail_slice_if_fits(
-                                range,
-                                &claim.remaining_uncovered,
-                                total_layers,
-                                layer_mem,
-                                effective_ram_mb.saturating_add(effective_vram_mb),
-                            );
-                            let remaining_uncovered: Vec<LayerRange> = claim
-                                .remaining_uncovered
-                                .into_iter()
-                                .filter(|gap| {
-                                    !(gap.start >= extended.start && gap.end <= extended.end)
-                                })
-                                .collect();
-                            if let Some(diag) = compute_auto_layer_gap_diagnostic(
-                                extended,
-                                remaining_uncovered,
-                                layer_mem,
-                            ) {
-                                warn!("{}", format_auto_layer_gap_warning(&diag));
-                            }
-                            return Ok(Some(ClaimedLayers {
-                                range: extended,
-                                split_donor_peer: claim.split_donor_peer,
-                                split_donor_retained: claim.split_donor_retained,
-                            }));
+        // Coordinator-owned global assignment gate (never silently grab [0, 8) locally).
+        let hw = super::builders::build_worker_hardware_telemetry(
+            &self.profile,
+            &self.pledge,
+            &self.config,
+        );
+        let wait_timeout = Duration::from_secs(self.config.plan_wait_timeout_secs.max(1));
+        let deadline = Instant::now() + wait_timeout;
+        let mut last_reason = String::from("no coordinator answered");
+        loop {
+            let mut peers = self.net.bootstrap_peers();
+            if peers.is_empty() && !self.config.dns_seed.is_empty() {
+                let _ = self.net.bootstrap_dns_seeds().await;
+                peers = self.net.bootstrap_peers();
+            }
+            let mut retry_ms = 500u64;
+            for peer in &peers {
+                let req = protocol::GetClusterAssignmentRequest {
+                    peer_id: self.net.local_peer_id().clone(),
+                    allocation_request: protocol::AllocationRequest::Auto,
+                    hardware: hw.clone(),
+                    link_rtt_ms: None,
+                    total_layers_hint: (self.total_layers > 0).then_some(self.total_layers),
+                    model_hash: self.config.hf_model.clone(),
+                    currently_loaded_range: self.loaded_range,
+                };
+                match self.net.request_cluster_assignment(peer, req).await {
+                    Ok(resp) => {
+                        if !accept_assignment_epoch(
+                            &mut self.last_gateway_boot_id,
+                            &mut self.last_plan_epoch,
+                            &resp.gateway_boot_id,
+                            resp.plan_epoch,
+                        ) {
+                            continue;
                         }
-                        None => last_reason = claim.reason,
+                        if resp.planner_state == protocol::PlannerState::Debouncing
+                            && resp.assignment.is_none()
+                        {
+                            retry_ms = resp.retry_after_ms.clamp(50, 1000);
+                            last_reason = resp.reason;
+                            continue;
+                        }
+                        if let Some(assign) = resp.assignment {
+                            if assign.mode == protocol::AssignmentMode::Standby {
+                                info!(
+                                    plan_epoch = resp.plan_epoch,
+                                    reason = ?assign.standby_reason,
+                                    "coordinator assigned Standby (skipping shard download)"
+                                );
+                                return Ok(None);
+                            }
+                            if let Some(range) = assign.range {
+                                if self.config.ram_offload_mb == 0
+                                    && assign.recommended_ram_offload_mb > 0
+                                {
+                                    self.config.ram_offload_mb =
+                                        u32::try_from(assign.recommended_ram_offload_mb)
+                                            .unwrap_or(u32::MAX);
+                                }
+                                if !self.config.spillover_policy_explicit {
+                                    self.config.spillover_policy = assign.recommended_spillover;
+                                }
+                                info!(
+                                    plan_epoch = resp.plan_epoch,
+                                    start = range.start,
+                                    end = range.end,
+                                    spillover = %assign.recommended_spillover,
+                                    ram_offload_mb = self.config.ram_offload_mb,
+                                    "received coordinator layer assignment"
+                                );
+                                return Ok(Some(ClaimedLayers {
+                                    range,
+                                    split_donor_peer: None,
+                                    split_donor_retained: None,
+                                }));
+                            }
+                        }
+                        last_reason = resp.reason;
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if msg.contains("cluster key")
+                            || msg.contains("admission")
+                            || msg.contains("Join rejected")
+                        {
+                            bail!(
+                                "Join rejected: cluster key mismatch. Copy the Join URI or HARMONY_CLUSTER_SECRET from your seed node. ({msg})"
+                            );
+                        }
+                        last_reason = msg;
                     }
                 }
-                Err(e) => {
-                    let msg = e.to_string();
-                    if msg.contains("cluster key")
-                        || msg.contains("admission")
-                        || msg.contains("Join rejected")
-                    {
-                        bail!(
-                            "Join rejected: cluster key mismatch. Copy the Join URI or HARMONY_CLUSTER_SECRET from your seed node. ({msg})"
-                        );
-                    }
-                    last_reason = msg;
-                }
             }
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(retry_ms)).await;
         }
-
-        if saw_unknown_total {
-            if self.total_layers == 0 {
-                bail!(
-                    "total layer count is unknown; pass --total-layers or start from a model that reports its layer count"
-                );
-            }
-            let pledged_mb = effective_ram_mb.saturating_add(effective_vram_mb);
-            if let Some(range) = self.net.registry().recommend_layer_slice(
-                self.total_layers,
-                self.config.layer_mem_mb,
-                pledged_mb,
-            ) {
-                info!(
-                    start = range.start,
-                    end = range.end,
-                    "bootstrap layer planner has unknown total_layers; using local auto-assignment"
-                );
-                return Ok(Some(ClaimedLayers {
-                    range,
-                    split_donor_peer: None,
-                    split_donor_retained: None,
-                }));
-            }
-        }
-        bail!("could not auto-assign layers: {last_reason}")
+        bail!(
+            "timed out after {}s waiting for coordinator layer assignment ({last_reason})",
+            wait_timeout.as_secs()
+        )
     }
+}
+
+/// Monotonic `(gateway_boot_id, plan_epoch)` fencing: resets `last_epoch` when
+/// `gateway_boot_id` changes and rejects stale `resp_epoch < *last_epoch`.
+pub fn accept_assignment_epoch(
+    last_boot_id: &mut Option<String>,
+    last_epoch: &mut u64,
+    resp_boot_id: &str,
+    resp_epoch: u64,
+) -> bool {
+    if last_boot_id.as_deref() != Some(resp_boot_id) {
+        *last_boot_id = Some(resp_boot_id.to_string());
+        *last_epoch = resp_epoch;
+        return true;
+    }
+    if resp_epoch < *last_epoch {
+        return false;
+    }
+    *last_epoch = resp_epoch;
+    true
 }
 
 struct ClaimedLayers {

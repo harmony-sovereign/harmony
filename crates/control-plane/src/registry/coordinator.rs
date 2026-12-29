@@ -1,0 +1,443 @@
+//! Coordinator state machine for join debouncing, `gateway_boot_id` /
+//! `plan_epoch` fencing, rebalance guarding, and worker-loss recovery.
+
+use super::cluster_planner::{
+    compute_cluster_plan, ClusterPlan, ClusterPlanOptions, PlannerPeerInput,
+};
+use protocol::{
+    AllocationRequest, AssignmentMode, ClusterAssignmentResponse, ClusterModelSpec,
+    GetClusterAssignmentRequest, LayerRange, PeerId, PeerLayerAssignment, PlannerState,
+    SpilloverPolicy,
+};
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+/// Default join debounce window (5 seconds).
+pub const DEFAULT_PLAN_DEBOUNCE_MS: u64 = 5000;
+
+fn generate_boot_id() -> String {
+    let mut bytes = [0u8; 16];
+    let _ = getrandom::getrandom(&mut bytes);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Snapshot of coordinator planner state for `/v1/swarm/status` and `/readyz`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoordinatorStatusSnapshot {
+    pub gateway_boot_id: String,
+    pub plan_epoch: u64,
+    pub planner_state: PlannerState,
+    pub layer_overlaps: Vec<protocol::LayerOverlap>,
+    pub layer_gaps: Vec<LayerRange>,
+    pub assignments: BTreeMap<PeerId, PeerLayerAssignment>,
+    pub hardware: BTreeMap<PeerId, protocol::WorkerHardwareTelemetry>,
+    pub rtt_ms: BTreeMap<PeerId, f32>,
+}
+
+/// Coordinator-side state machine managing cluster-wide layer assignments.
+pub struct ClusterPlanCoordinator {
+    pub gateway_boot_id: String,
+    pub model_spec: ClusterModelSpec,
+    pub options: ClusterPlanOptions,
+    pub expected_peers: Option<usize>,
+    pub plan_debounce_ms: u64,
+    pub rebalance_on_join: bool,
+    pub plan_epoch: u64,
+    pub planner_state: PlannerState,
+    peers: BTreeMap<PeerId, PlannerPeerInput>,
+    last_plan: Option<ClusterPlan>,
+    debounce_started_at: Option<Instant>,
+    debounce_deadline: Option<Instant>,
+    debounce_cap_deadline: Option<Instant>,
+}
+
+impl Default for ClusterPlanCoordinator {
+    fn default() -> Self {
+        Self::new(
+            ClusterModelSpec::default(),
+            ClusterPlanOptions::default(),
+            None,
+            DEFAULT_PLAN_DEBOUNCE_MS,
+            false,
+        )
+    }
+}
+
+impl ClusterPlanCoordinator {
+    pub fn new(
+        model_spec: ClusterModelSpec,
+        options: ClusterPlanOptions,
+        expected_peers: Option<usize>,
+        plan_debounce_ms: u64,
+        rebalance_on_join: bool,
+    ) -> Self {
+        Self {
+            gateway_boot_id: generate_boot_id(),
+            model_spec,
+            options,
+            expected_peers,
+            plan_debounce_ms,
+            rebalance_on_join,
+            plan_epoch: 0,
+            planner_state: PlannerState::Debouncing,
+            peers: BTreeMap::new(),
+            last_plan: None,
+            debounce_started_at: None,
+            debounce_deadline: None,
+            debounce_cap_deadline: None,
+        }
+    }
+
+    pub fn set_model_spec(&mut self, spec: ClusterModelSpec) {
+        self.model_spec = spec;
+    }
+
+    pub fn configure(
+        &mut self,
+        expected_peers: Option<usize>,
+        plan_debounce_ms: u64,
+        rebalance_on_join: bool,
+        allow_layer_overlap: bool,
+    ) {
+        self.expected_peers = expected_peers;
+        self.plan_debounce_ms = plan_debounce_ms;
+        self.rebalance_on_join = rebalance_on_join;
+        self.options.allow_layer_overlap = allow_layer_overlap;
+    }
+
+    pub fn snapshot(&self) -> CoordinatorStatusSnapshot {
+        let mut assignments = BTreeMap::new();
+        if let Some(plan) = &self.last_plan {
+            for a in &plan.assignments {
+                assignments.insert(a.peer_id.clone(), a.clone());
+            }
+        }
+        let hardware = self
+            .peers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.hardware.clone()))
+            .collect();
+        let rtt_ms = self
+            .peers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.link_rtt_ms))
+            .collect();
+        CoordinatorStatusSnapshot {
+            gateway_boot_id: self.gateway_boot_id.clone(),
+            plan_epoch: self.plan_epoch,
+            planner_state: self.planner_state,
+            layer_overlaps: self
+                .last_plan
+                .as_ref()
+                .map(|p| p.layer_overlaps.clone())
+                .unwrap_or_default(),
+            layer_gaps: self
+                .last_plan
+                .as_ref()
+                .map(|p| p.layer_gaps.clone())
+                .unwrap_or_default(),
+            assignments,
+            hardware,
+            rtt_ms,
+        }
+    }
+
+    /// Record/refresh hardware and RTT telemetry from `PeerRegister` or `PeerHeartbeat`.
+    pub fn upsert_peer_telemetry(
+        &mut self,
+        peer_id: &str,
+        host_ip: String,
+        allocation_request: AllocationRequest,
+        hardware: Option<protocol::WorkerHardwareTelemetry>,
+        link_rtt_ms: Option<f32>,
+    ) {
+        if let Some(existing) = self.peers.get_mut(peer_id) {
+            if !host_ip.is_empty() {
+                existing.host_ip = host_ip;
+            }
+            if let Some(hw) = hardware {
+                existing.hardware = hw;
+            }
+            if let Some(rtt) = link_rtt_ms {
+                existing.link_rtt_ms = rtt;
+            }
+        } else if let Some(hw) = hardware {
+            self.peers.insert(
+                peer_id.to_string(),
+                PlannerPeerInput {
+                    peer_id: peer_id.to_string(),
+                    host_ip,
+                    allocation_request,
+                    hardware: hw,
+                    link_rtt_ms: link_rtt_ms.unwrap_or(1.0),
+                },
+            );
+        }
+    }
+
+    /// Handle peer eviction/disconnect: mark degraded and recompute so standby workers can recover.
+    pub fn on_peer_removed(&mut self, peer_id: &str) {
+        let removed = self.peers.remove(peer_id);
+        if removed.is_none() {
+            return;
+        }
+        let had_active_layers = self.last_plan.as_ref().is_some_and(|plan| {
+            plan.assignments
+                .iter()
+                .any(|a| a.peer_id == peer_id && a.range.is_some())
+        });
+        if had_active_layers {
+            self.finalize_plan_now();
+            if self.planner_state == PlannerState::Converged && !self.peers.is_empty() {
+                // Re-converged onto standby peers.
+            } else {
+                self.planner_state = PlannerState::Degraded;
+            }
+        }
+    }
+
+    fn finalize_plan_now(&mut self) -> ClusterPlan {
+        let inputs: Vec<PlannerPeerInput> = self.peers.values().cloned().collect();
+        let plan = compute_cluster_plan(&self.model_spec, &inputs, &self.options);
+        self.plan_epoch = self.plan_epoch.saturating_add(1);
+        self.planner_state = plan.planner_state;
+        self.debounce_started_at = None;
+        self.debounce_deadline = None;
+        self.debounce_cap_deadline = None;
+        log_cluster_plan_table(
+            &self.gateway_boot_id,
+            self.plan_epoch,
+            &self.model_spec,
+            &inputs,
+            &plan,
+        );
+        self.last_plan = Some(plan.clone());
+        plan
+    }
+
+    /// Process a worker's `GetClusterAssignmentRequest` with debounce, rebalance guard,
+    /// and manual-first conflict checks.
+    pub fn handle_assignment_request(
+        &mut self,
+        req: GetClusterAssignmentRequest,
+        host_ip: String,
+        now: Instant,
+    ) -> ClusterAssignmentResponse {
+        if self.model_spec.total_layers == 0 {
+            if let Some(total) = req.total_layers_hint.filter(|&n| n > 0) {
+                self.model_spec = ClusterModelSpec {
+                    total_layers: total,
+                    tie_word_embeddings: false,
+                    embed_bytes: 0,
+                    head_bytes: 0,
+                    per_layer_pinned_bytes: vec![256 * 1024 * 1024; usize::from(total)],
+                    per_layer_expert_bytes: vec![0; usize::from(total)],
+                    kv_bytes_per_token_per_layer_fp16: 0,
+                    model_hash: req.model_hash.clone().unwrap_or_default(),
+                };
+            }
+        }
+        if self.model_spec.total_layers == 0 {
+            return ClusterAssignmentResponse {
+                gateway_boot_id: self.gateway_boot_id.clone(),
+                plan_epoch: self.plan_epoch,
+                planner_state: self.planner_state,
+                total_layers: 0,
+                model_hash: self.model_spec.model_hash.clone(),
+                assignment: None,
+                reason: "coordinator model total_layers not yet known".into(),
+                retry_after_ms: 500,
+                layer_overlaps: Vec::new(),
+            };
+        }
+
+        if let AllocationRequest::Manual { start, end } = req.allocation_request {
+            if start >= end || end > self.model_spec.total_layers {
+                return ClusterAssignmentResponse {
+                    gateway_boot_id: self.gateway_boot_id.clone(),
+                    plan_epoch: self.plan_epoch,
+                    planner_state: self.planner_state,
+                    total_layers: self.model_spec.total_layers,
+                    model_hash: self.model_spec.model_hash.clone(),
+                    assignment: None,
+                    reason: format!(
+                        "manual layer range [{start}, {end}) out of bounds for {}-layer model",
+                        self.model_spec.total_layers
+                    ),
+                    retry_after_ms: 0,
+                    layer_overlaps: Vec::new(),
+                };
+            }
+        }
+
+        let is_new_peer = !self.peers.contains_key(&req.peer_id);
+        let peer_id = req.peer_id.clone();
+
+        if is_new_peer
+            && self.planner_state == PlannerState::Converged
+            && !self.rebalance_on_join
+            && req.allocation_request == AllocationRequest::Auto
+        {
+            self.peers.insert(
+                peer_id.clone(),
+                PlannerPeerInput {
+                    peer_id: peer_id.clone(),
+                    host_ip,
+                    allocation_request: req.allocation_request,
+                    hardware: req.hardware,
+                    link_rtt_ms: req.link_rtt_ms.unwrap_or(1.0),
+                },
+            );
+            return ClusterAssignmentResponse {
+                gateway_boot_id: self.gateway_boot_id.clone(),
+                plan_epoch: self.plan_epoch,
+                planner_state: self.planner_state,
+                total_layers: self.model_spec.total_layers,
+                model_hash: self.model_spec.model_hash.clone(),
+                assignment: Some(PeerLayerAssignment {
+                    peer_id,
+                    mode: AssignmentMode::Standby,
+                    range: None,
+                    recommended_spillover: SpilloverPolicy::GpuPreferred,
+                    recommended_ram_offload_mb: 0,
+                    standby_reason: Some(
+                        "cluster already converged (rebalance-on-join=false)".into(),
+                    ),
+                }),
+                reason: "converged (standby)".into(),
+                retry_after_ms: 0,
+                layer_overlaps: Vec::new(),
+            };
+        }
+
+        self.peers.insert(
+            peer_id.clone(),
+            PlannerPeerInput {
+                peer_id: peer_id.clone(),
+                host_ip,
+                allocation_request: req.allocation_request,
+                hardware: req.hardware,
+                link_rtt_ms: req.link_rtt_ms.unwrap_or(1.0),
+            },
+        );
+        let is_manual = matches!(req.allocation_request, AllocationRequest::Manual { .. });
+        let debounce = Duration::from_millis(self.plan_debounce_ms);
+        if !is_manual && is_new_peer && self.planner_state != PlannerState::Converged {
+            let started = *self.debounce_started_at.get_or_insert(now);
+            let cap = started + debounce.saturating_mul(3);
+            self.debounce_cap_deadline = Some(cap);
+            self.debounce_deadline = Some((now + debounce).min(cap));
+        }
+
+        let should_finalize = is_manual
+            || self.expected_peers.is_some_and(|n| self.peers.len() >= n)
+            || self.plan_debounce_ms == 0
+            || self.debounce_deadline.is_some_and(|d| now >= d)
+            || self.debounce_cap_deadline.is_some_and(|c| now >= c);
+
+        if !should_finalize {
+            self.planner_state = PlannerState::Debouncing;
+            let retry_ms = self
+                .debounce_deadline
+                .map(|d| d.saturating_duration_since(now).as_millis() as u64)
+                .unwrap_or(250)
+                .clamp(50, 500);
+            return ClusterAssignmentResponse {
+                gateway_boot_id: self.gateway_boot_id.clone(),
+                plan_epoch: self.plan_epoch,
+                planner_state: PlannerState::Debouncing,
+                total_layers: self.model_spec.total_layers,
+                model_hash: self.model_spec.model_hash.clone(),
+                assignment: None,
+                reason: format!("debouncing peer joins ({} peer(s) registered)", self.peers.len()),
+                retry_after_ms: retry_ms,
+                layer_overlaps: Vec::new(),
+            };
+        }
+
+        let plan = if self.last_plan.is_some()
+            && self.planner_state == PlannerState::Converged
+            && !is_new_peer
+            && !self.rebalance_on_join
+        {
+            self.last_plan
+                .clone()
+                .unwrap_or_else(|| self.finalize_plan_now())
+        } else {
+            self.finalize_plan_now()
+        };
+
+        let assignment = plan
+            .assignments
+            .iter()
+            .find(|a| a.peer_id == peer_id)
+            .cloned();
+        let reason = plan
+            .rejected_peers
+            .iter()
+            .find(|(id, _)| id == &peer_id)
+            .map(|(_, r)| r.clone())
+            .unwrap_or_else(|| self.planner_state.as_str().to_string());
+
+        ClusterAssignmentResponse {
+            gateway_boot_id: self.gateway_boot_id.clone(),
+            plan_epoch: self.plan_epoch,
+            planner_state: plan.planner_state,
+            total_layers: self.model_spec.total_layers,
+            model_hash: self.model_spec.model_hash.clone(),
+            assignment,
+            reason,
+            retry_after_ms: 0,
+            layer_overlaps: plan.layer_overlaps,
+        }
+    }
+}
+
+fn log_cluster_plan_table(
+    boot_id: &str,
+    epoch: u64,
+    model: &ClusterModelSpec,
+    inputs: &[PlannerPeerInput],
+    plan: &ClusterPlan,
+) {
+    let mut rows = Vec::new();
+    for a in &plan.assignments {
+        let input = inputs.iter().find(|i| i.peer_id == a.peer_id);
+        let short_id = &a.peer_id[..a.peer_id.len().min(8)];
+        let ip = input.map(|i| i.host_ip.as_str()).unwrap_or("unknown");
+        let backend = input.map(|i| i.hardware.backend.as_str()).unwrap_or("?");
+        let vram = input.map(|i| i.hardware.vram_usable_mb).unwrap_or(0);
+        let ram = input.map(|i| i.hardware.ram_usable_mb).unwrap_or(0);
+        let span = match a.range {
+            Some(r) => format!("[{},{}) ({}..={})", r.start, r.end, r.start, r.end - 1),
+            None => "-".to_string(),
+        };
+        let reason = a.standby_reason.as_deref().unwrap_or("-");
+        rows.push(format!(
+            "  {short_id:<8} | {ip:<15} | {backend:<4} | vram={vram:>5}MB ram={ram:>5}MB | {:<7} | {span:<18} | {} (offload={}MB) | {reason}",
+            a.mode.as_str(),
+            a.recommended_spillover.as_str(),
+            a.recommended_ram_offload_mb,
+        ));
+    }
+    tracing::info!(
+        boot_id = %&boot_id[..boot_id.len().min(8)],
+        plan_epoch = epoch,
+        planner_state = %plan.planner_state.as_str(),
+        total_layers = model.total_layers,
+        overlaps = plan.layer_overlaps.len(),
+        gaps = plan.layer_gaps.len(),
+        "Cluster Plan Table:\n{}",
+        rows.join("\n")
+    );
+}
+
+#[cfg(test)]
+#[path = "coordinator_tests.rs"]
+mod tests;

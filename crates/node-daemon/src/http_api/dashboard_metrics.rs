@@ -31,7 +31,10 @@ pub(super) async fn healthz() -> Response {
 }
 
 pub(super) async fn readyz(State(state): State<HttpApiState>) -> Response {
-    let ready = if state.local_handler.is_some() {
+    let coord_snap = state.net.registry().coordinator_snapshot();
+    let ready = if coord_snap.planner_state == protocol::PlannerState::Conflict {
+        false
+    } else if state.local_handler.is_some() {
         true
     } else {
         let peers = state.net.registry().registered();
@@ -273,6 +276,7 @@ pub(super) async fn status(
     }
 
     let reg = state.net.registry();
+    let coord_snap = reg.coordinator_snapshot();
     let peers = reg.registered();
     let infos: Vec<PeerInfo> = reg.infos().into_iter().filter(|i| !i.provisional).collect();
     let known_peers = peers.len();
@@ -379,6 +383,34 @@ pub(super) async fn status(
             if let Some(obj) = entry.as_object_mut() {
                 obj.insert("build_sha".to_string(), json!(p.build_sha));
                 obj.insert("compiled_backends".to_string(), json!(p.compiled_backends));
+                let assign = coord_snap.assignments.get(&p.peer_id);
+                let hw = coord_snap.hardware.get(&p.peer_id);
+                let link_rtt = coord_snap.rtt_ms.get(&p.peer_id).copied();
+                obj.insert(
+                    "assignment_mode".to_string(),
+                    json!(assign.map(|a| a.mode.as_str())),
+                );
+                obj.insert(
+                    "assigned_range".to_string(),
+                    json!(assign
+                        .and_then(|a| a.range)
+                        .map(|r| json!({"start": r.start, "end": r.end}))),
+                );
+                obj.insert("gpu_name".to_string(), json!(hw.and_then(|h| h.gpu_name.clone())));
+                obj.insert("gpu_ordinal".to_string(), json!(hw.and_then(|h| h.gpu_ordinal)));
+                obj.insert(
+                    "recommended_spillover".to_string(),
+                    json!(assign.map(|a| a.recommended_spillover.as_str())),
+                );
+                obj.insert(
+                    "recommended_ram_offload_mb".to_string(),
+                    json!(assign.map(|a| a.recommended_ram_offload_mb)),
+                );
+                obj.insert(
+                    "standby_reason".to_string(),
+                    json!(assign.and_then(|a| a.standby_reason.clone())),
+                );
+                obj.insert("link_rtt_ms".to_string(), json!(link_rtt.or_else(|| info.rtt_ms.map(|v| v as f32))));
             }
             entry
         })
@@ -586,6 +618,16 @@ pub(super) async fn status(
         "local_model": local_model,
         "peers": peer_details,
     });
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("gateway_boot_id".to_string(), json!(coord_snap.gateway_boot_id));
+        obj.insert("plan_epoch".to_string(), json!(coord_snap.plan_epoch));
+        obj.insert(
+            "planner_state".to_string(),
+            json!(coord_snap.planner_state.as_str()),
+        );
+        obj.insert("layer_overlaps".to_string(), json!(coord_snap.layer_overlaps));
+        obj.insert("layer_gaps".to_string(), json!(coord_snap.layer_gaps));
+    }
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("build_sha".to_string(), json!(crate::cli::HARMONY_GIT_SHA));
         obj.insert(

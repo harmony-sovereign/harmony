@@ -46,6 +46,9 @@ fn test_auto_layers_absorbs_small_tail_for_full_28_layer_coverage_when_budget_fi
             kv_prefix_bloom: Vec::new(),
             kv_block_tokens: 0,
             admission: None,
+            allocation_request: protocol::AllocationRequest::Auto,
+            hardware: None,
+            link_rtt_ms: None,
         },
     )
     .unwrap();
@@ -116,6 +119,9 @@ fn test_auto_layers_does_not_extend_tail_when_memory_budget_exceeded() {
             kv_prefix_bloom: Vec::new(),
             kv_block_tokens: 0,
             admission: None,
+            allocation_request: protocol::AllocationRequest::Auto,
+            hardware: None,
+            link_rtt_ms: None,
         },
     )
     .unwrap();
@@ -555,4 +561,21 @@ async fn dns_seed_only_worker_resolves_dns_seed_and_reregisters_without_no_boots
 
     worker.shutdown().await;
     gw.shutdown().await;
+}
+
+#[test]
+fn test_accept_assignment_epoch_fencing_and_boot_id_reset() {
+    let mut boot_id = None;
+    let mut epoch = 0u64;
+
+    assert!(accept_assignment_epoch(&mut boot_id, &mut epoch, "boot-a", 1));
+    assert_eq!(epoch, 1);
+    assert!(accept_assignment_epoch(&mut boot_id, &mut epoch, "boot-a", 2));
+    assert_eq!(epoch, 2);
+    assert!(!accept_assignment_epoch(&mut boot_id, &mut epoch, "boot-a", 1));
+    assert_eq!(epoch, 2);
+    assert!(accept_assignment_epoch(&mut boot_id, &mut epoch, "boot-a", 2));
+    assert!(accept_assignment_epoch(&mut boot_id, &mut epoch, "boot-b", 1));
+    assert_eq!(boot_id.as_deref(), Some("boot-b"));
+    assert_eq!(epoch, 1);
 }

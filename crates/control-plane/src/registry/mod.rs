@@ -7,6 +7,8 @@
 //! over its authenticated connection) are routable; gossip is never inserted
 //! directly.
 
+pub mod cluster_planner;
+pub mod coordinator;
 mod planner;
 pub mod rebalance;
 pub mod reputation;
@@ -25,11 +27,12 @@ pub use rebalance::{
 pub use reputation::PeerReputation;
 
 use crate::router::PipelineRouter;
+use coordinator::{ClusterPlanCoordinator, CoordinatorStatusSnapshot};
 use planner::recommend_from_capabilities;
 use protocol::{
-    ClaimLayersResponse, ExecutionMode, LayerRange, LoadMetrics, NodeRole, PeerCapability,
-    PeerHeartbeat, PeerId, PeerRecord, PeerRegister, PublishCentroids, SpilloverPolicy,
-    KV_COMPASS_BLOOM_WORDS,
+    ClaimLayersResponse, ClusterAssignmentResponse, ClusterModelSpec, ExecutionMode,
+    GetClusterAssignmentRequest, LayerRange, LoadMetrics, NodeRole, PeerCapability, PeerHeartbeat,
+    PeerId, PeerRecord, PeerRegister, PublishCentroids, SpilloverPolicy, KV_COMPASS_BLOOM_WORDS,
 };
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -182,6 +185,8 @@ pub struct PeerRegistry {
     allowed_peers: Arc<RwLock<Option<HashSet<PeerId>>>>,
     /// Explicitly revoked peer ids rejected across TLS handshakes and routing.
     revoked_peers: Arc<RwLock<HashSet<PeerId>>>,
+    /// Coordinator-owned global cluster assignment state machine.
+    coordinator: Mutex<ClusterPlanCoordinator>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -201,7 +206,39 @@ impl PeerRegistry {
             quarantined: Mutex::new(HashSet::new()),
             allowed_peers: Arc::new(RwLock::new(None)),
             revoked_peers: Arc::new(RwLock::new(HashSet::new())),
+            coordinator: Mutex::new(ClusterPlanCoordinator::default()),
         }
+    }
+
+    pub fn set_coordinator_model_spec(&self, spec: ClusterModelSpec) {
+        lock(&self.coordinator).set_model_spec(spec);
+    }
+
+    pub fn configure_coordinator(
+        &self,
+        expected_peers: Option<usize>,
+        plan_debounce_ms: u64,
+        rebalance_on_join: bool,
+        allow_layer_overlap: bool,
+    ) {
+        lock(&self.coordinator).configure(
+            expected_peers,
+            plan_debounce_ms,
+            rebalance_on_join,
+            allow_layer_overlap,
+        );
+    }
+
+    pub fn handle_cluster_assignment(
+        &self,
+        req: GetClusterAssignmentRequest,
+        host_ip: String,
+    ) -> ClusterAssignmentResponse {
+        lock(&self.coordinator).handle_assignment_request(req, host_ip, Instant::now())
+    }
+
+    pub fn coordinator_snapshot(&self) -> CoordinatorStatusSnapshot {
+        lock(&self.coordinator).snapshot()
     }
 
     /// Record latest gateway-observed `(stored_bytes, fp16_equiv_bytes)` from forward responses.
@@ -1145,6 +1182,13 @@ impl PeerRegistry {
             .collect();
         for id in &stale {
             peers.remove(id);
+        }
+        drop(peers);
+        if !stale.is_empty() {
+            let mut coord = lock(&self.coordinator);
+            for id in &stale {
+                coord.on_peer_removed(id);
+            }
         }
         stale
     }

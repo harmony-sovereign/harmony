@@ -147,6 +147,9 @@ async fn kv_compass_optimize_target_prefers_cached_stage_zero_replica() {
                 knowledge: None,
                 kv_prefix_bloom: Vec::new(),
                 kv_block_tokens: 0,
+                allocation_request: protocol::AllocationRequest::Auto,
+                hardware: None,
+                link_rtt_ms: None,
             },
         )
         .unwrap();
@@ -166,6 +169,9 @@ async fn kv_compass_optimize_target_prefers_cached_stage_zero_replica() {
                 knowledge: None,
                 kv_prefix_bloom: bloom,
                 kv_block_tokens: 16,
+                allocation_request: protocol::AllocationRequest::Auto,
+                hardware: None,
+                link_rtt_ms: None,
             },
         )
         .unwrap();
@@ -603,6 +609,9 @@ async fn prefill_failure_with_zero_committed_tokens_allocates_fresh_session_with
                 knowledge: None,
                 kv_prefix_bloom: Vec::new(),
                 kv_block_tokens: 0,
+                allocation_request: protocol::AllocationRequest::Auto,
+                hardware: None,
+                link_rtt_ms: None,
             },
         )
         .unwrap();
@@ -751,6 +760,9 @@ async fn generation_report_separates_per_stage_compute_ms_from_network_rtt_ms_an
                 knowledge: None,
                 kv_prefix_bloom: Vec::new(),
                 kv_block_tokens: 16,
+                allocation_request: protocol::AllocationRequest::Auto,
+                hardware: None,
+                link_rtt_ms: None,
             },
         )
         .unwrap();

@@ -152,6 +152,9 @@ pub struct Orchestrator {
     cluster_secret_auto_generated: bool,
     initial_credentials_reveal: bool,
     http_tls_enabled: bool,
+    last_gateway_boot_id: Option<String>,
+    last_plan_epoch: u64,
+    loaded_range: Option<LayerRange>,
 }
 
 fn validate(config: &Config) -> Result<()> {
@@ -753,6 +756,32 @@ impl Orchestrator {
                 spillover_policy: config.spillover_policy,
                 force_stages: config.force_pipeline_stages,
             });
+        net.registry().configure_coordinator(
+            config.expected_peers,
+            config.plan_debounce_ms,
+            config.rebalance_on_join,
+            config.allow_layer_overlap,
+        );
+        if total_layers > 0 {
+            let model_spec = compute_plane::sizing::ModelMemorySpec::uniform_fallback(
+                total_layers,
+                layer_mem_mb.unwrap_or(config.layer_mem_mb),
+            );
+            let model_hash = config
+                .hf_model
+                .clone()
+                .or_else(|| {
+                    config
+                        .candle_model
+                        .as_deref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| "swarm-auto".to_string());
+            net.registry()
+                .set_coordinator_model_spec(model_spec.to_cluster_spec(model_hash));
+        }
 
         let cluster_secret_auto_generated = config.cluster_secret_auto_generated;
         let initial_credentials_reveal = config.initial_credentials_reveal;
@@ -782,6 +811,9 @@ impl Orchestrator {
             cluster_secret_auto_generated,
             initial_credentials_reveal,
             http_tls_enabled,
+            last_gateway_boot_id: None,
+            last_plan_epoch: 0,
+            loaded_range: None,
         };
         if let Some(path) = node.config.audit_log_path.clone() {
             let (tx, rx) = mpsc::unbounded_channel();

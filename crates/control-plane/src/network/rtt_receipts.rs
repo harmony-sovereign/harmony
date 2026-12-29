@@ -350,6 +350,8 @@ impl ControlPlaneNetwork {
                     load: register.load.clone(),
                     kv_prefix_bloom: register.kv_prefix_bloom.clone(),
                     kv_block_tokens: register.kv_block_tokens,
+                    hardware: register.hardware.clone(),
+                    link_rtt_ms: register.link_rtt_ms,
                 };
                 let _ = net.registry.heartbeat(net.local_peer_id(), local);
             }
@@ -362,6 +364,8 @@ impl ControlPlaneNetwork {
                     load: register.load.clone(),
                     kv_prefix_bloom: register.kv_prefix_bloom.clone(),
                     kv_block_tokens: register.kv_block_tokens,
+                    hardware: register.hardware.clone(),
+                    link_rtt_ms: net.transport.peer_link_stats().get(&peer).map(|s| s.rtt_ms as f32),
                 });
                 round.spawn(async move {
                     let bootstrap_addr = lock(&net.bootstrap_addrs).get(&peer).copied();

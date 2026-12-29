@@ -1138,6 +1138,8 @@ async fn control_handler_reject_if_unadmitted_fails_closed_when_network_unset() 
                 load: LoadMetrics::default(),
                 kv_prefix_bloom: Vec::new(),
                 kv_block_tokens: 0,
+                hardware: None,
+                link_rtt_ms: None,
             }),
         )
         .await;
@@ -1185,6 +1187,9 @@ async fn control_handler_reject_if_unadmitted_fails_closed_when_network_unset() 
                 knowledge: None,
                 kv_prefix_bloom: Vec::new(),
                 kv_block_tokens: 0,
+                allocation_request: protocol::AllocationRequest::Auto,
+                hardware: None,
+                link_rtt_ms: None,
             }),
         )
         .await;
