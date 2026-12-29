@@ -156,6 +156,15 @@ pub(super) struct Inner {
     pub(super) offload_max_staging_bytes: Option<usize>,
     pub(super) offload_cost_profile: OffloadCostProfile,
     pub(super) offload_scheduler: PhaseAwareOffloadScheduler,
+    pub(super) moe_split_mode: protocol::moe::MoeSplitMode,
+    pub(super) moe_cpu_repack: protocol::moe::CpuRepackMode,
+    pub(super) moe_expert_replicas: u16,
+    pub(super) moe_activation_decay: f64,
+    pub(super) moe_max_migration_bytes: u64,
+    pub(super) moe_ext: Option<super::moe_ext::MoeCandleExtension>,
+    pub(super) moe_plan: Option<crate::moe::RoleAwareMoePlan>,
+    pub(super) moe_splitter: Option<crate::moe::RooflineExpertSplitter>,
+    pub(super) moe_geometries: Vec<protocol::moe::MoeLayerGeometry>,
 }
 impl Inner {
     pub(super) fn new(
@@ -212,6 +221,15 @@ impl Inner {
                 OffloadCostProfile::default(),
                 OffloadMode::Auto,
             ),
+            moe_split_mode: protocol::moe::MoeSplitMode::Auto,
+            moe_cpu_repack: protocol::moe::CpuRepackMode::Auto,
+            moe_expert_replicas: 2,
+            moe_activation_decay: crate::moe::DEFAULT_ACTIVATION_DECAY,
+            moe_max_migration_bytes: 512 * 1024 * 1024,
+            moe_ext: None,
+            moe_plan: None,
+            moe_splitter: None,
+            moe_geometries: Vec::new(),
         }
     }
 
@@ -539,6 +557,53 @@ impl Inner {
         self.offload_plan = offload_plan;
         self.offload_pool = offload_pool;
         self.ram_staged_indices = ram_staged_indices;
+
+        let has_moe_layer = self.cfg.is_moe()
+            && (start..end).any(|idx| self.cfg.is_moe_layer(idx as usize));
+        if has_moe_layer {
+            let storage_mode = self
+                .source
+                .gguf_storage_mode()
+                .unwrap_or(crate::path_safety::GgufStorageMode::PureSafeReader);
+            let host_ram_cap = if self.max_ram_offload_bytes > 0 {
+                self.max_ram_offload_bytes
+            } else {
+                512 * 1024 * 1024
+            };
+            self.moe_ext = super::moe_ext::MoeCandleExtension::try_new(
+                &self.cfg,
+                &profile,
+                self.moe_cpu_repack,
+                storage_mode,
+                host_ram_cap,
+                self.moe_activation_decay,
+            )
+            .map_err(|e| engine_err(e.to_string()))?;
+            self.moe_splitter = Some(crate::moe::RooflineExpertSplitter::new(
+                self.offload_cost_profile,
+                self.offload_mode,
+            ));
+            self.moe_geometries = profile.moe_layers.clone();
+            self.moe_plan = derived_usable_vram.and_then(|usable_vram| {
+                crate::moe::compute_role_aware_moe_plan(
+                    &profile,
+                    range,
+                    self.moe_split_mode,
+                    usable_vram,
+                    self.max_ram_offload_bytes,
+                    kv_window,
+                    self.safety_margin_bytes,
+                    self.offload_ring_slots,
+                    self.moe_expert_replicas,
+                )
+                .ok()
+            });
+        } else {
+            self.moe_ext = None;
+            self.moe_plan = None;
+            self.moe_splitter = None;
+            self.moe_geometries.clear();
+        }
         // The old slice's caches mean nothing for the new layers.
         self.sessions.clear();
         self.spilled_sessions.clear();
@@ -853,6 +918,13 @@ impl Inner {
         let mut kv_pool = self.kv_pool.take();
         let mut scratch_k = std::mem::take(&mut self.scratch_k);
         let mut scratch_v = std::mem::take(&mut self.scratch_v);
+        let mut moe_ext = self.moe_ext.take();
+        let mut moe_splitter = self.moe_splitter.take();
+        let moe_plan = self.moe_plan.as_ref();
+        let moe_geometries = &self.moe_geometries;
+        let moe_phase = InferencePhase::classify(t, offset > 0 && t > 1);
+        let offload_tel_snap = self.offload_telemetry;
+        let source_ref = self.source.as_ref();
 
         let mut run_one_layer =
             |local_idx: usize,
@@ -924,8 +996,91 @@ impl Inner {
                     None => None,
                 };
                 let lora_ctx = adapter_id.map(|aid| (&self.lora_registry, aid, global_layer_idx));
-                let (y, k_all, v_all, k_nobias_new, v_nobias_new) =
-                    layer.forward(cfg, rope_t, x, offset, prev_dense.as_ref(), lora_ctx)?;
+                let (y, k_all, v_all, k_nobias_new, v_nobias_new) = if cfg
+                    .is_moe_layer(global_layer_idx as usize)
+                {
+                    let (Some(ext), Some(splitter)) = (moe_ext.as_mut(), moe_splitter.as_mut())
+                    else {
+                        return Err(engine_err(format!(
+                            "MoE layer {global_layer_idx} missing MoeCandleExtension"
+                        )));
+                    };
+                    let geometry = moe_geometries
+                        .iter()
+                        .find(|g| g.layer_idx == global_layer_idx)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            let expert_inter =
+                                cfg.moe_intermediate_size.unwrap_or(cfg.intermediate_size);
+                            let single_expert_bytes = (3usize
+                                .saturating_mul(cfg.hidden_size)
+                                .saturating_mul(expert_inter)
+                                .saturating_mul(4))
+                            .max(1) as u64;
+                            protocol::moe::MoeLayerGeometry {
+                                layer_idx: global_layer_idx,
+                                num_experts: cfg.num_experts,
+                                top_k: cfg.num_experts_per_tok,
+                                num_shared_experts: cfg.num_shared_experts,
+                                expert_intermediate_size: expert_inter,
+                                hot_trunk_bytes: 0,
+                                router_gate_bytes: 0,
+                                shared_expert_bytes: 0,
+                                single_expert_bytes,
+                                routed_experts_total_bytes: single_expert_bytes
+                                    .saturating_mul(u64::from(cfg.num_experts)),
+                                packed_3d_experts: false,
+                            }
+                        });
+                    let layer_split = moe_plan
+                        .and_then(|p| {
+                            p.per_layer_splits
+                                .iter()
+                                .find(|s| s.layer_idx == global_layer_idx)
+                                .cloned()
+                        })
+                        .unwrap_or_else(|| {
+                            if layer_dev.is_cuda() {
+                                crate::moe::LayerExpertSplit {
+                                    layer_idx: global_layer_idx,
+                                    hot_trunk_on_gpu: true,
+                                    gpu_resident_experts: 0..cfg.num_experts,
+                                    cpu_ram_experts: 0..0,
+                                    vram_bytes: geometry.routed_experts_total_bytes,
+                                    ram_bytes: 0,
+                                }
+                            } else {
+                                crate::moe::LayerExpertSplit {
+                                    layer_idx: global_layer_idx,
+                                    hot_trunk_on_gpu: false,
+                                    gpu_resident_experts: 0..0,
+                                    cpu_ram_experts: 0..cfg.num_experts,
+                                    vram_bytes: 0,
+                                    ram_bytes: geometry.routed_experts_total_bytes,
+                                }
+                            }
+                        });
+                    let mut moe_ctx = super::model::MoeForwardCtx {
+                        source: source_ref,
+                        ext,
+                        splitter,
+                        geometry,
+                        layer_split,
+                        offload_tel: &offload_tel_snap,
+                        phase: moe_phase,
+                    };
+                    layer.forward(
+                        cfg,
+                        rope_t,
+                        x,
+                        offset,
+                        prev_dense.as_ref(),
+                        lora_ctx,
+                        Some(&mut moe_ctx),
+                    )?
+                } else {
+                    layer.forward(cfg, rope_t, x, offset, prev_dense.as_ref(), lora_ctx, None)?
+                };
                 *x = y;
 
                 if use_pool_kv {
@@ -1139,6 +1294,8 @@ impl Inner {
         self.kv_pool = kv_pool;
         self.scratch_k = scratch_k;
         self.scratch_v = scratch_v;
+        self.moe_ext = moe_ext;
+        self.moe_splitter = moe_splitter;
         loop_res?;
 
         let output = match &slice.head {

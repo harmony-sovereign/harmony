@@ -268,6 +268,16 @@ impl Orchestrator {
                                 .with_ram_offload_bytes(ram_offload_bytes)
                                 .with_offload_mode(config_clone.offload_mode)
                                 .with_offload_ring_slots(config_clone.offload_ring_slots)
+                                .with_moe_split_mode(config_clone.moe.split_mode)
+                                .with_moe_cpu_repack(config_clone.moe.cpu_repack)
+                                .with_moe_expert_replicas(config_clone.moe.expert_replicas)
+                                .with_moe_activation_decay(config_clone.moe.activation_decay)
+                                .with_moe_max_migration_bytes(
+                                    config_clone
+                                        .moe
+                                        .max_migration_bytes()
+                                        .unwrap_or(512 * 1024 * 1024),
+                                )
                                 .with_early_exit_enabled(early_exit_enabled)
                                 .with_wire_dtype(wire_dtype)
                                 .with_tokenizer(tok_ref.as_ref());
@@ -360,6 +370,16 @@ impl Orchestrator {
                                     .with_ram_offload_bytes(ram_offload_bytes)
                                     .with_offload_mode(config_clone.offload_mode)
                                     .with_offload_ring_slots(config_clone.offload_ring_slots)
+                                    .with_moe_split_mode(config_clone.moe.split_mode)
+                                    .with_moe_cpu_repack(config_clone.moe.cpu_repack)
+                                    .with_moe_expert_replicas(config_clone.moe.expert_replicas)
+                                    .with_moe_activation_decay(config_clone.moe.activation_decay)
+                                    .with_moe_max_migration_bytes(
+                                        config_clone
+                                            .moe
+                                            .max_migration_bytes()
+                                            .unwrap_or(512 * 1024 * 1024),
+                                    )
                                     .with_early_exit_enabled(early_exit_enabled)
                                     .with_wire_dtype(wire_dtype)
                                     .with_tokenizer(tok_ref.as_ref());

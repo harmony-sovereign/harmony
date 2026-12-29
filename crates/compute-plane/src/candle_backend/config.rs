@@ -51,6 +51,12 @@ pub struct CandleConfig {
     pub moe_intermediate_size: Option<usize>,
     /// Number of always-active shared experts per MoE layer (`0` when absent).
     pub num_shared_experts: u16,
+    /// Normalize top-k router probabilities so they sum to 1.0 (`true` by default for `qwen3_moe`).
+    pub norm_topk_prob: bool,
+    /// Layer indices that use dense MLP instead of MoE.
+    pub mlp_only_layers: Vec<u16>,
+    /// Optional sparse MoE step (e.g. `1` = every layer, `2` = every 2nd layer).
+    pub decoder_sparse_step: Option<u16>,
     /// Optional RoPE scaling policy (`linear`, `llama3`, `yarn`).
     rope_scaling: Option<RopeScaling>,
 }
@@ -59,6 +65,21 @@ impl CandleConfig {
     /// Returns `true` iff this model configuration declares MoE routed experts.
     pub fn is_moe(&self) -> bool {
         self.num_experts > 0
+    }
+
+    /// Returns `true` iff decoder layer `layer_idx` uses routed MoE experts.
+    pub fn is_moe_layer(&self, layer_idx: usize) -> bool {
+        if !self.is_moe() {
+            return false;
+        }
+        if u16::try_from(layer_idx).is_ok_and(|idx| self.mlp_only_layers.contains(&idx)) {
+            return false;
+        }
+        match self.decoder_sparse_step {
+            Some(0) => false,
+            Some(step) => (layer_idx + 1).is_multiple_of(step as usize),
+            None => true,
+        }
     }
 
     /// A deterministic miniature model: real dimensions, tiny sizes. The
@@ -81,6 +102,9 @@ impl CandleConfig {
             num_experts_per_tok: 0,
             moe_intermediate_size: None,
             num_shared_experts: 0,
+            norm_topk_prob: false,
+            mlp_only_layers: Vec::new(),
+            decoder_sparse_step: None,
             rope_scaling: None,
         }
     }
@@ -104,6 +128,14 @@ impl CandleConfig {
         }
         if !self.rope_theta.is_finite() || self.rope_theta <= 0.0 {
             return bad("rope_theta must be positive");
+        }
+        if self.is_moe() {
+            if self.num_experts_per_tok == 0 || self.num_experts_per_tok > self.num_experts {
+                return bad("num_experts_per_tok must be in 1..=num_experts for MoE models");
+            }
+            if self.moe_intermediate_size == Some(0) {
+                return bad("moe_intermediate_size must be positive for MoE models");
+            }
         }
         let _ = self.checked_layer_params()?;
         if let Some(scaling) = &self.rope_scaling {
@@ -262,10 +294,38 @@ impl CandleConfig {
         let n_layers = u16::try_from(uint("num_hidden_layers")?)
             .map_err(|_| CandleError::Config("num_hidden_layers does not fit in u16".into()))?;
         let rope_scaling = Self::parse_hf_rope_scaling(&v)?;
+        let moe_intermediate_size = v["moe_intermediate_size"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok());
+        let intermediate_size = match v["intermediate_size"].as_u64() {
+            Some(n) => n as usize,
+            None if model_type == "qwen3_moe" => moe_intermediate_size.ok_or_else(|| {
+                CandleError::Config(
+                    "config.json lacks integer 'intermediate_size' or 'moe_intermediate_size'"
+                        .into(),
+                )
+            })?,
+            None => {
+                return Err(CandleError::Config(
+                    "config.json lacks integer 'intermediate_size'".into(),
+                ))
+            }
+        };
+        let mlp_only_layers = v["mlp_only_layers"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_u64().and_then(|n| u16::try_from(n).ok()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let decoder_sparse_step = v["decoder_sparse_step"]
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok());
         let cfg = Self {
             vocab_size: uint("vocab_size")?,
             hidden_size,
-            intermediate_size: uint("intermediate_size")?,
+            intermediate_size,
             n_layers,
             n_heads,
             n_kv_heads: v["num_key_value_heads"]
@@ -279,7 +339,7 @@ impl CandleConfig {
             max_positions: v["max_position_embeddings"].as_u64().unwrap_or(4096) as usize,
             attn_bias: v["attention_bias"]
                 .as_bool()
-                .unwrap_or(matches!(model_type, "qwen2" | "qwen2_moe" | "qwen3_moe")),
+                .unwrap_or(matches!(model_type, "qwen2" | "qwen2_moe")),
             rope_interleaved: false,
             num_experts: v["num_local_experts"]
                 .as_u64()
@@ -291,15 +351,26 @@ impl CandleConfig {
                 .as_u64()
                 .and_then(|n| u16::try_from(n).ok())
                 .unwrap_or(0),
-            moe_intermediate_size: v["moe_intermediate_size"]
-                .as_u64()
-                .and_then(|n| usize::try_from(n).ok()),
+            moe_intermediate_size,
             num_shared_experts: v["n_shared_experts"]
                 .as_u64()
                 .and_then(|n| u16::try_from(n).ok())
                 .unwrap_or(0),
+            norm_topk_prob: v["norm_topk_prob"]
+                .as_bool()
+                .unwrap_or(model_type == "qwen3_moe"),
+            mlp_only_layers,
+            decoder_sparse_step,
             rope_scaling,
         };
+        if model_type == "qwen3_moe"
+            && (!cfg.is_moe() || cfg.moe_intermediate_size.is_none_or(|s| s == 0))
+        {
+            return Err(CandleError::Config(
+                "qwen3_moe config.json requires positive num_experts, num_experts_per_tok, and moe_intermediate_size"
+                    .into(),
+            ));
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -333,10 +404,26 @@ impl CandleConfig {
             .tensor_infos
             .get("token_embd.weight")
             .ok_or_else(|| CandleError::Config("GGUF has no token_embd.weight".into()))?;
+        let moe_intermediate_size = get("expert_feed_forward_length")
+            .and_then(|v| v.to_u32().ok())
+            .map(|n| n as usize);
+        let intermediate_size = match uint("feed_forward_length") {
+            Ok(n) => n,
+            Err(_) if arch == "qwen3moe" => moe_intermediate_size.ok_or_else(|| {
+                CandleError::Config(format!(
+                    "GGUF lacks {arch}.feed_forward_length or {arch}.expert_feed_forward_length"
+                ))
+            })?,
+            Err(e) => return Err(e),
+        };
+        let norm_topk_prob = match get("expert_weights_norm") {
+            Some(gguf_file::Value::Bool(b)) => *b,
+            _ => arch == "qwen3moe",
+        };
         let cfg = Self {
             vocab_size: embed.shape.dims().first().copied().unwrap_or(0),
             hidden_size,
-            intermediate_size: uint("feed_forward_length")?,
+            intermediate_size,
             n_layers: u16::try_from(uint("block_count")?)
                 .map_err(|_| CandleError::Config("block_count does not fit in u16".into()))?,
             n_heads,
@@ -360,15 +447,24 @@ impl CandleConfig {
                 .and_then(|v| v.to_u32().ok())
                 .and_then(|n| u16::try_from(n).ok())
                 .unwrap_or(0),
-            moe_intermediate_size: get("expert_feed_forward_length")
-                .and_then(|v| v.to_u32().ok())
-                .map(|n| n as usize),
+            moe_intermediate_size,
             num_shared_experts: get("expert_shared_count")
                 .and_then(|v| v.to_u32().ok())
                 .and_then(|n| u16::try_from(n).ok())
                 .unwrap_or(0),
+            norm_topk_prob,
+            mlp_only_layers: Vec::new(),
+            decoder_sparse_step: None,
             rope_scaling: Self::parse_gguf_rope_scaling(content, &arch)?,
         };
+        if arch == "qwen3moe"
+            && (!cfg.is_moe() || cfg.moe_intermediate_size.is_none_or(|s| s == 0))
+        {
+            return Err(CandleError::Config(
+                "qwen3moe GGUF requires positive expert_count, expert_used_count, and expert_feed_forward_length"
+                    .into(),
+            ));
+        }
         cfg.validate()?;
         Ok(cfg)
     }

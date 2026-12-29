@@ -36,10 +36,12 @@ mod kv_state;
 mod model;
 pub mod moe_ext;
 mod verify;
-mod weights;
+pub(crate) mod weights;
 
 #[cfg(test)]
 mod moe_ext_tests;
+#[cfg(test)]
+mod qwen3_moe_tests;
 #[cfg(test)]
 mod tests;
 
@@ -47,7 +49,7 @@ pub use config::CandleConfig;
 pub use drafter::CandleDrafter;
 pub use moe_ext::{MoeCandleExtension, MoeStepTelemetry};
 pub use verify::apply_repetition_penalty;
-pub use weights::{GgufWeights, Layout, SafetensorsWeights, WeightSource};
+pub use weights::{GgufWeights, Layout, RawQuantizedExpert, SafetensorsWeights, WeightSource};
 
 use crate::grammar::{JsonGrammarMasker, VocabMaskTable};
 use crate::SwarmTokenizer;
@@ -427,6 +429,46 @@ impl CandleSliceBackend {
     /// Return live double-buffered H2D offload telemetry.
     pub fn offload_telemetry(&self) -> crate::offload::OffloadTelemetry {
         lock(&self.inner).offload_telemetry
+    }
+
+    /// Return live Hybrid MoE telemetry (`moe_is_active == false` for dense models).
+    pub fn moe_telemetry(&self) -> MoeStepTelemetry {
+        lock(&self.inner)
+            .moe_ext
+            .as_ref()
+            .map_or_else(MoeStepTelemetry::default, MoeCandleExtension::telemetry)
+    }
+
+    /// Configure the MoE tensor partitioning mode (`auto`, `layer`, `role-aware`).
+    pub fn with_moe_split_mode(self, mode: protocol::moe::MoeSplitMode) -> Self {
+        lock(&self.inner).moe_split_mode = mode;
+        self
+    }
+
+    /// Configure the MoE CPU cache-line repacking policy (`auto`, `off`, `force`).
+    pub fn with_moe_cpu_repack(self, mode: protocol::moe::CpuRepackMode) -> Self {
+        lock(&self.inner).moe_cpu_repack = mode;
+        self
+    }
+
+    /// Configure the per-layer hot-expert replica slot cap (`1..=16`).
+    pub fn with_moe_expert_replicas(self, replicas: u16) -> Self {
+        lock(&self.inner).moe_expert_replicas = replicas.clamp(1, crate::moe::plan::MAX_EXPERT_REPLICA_SLOTS);
+        self
+    }
+
+    /// Configure the MoE activation map EWMA decay factor (`(0.0, 1.0]`).
+    pub fn with_moe_activation_decay(self, decay: f64) -> Self {
+        if decay.is_finite() && decay > 0.0 && decay <= 1.0 {
+            lock(&self.inner).moe_activation_decay = decay;
+        }
+        self
+    }
+
+    /// Configure the maximum MoE expert migration byte budget per step.
+    pub fn with_moe_max_migration_bytes(self, max_bytes: u64) -> Self {
+        lock(&self.inner).moe_max_migration_bytes = max_bytes;
+        self
     }
 
     /// Configure the phase-aware offload scheduling mode (`auto`, `always-cpu-ram`, `always-gpu-prefetch`).
