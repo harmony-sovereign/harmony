@@ -38,6 +38,7 @@ fn auto_req(id: &str, vram_mb: u32) -> GetClusterAssignmentRequest {
         total_layers_hint: Some(28),
         model_hash: Some("test-model".into()),
         currently_loaded_range: None,
+        model_spec_hint: None,
     }
 }
 

@@ -155,6 +155,7 @@ pub struct Orchestrator {
     last_gateway_boot_id: Option<String>,
     last_plan_epoch: u64,
     loaded_range: Option<LayerRange>,
+    cluster_model_spec: Option<protocol::ClusterModelSpec>,
 }
 
 fn validate(config: &Config) -> Result<()> {
@@ -449,6 +450,7 @@ impl Orchestrator {
             layer_mem_mb: None,
             prefer_lan_fp16,
             max_context_len: None,
+            cluster_model_spec: None,
         };
         Self::launch(
             config, profile, pledge, built, embedder, knowledge, drafter, tokenizer,
@@ -490,6 +492,7 @@ impl Orchestrator {
             layer_mem_mb,
             prefer_lan_fp16,
             max_context_len,
+            cluster_model_spec,
         } = built;
         if let Some(explicit) = config.total_layers {
             if total_layers > 0 && explicit != total_layers {
@@ -762,25 +765,41 @@ impl Orchestrator {
             config.rebalance_on_join,
             config.allow_layer_overlap,
         );
-        if total_layers > 0 {
-            let model_spec = compute_plane::sizing::ModelMemorySpec::uniform_fallback(
-                total_layers,
-                layer_mem_mb.unwrap_or(config.layer_mem_mb),
-            );
-            let model_hash = config
-                .hf_model
-                .clone()
-                .or_else(|| {
-                    config
-                        .candle_model
-                        .as_deref()
-                        .and_then(|p| p.file_name())
-                        .and_then(|n| n.to_str())
-                        .map(ToOwned::to_owned)
-                })
-                .unwrap_or_else(|| "swarm-auto".to_string());
-            net.registry()
-                .set_coordinator_model_spec(model_spec.to_cluster_spec(model_hash));
+        let coord_objective = match config.planner_objective {
+            protocol::AllocationObjective::Latency => {
+                control_plane::registry::allocation::AllocationObjective::Latency
+            }
+            protocol::AllocationObjective::Throughput => {
+                control_plane::registry::allocation::AllocationObjective::Throughput
+            }
+            protocol::AllocationObjective::Capacity => {
+                control_plane::registry::allocation::AllocationObjective::Capacity
+            }
+        };
+        net.registry().set_coordinator_objective(coord_objective);
+        let effective_cluster_spec = cluster_model_spec.clone().or_else(|| {
+            (total_layers > 0).then(|| {
+                let model_spec = compute_plane::sizing::ModelMemorySpec::uniform_fallback(
+                    total_layers,
+                    layer_mem_mb.unwrap_or(config.layer_mem_mb),
+                );
+                let model_hash = config
+                    .hf_model
+                    .clone()
+                    .or_else(|| {
+                        config
+                            .candle_model
+                            .as_deref()
+                            .and_then(|p| p.file_name())
+                            .and_then(|n| n.to_str())
+                            .map(ToOwned::to_owned)
+                    })
+                    .unwrap_or_else(|| "swarm-auto".to_string());
+                model_spec.to_cluster_spec(model_hash)
+            })
+        });
+        if let Some(ref spec) = effective_cluster_spec {
+            net.registry().set_coordinator_model_spec(spec.clone());
         }
 
         let cluster_secret_auto_generated = config.cluster_secret_auto_generated;
@@ -814,6 +833,7 @@ impl Orchestrator {
             last_gateway_boot_id: None,
             last_plan_epoch: 0,
             loaded_range: None,
+            cluster_model_spec: effective_cluster_spec,
         };
         if let Some(path) = node.config.audit_log_path.clone() {
             let (tx, rx) = mpsc::unbounded_channel();

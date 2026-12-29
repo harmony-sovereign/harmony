@@ -87,10 +87,50 @@ fn ser_into<T: Serialize>(buf: &mut BytesMut, value: &T) -> Result<()> {
 }
 
 #[derive(Deserialize)]
+struct LoadMetricsLegacyOwned {
+    cpu_load_pct: f32,
+    ram_used_mb: u32,
+    active_sessions: u32,
+    tokens_per_sec: f32,
+    queue_depth: u32,
+    rolling_tok_per_sec: f32,
+    kv_compressed_bytes: u64,
+    kv_fp16_equiv_bytes: u64,
+    forward_steps_total: u64,
+    tokens_processed_total: u64,
+    kv_quant_mode: crate::KvQuantMode,
+    kv_compression_ratio: f32,
+    kv_saved_bytes: u64,
+}
+
+impl From<LoadMetricsLegacyOwned> for LoadMetrics {
+    fn from(v: LoadMetricsLegacyOwned) -> Self {
+        Self {
+            cpu_load_pct: v.cpu_load_pct,
+            ram_used_mb: v.ram_used_mb,
+            active_sessions: v.active_sessions,
+            tokens_per_sec: v.tokens_per_sec,
+            queue_depth: v.queue_depth,
+            rolling_tok_per_sec: v.rolling_tok_per_sec,
+            kv_compressed_bytes: v.kv_compressed_bytes,
+            kv_fp16_equiv_bytes: v.kv_fp16_equiv_bytes,
+            forward_steps_total: v.forward_steps_total,
+            tokens_processed_total: v.tokens_processed_total,
+            kv_quant_mode: v.kv_quant_mode,
+            kv_compression_ratio: v.kv_compression_ratio,
+            kv_saved_bytes: v.kv_saved_bytes,
+            process_rss_mb: 0,
+            process_commit_mb: 0,
+            host_ram_used_mb: 0,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct PeerRegisterLegacyOwned {
     capability: crate::PeerCapability,
     role: crate::NodeRole,
-    load: LoadMetrics,
+    load: LoadMetricsLegacyOwned,
     knowledge: Option<PublishCentroids>,
     admission: Option<AdmissionProof>,
     kv_prefix_bloom: Vec<u64>,
@@ -98,11 +138,83 @@ struct PeerRegisterLegacyOwned {
 }
 
 #[derive(Deserialize)]
-struct PeerHeartbeatLegacyOwned {
+struct PeerRegisterLegacyV2Owned {
     capability: crate::PeerCapability,
-    load: LoadMetrics,
+    role: crate::NodeRole,
+    load: LoadMetricsLegacyOwned,
+    knowledge: Option<PublishCentroids>,
+    admission: Option<AdmissionProof>,
     kv_prefix_bloom: Vec<u64>,
     kv_block_tokens: u16,
+    allocation_request: crate::AllocationRequest,
+    hardware: Option<crate::WorkerHardwareTelemetry>,
+    link_rtt_ms: Option<f32>,
+}
+
+#[derive(Deserialize)]
+struct PeerHeartbeatLegacyOwned {
+    capability: crate::PeerCapability,
+    load: LoadMetricsLegacyOwned,
+    kv_prefix_bloom: Vec<u64>,
+    kv_block_tokens: u16,
+}
+
+#[derive(Deserialize)]
+struct PeerHeartbeatLegacyV2Owned {
+    capability: crate::PeerCapability,
+    load: LoadMetricsLegacyOwned,
+    kv_prefix_bloom: Vec<u64>,
+    kv_block_tokens: u16,
+    hardware: Option<crate::WorkerHardwareTelemetry>,
+    link_rtt_ms: Option<f32>,
+}
+
+#[derive(Deserialize)]
+struct GetClusterAssignmentRequestLegacyOwned {
+    peer_id: crate::PeerId,
+    allocation_request: crate::AllocationRequest,
+    hardware: crate::WorkerHardwareTelemetry,
+    link_rtt_ms: Option<f32>,
+    total_layers_hint: Option<u16>,
+    model_hash: Option<String>,
+    currently_loaded_range: Option<LayerRange>,
+}
+
+#[derive(Deserialize)]
+struct PeerLayerAssignmentLegacyOwned {
+    peer_id: crate::PeerId,
+    mode: crate::AssignmentMode,
+    range: Option<LayerRange>,
+    recommended_spillover: crate::SpilloverPolicy,
+    recommended_ram_offload_mb: u64,
+    standby_reason: Option<String>,
+}
+
+impl From<PeerLayerAssignmentLegacyOwned> for crate::PeerLayerAssignment {
+    fn from(v: PeerLayerAssignmentLegacyOwned) -> Self {
+        Self {
+            peer_id: v.peer_id,
+            mode: v.mode,
+            range: v.range,
+            recommended_spillover: v.recommended_spillover,
+            recommended_ram_offload_mb: v.recommended_ram_offload_mb,
+            standby_reason: v.standby_reason,
+            standby_reason_code: None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ClusterAssignmentResponseLegacyOwned {
+    gateway_boot_id: String,
+    plan_epoch: u64,
+    planner_state: crate::PlannerState,
+    total_layers: u16,
+    model_hash: String,
+    assignment: Option<PeerLayerAssignmentLegacyOwned>,
+    reason: String,
+    retry_after_ms: u64,
+    layer_overlaps: Vec<crate::LayerOverlap>,
 }
 
 #[derive(Serialize)]
@@ -959,13 +1071,28 @@ pub fn decode_frame_body_with_limit(body: &[u8], max_len: usize) -> Result<Messa
         MessageType::PeerRegister => {
             if let Ok(reg) = de_with_limit::<PeerRegister>(payload, effective_max) {
                 Message::PeerRegister(reg)
+            } else if let Ok(v2) =
+                de_with_limit::<PeerRegisterLegacyV2Owned>(payload, effective_max)
+            {
+                Message::PeerRegister(PeerRegister {
+                    capability: v2.capability,
+                    role: v2.role,
+                    load: v2.load.into(),
+                    knowledge: v2.knowledge,
+                    admission: v2.admission,
+                    kv_prefix_bloom: v2.kv_prefix_bloom,
+                    kv_block_tokens: v2.kv_block_tokens,
+                    allocation_request: v2.allocation_request,
+                    hardware: v2.hardware,
+                    link_rtt_ms: v2.link_rtt_ms,
+                })
             } else {
                 let legacy: PeerRegisterLegacyOwned =
                     de_bin_ctrl_with_limit(MessageType::PeerRegister, payload, effective_max)?;
                 Message::PeerRegister(PeerRegister {
                     capability: legacy.capability,
                     role: legacy.role,
-                    load: legacy.load,
+                    load: legacy.load.into(),
                     knowledge: legacy.knowledge,
                     admission: legacy.admission,
                     kv_prefix_bloom: legacy.kv_prefix_bloom,
@@ -980,12 +1107,23 @@ pub fn decode_frame_body_with_limit(body: &[u8], max_len: usize) -> Result<Messa
         MessageType::PeerHeartbeat => {
             if let Ok(hb) = de_with_limit::<PeerHeartbeat>(payload, effective_max) {
                 Message::PeerHeartbeat(hb)
+            } else if let Ok(v2) =
+                de_with_limit::<PeerHeartbeatLegacyV2Owned>(payload, effective_max)
+            {
+                Message::PeerHeartbeat(PeerHeartbeat {
+                    capability: v2.capability,
+                    load: v2.load.into(),
+                    kv_prefix_bloom: v2.kv_prefix_bloom,
+                    kv_block_tokens: v2.kv_block_tokens,
+                    hardware: v2.hardware,
+                    link_rtt_ms: v2.link_rtt_ms,
+                })
             } else {
                 let legacy: PeerHeartbeatLegacyOwned =
                     de_bin_ctrl_with_limit(MessageType::PeerHeartbeat, payload, effective_max)?;
                 Message::PeerHeartbeat(PeerHeartbeat {
                     capability: legacy.capability,
-                    load: legacy.load,
+                    load: legacy.load.into(),
                     kv_prefix_bloom: legacy.kv_prefix_bloom,
                     kv_block_tokens: legacy.kv_block_tokens,
                     hardware: None,
@@ -1053,9 +1191,50 @@ pub fn decode_frame_body_with_limit(body: &[u8], max_len: usize) -> Result<Messa
         MessageType::SplitSliceRequest => Message::SplitSliceRequest(de!(payload)?),
         MessageType::SplitSliceResponse => Message::SplitSliceResponse(de!(payload)?),
         MessageType::GetClusterAssignmentRequest => {
-            Message::GetClusterAssignmentRequest(de!(payload)?)
+            if let Ok(req) = de_with_limit::<GetClusterAssignmentRequest>(payload, effective_max) {
+                Message::GetClusterAssignmentRequest(req)
+            } else {
+                let legacy: GetClusterAssignmentRequestLegacyOwned = de_bin_ctrl_with_limit(
+                    MessageType::GetClusterAssignmentRequest,
+                    payload,
+                    effective_max,
+                )?;
+                Message::GetClusterAssignmentRequest(GetClusterAssignmentRequest {
+                    peer_id: legacy.peer_id,
+                    allocation_request: legacy.allocation_request,
+                    hardware: legacy.hardware,
+                    link_rtt_ms: legacy.link_rtt_ms,
+                    total_layers_hint: legacy.total_layers_hint,
+                    model_hash: legacy.model_hash,
+                    currently_loaded_range: legacy.currently_loaded_range,
+                    model_spec_hint: None,
+                })
+            }
         }
-        MessageType::ClusterAssignmentResponse => Message::ClusterAssignmentResponse(de!(payload)?),
+        MessageType::ClusterAssignmentResponse => {
+            if let Ok(resp) = de_with_limit::<ClusterAssignmentResponse>(payload, effective_max) {
+                Message::ClusterAssignmentResponse(resp)
+            } else {
+                let legacy: ClusterAssignmentResponseLegacyOwned = de_bin_ctrl_with_limit(
+                    MessageType::ClusterAssignmentResponse,
+                    payload,
+                    effective_max,
+                )?;
+                Message::ClusterAssignmentResponse(ClusterAssignmentResponse {
+                    gateway_boot_id: legacy.gateway_boot_id,
+                    plan_epoch: legacy.plan_epoch,
+                    planner_state: legacy.planner_state,
+                    total_layers: legacy.total_layers,
+                    model_hash: legacy.model_hash,
+                    assignment: legacy.assignment.map(Into::into),
+                    reason: legacy.reason,
+                    retry_after_ms: legacy.retry_after_ms,
+                    layer_overlaps: legacy.layer_overlaps,
+                    overlapping_layer_count: 0,
+                    objective: crate::AllocationObjective::default(),
+                })
+            }
+        }
         MessageType::ForwardRequestBin
         | MessageType::ForwardResponseBin
         | MessageType::VerifyBatchRequestBin => {

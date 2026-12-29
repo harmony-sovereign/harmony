@@ -65,6 +65,7 @@ fn stream_class_priorities_and_message_mapping() {
             kv_quant_mode: protocol::KvQuantMode::TurboQuant,
             kv_compression_ratio: 1.0,
             kv_saved_bytes: 0,
+            ..protocol::LoadMetrics::default()
         },
         kv_prefix_bloom: vec![],
         kv_block_tokens: 16,

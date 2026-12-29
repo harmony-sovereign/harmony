@@ -30,6 +30,7 @@ impl RequestHandler for EchoForwardHandler {
                 stage_kv_stored_bytes: 0,
                 stage_kv_fp16_bytes: 0,
                 stage_telemetry: Vec::new(),
+                moe_telemetry: None,
             }),
             other => Message::sanitized_error(
                 RpcErrorCode::Unsupported,

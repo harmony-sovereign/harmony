@@ -213,3 +213,42 @@ fn wire_dtype_parses_aswt_int8_aliases() {
         WireDType::Int8PerToken
     );
 }
+
+#[test]
+fn allocation_objective_and_standby_reason_round_trip() {
+    assert_eq!(AllocationObjective::default(), AllocationObjective::Latency);
+    for (raw, expected, canonical) in [
+        ("latency", AllocationObjective::Latency, "latency"),
+        (
+            " THROUGHPUT ",
+            AllocationObjective::Throughput,
+            "throughput",
+        ),
+        ("Capacity", AllocationObjective::Capacity, "capacity"),
+    ] {
+        let parsed: AllocationObjective = raw.parse().expect("valid objective");
+        assert_eq!(parsed, expected);
+        assert_eq!(parsed.as_str(), canonical);
+        assert_eq!(parsed.to_string(), canonical);
+    }
+    assert!("unknown".parse::<AllocationObjective>().is_err());
+
+    for (reason, expected) in [
+        (StandbyReason::HurtsSerialLatency, "hurts_serial_latency"),
+        (StandbyReason::AllLayersCovered, "all_layers_covered"),
+        (
+            StandbyReason::ConvergedNoRebalance,
+            "converged_no_rebalance",
+        ),
+        (StandbyReason::OverlapConflict, "overlap_conflict"),
+        (StandbyReason::ForcedGpuOnly, "forced_gpu_only"),
+        (StandbyReason::InsufficientMemory, "insufficient_memory"),
+        (
+            StandbyReason::InteriorPlacementUnavailable,
+            "interior_placement_unavailable",
+        ),
+    ] {
+        assert_eq!(reason.as_str(), expected);
+        assert_eq!(reason.to_string(), expected);
+    }
+}

@@ -5,10 +5,11 @@
 //! tag, so the payload structs below are encoded on their own.
 
 use crate::{
-    AdapterDescriptor, AllocationRequest, DataType, DraftId, EarlyExitDecision, ExecutionMode,
-    GrammarConstraint, KvSessionSnapshot, LayerOverlap, LayerRange, NodeRole, PeerCapability,
-    PeerId, PeerLayerAssignment, PlannerState, SequenceOffset, SessionId, SpeculativeBatch,
-    TensorPayload, TurboQuantVector, VerificationResult, WireDType, WorkerHardwareTelemetry,
+    AdapterDescriptor, AllocationObjective, AllocationRequest, ClusterModelSpec, DataType, DraftId,
+    EarlyExitDecision, ExecutionMode, GrammarConstraint, KvSessionSnapshot, LayerOverlap,
+    LayerRange, NodeRole, PeerCapability, PeerId, PeerLayerAssignment, PlannerState,
+    SequenceOffset, SessionId, SpeculativeBatch, TensorPayload, TurboQuantVector,
+    VerificationResult, WireDType, WorkerHardwareTelemetry,
 };
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +47,15 @@ pub struct LoadMetrics {
     /// Latest reported KV-cache RAM bytes saved relative to FP16.
     #[serde(default)]
     pub kv_saved_bytes: u64,
+    /// Resident set size (RSS) of this worker process in MiB.
+    #[serde(default)]
+    pub process_rss_mb: u64,
+    /// Private commit / virtual working-set bytes of this worker process in MiB.
+    #[serde(default)]
+    pub process_commit_mb: u64,
+    /// Host-wide used RAM in MiB (reported separately from per-process RSS).
+    #[serde(default)]
+    pub host_ram_used_mb: u64,
 }
 
 /// A peer's self-description: what gossip and registration carry.
@@ -772,6 +782,8 @@ pub struct GetClusterAssignmentRequest {
     pub total_layers_hint: Option<u16>,
     pub model_hash: Option<String>,
     pub currently_loaded_range: Option<LayerRange>,
+    #[serde(default)]
+    pub model_spec_hint: Option<ClusterModelSpec>,
 }
 
 /// Coordinator reply carrying the global assignment for this peer (`MessageType = 55`).
@@ -787,6 +799,10 @@ pub struct ClusterAssignmentResponse {
     pub retry_after_ms: u64,
     #[serde(default)]
     pub layer_overlaps: Vec<LayerOverlap>,
+    #[serde(default)]
+    pub overlapping_layer_count: u16,
+    #[serde(default)]
+    pub objective: AllocationObjective,
 }
 
 /// Every message that can appear on the wire.

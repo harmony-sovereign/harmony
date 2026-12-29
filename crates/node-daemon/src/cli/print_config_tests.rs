@@ -56,6 +56,7 @@ fn print_config_redacts_all_secrets_and_join_token_and_formats_layers_and_revisi
     assert!(out.contains("<none> (UNPINNED)"));
     assert!(out.contains("0-13 (layers 0..=12)"));
     assert!(out.contains("role:                  contribute"));
+    assert!(out.contains("planner_objective:     latency"));
     assert!(out.contains("backends:"));
 }
 

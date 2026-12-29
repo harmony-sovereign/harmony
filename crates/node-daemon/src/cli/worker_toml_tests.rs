@@ -109,3 +109,42 @@ fn worker_toml_rejects_unknown_keys_and_plaintext_secrets_and_redacts_print_conf
     assert!(printed.contains("valid_print.toml"));
     assert!(!printed.contains("supersecretvalue9999"));
 }
+
+#[test]
+fn worker_toml_planner_objective_precedence() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let path = write_temp_toml("objective.toml", "planner_objective = \"capacity\"\n");
+    std::env::remove_var("HARMONY_PLANNER_OBJECTIVE");
+    let args =
+        CliArgs::try_parse_from(["harmony", "--config", path.to_str().unwrap(), "serve"]).unwrap();
+    let cfg = Config::from_cli_with_worker_toml(args).unwrap();
+    assert_eq!(
+        cfg.planner_objective,
+        protocol::AllocationObjective::Capacity
+    );
+
+    std::env::set_var("HARMONY_PLANNER_OBJECTIVE", "throughput");
+    let args_env =
+        CliArgs::try_parse_from(["harmony", "--config", path.to_str().unwrap(), "serve"]).unwrap();
+    let cfg_env = Config::from_cli_with_worker_toml(args_env).unwrap();
+    assert_eq!(
+        cfg_env.planner_objective,
+        protocol::AllocationObjective::Throughput
+    );
+
+    let args_cli = CliArgs::try_parse_from([
+        "harmony",
+        "--config",
+        path.to_str().unwrap(),
+        "--planner-objective",
+        "latency",
+        "serve",
+    ])
+    .unwrap();
+    let cfg_cli = Config::from_cli_with_worker_toml(args_cli).unwrap();
+    std::env::remove_var("HARMONY_PLANNER_OBJECTIVE");
+    assert_eq!(
+        cfg_cli.planner_objective,
+        protocol::AllocationObjective::Latency
+    );
+}

@@ -33,6 +33,8 @@ pub(super) struct BuiltEngine {
     pub(super) prefer_lan_fp16: bool,
     /// Model's `max_position_embeddings` capped at [`protocol::MAX_WIRE_SEQ_LEN`], if known.
     pub(super) max_context_len: Option<u32>,
+    /// Exact per-layer / MoE / embedding memory specification for the cluster planner, if known.
+    pub(super) cluster_model_spec: Option<protocol::ClusterModelSpec>,
 }
 
 /// Derive a safe resident KV-cache byte budget from the node's pledged VRAM or RAM.
@@ -475,6 +477,7 @@ pub(super) async fn build_engine(
                             .unwrap_or(u32::MAX)
                             .min(protocol::MAX_WIRE_SEQ_LEN),
                     ),
+                    cluster_model_spec: None,
                 });
             }
             Err(err) => {
@@ -487,6 +490,34 @@ pub(super) async fn build_engine(
         let layer_mb = profile.estimated_layer_mb(cfg.max_positions);
         let prefer_lan_fp16 = cfg.hidden_size > 256;
         let max_context_len = u32::try_from(backend.max_context_len()).ok();
+        let model_hash = config
+            .hf_model
+            .clone()
+            .or_else(|| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| "swarm-auto".to_string());
+        let cluster_model_spec = Some({
+            let n = cfg.n_layers;
+            let per_layer_pinned_bytes = (0..n)
+                .map(|l| profile.hot_trunk_slice_bytes(l, l + 1))
+                .collect();
+            let per_layer_expert_bytes = (0..n)
+                .map(|l| profile.cold_routed_experts_slice_bytes(l, l + 1))
+                .collect();
+            protocol::ClusterModelSpec {
+                total_layers: n,
+                tie_word_embeddings: profile.tail_head_bytes == 0,
+                embed_bytes: profile.stage0_embedding_bytes,
+                head_bytes: profile.tail_head_bytes,
+                per_layer_pinned_bytes,
+                per_layer_expert_bytes,
+                kv_bytes_per_token_per_layer_fp16: profile.kv_bytes_per_token_per_layer,
+                model_hash,
+            }
+        });
         info!(
             layers = cfg.n_layers,
             hidden = cfg.hidden_size,
@@ -503,6 +534,7 @@ pub(super) async fn build_engine(
             kind: EngineKind::Candle,
             answerer: None,
             max_context_len,
+            cluster_model_spec,
         });
     }
 
@@ -538,6 +570,7 @@ pub(super) async fn build_engine(
             layer_mem_mb: Some(metadata.layer_mem_mb),
             prefer_lan_fp16: true,
             max_context_len: None,
+            cluster_model_spec: None,
         });
     }
 
@@ -560,6 +593,7 @@ pub(super) async fn build_engine(
                 layer_mem_mb: None,
                 prefer_lan_fp16: false,
                 max_context_len: None,
+                cluster_model_spec: None,
             });
         }
         #[cfg(not(feature = "llama-cpp"))]
@@ -610,6 +644,7 @@ pub(super) async fn build_engine(
             layer_mem_mb: None,
             prefer_lan_fp16: false,
             max_context_len: None,
+            cluster_model_spec: None,
         });
     }
 
@@ -637,6 +672,7 @@ pub(super) async fn build_engine(
         layer_mem_mb: None,
         prefer_lan_fp16: false,
         max_context_len: None,
+        cluster_model_spec: None,
     })
 }
 

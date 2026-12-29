@@ -827,6 +827,80 @@ impl AssignmentMode {
     }
 }
 
+/// Global optimization objective for heterogeneous cluster layer placement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllocationObjective {
+    #[default]
+    Latency,
+    Throughput,
+    Capacity,
+}
+
+impl AllocationObjective {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Latency => "latency",
+            Self::Throughput => "throughput",
+            Self::Capacity => "capacity",
+        }
+    }
+}
+
+impl std::fmt::Display for AllocationObjective {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for AllocationObjective {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "latency" => Ok(Self::Latency),
+            "throughput" => Ok(Self::Throughput),
+            "capacity" => Ok(Self::Capacity),
+            other => Err(format!(
+                "invalid planner objective '{other}'; expected latency, throughput, or capacity"
+            )),
+        }
+    }
+}
+
+/// Structured reason why a worker was placed in [`AssignmentMode::Standby`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StandbyReason {
+    HurtsSerialLatency,
+    AllLayersCovered,
+    ConvergedNoRebalance,
+    OverlapConflict,
+    ForcedGpuOnly,
+    InsufficientMemory,
+    InteriorPlacementUnavailable,
+}
+
+impl StandbyReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::HurtsSerialLatency => "hurts_serial_latency",
+            Self::AllLayersCovered => "all_layers_covered",
+            Self::ConvergedNoRebalance => "converged_no_rebalance",
+            Self::OverlapConflict => "overlap_conflict",
+            Self::ForcedGpuOnly => "forced_gpu_only",
+            Self::InsufficientMemory => "insufficient_memory",
+            Self::InteriorPlacementUnavailable => "interior_placement_unavailable",
+        }
+    }
+}
+
+impl std::fmt::Display for StandbyReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Per-peer assignment produced by the coordinator's global cluster planner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerLayerAssignment {
@@ -836,6 +910,8 @@ pub struct PeerLayerAssignment {
     pub recommended_spillover: SpilloverPolicy,
     pub recommended_ram_offload_mb: u64,
     pub standby_reason: Option<String>,
+    #[serde(default)]
+    pub standby_reason_code: Option<StandbyReason>,
 }
 
 /// Contiguous layer span where two or more peers overlap.

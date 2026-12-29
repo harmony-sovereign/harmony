@@ -40,6 +40,36 @@ pub(super) async fn resolve_addr(addr: &str) -> Result<SocketAddr> {
         .ok_or_else(|| anyhow!("listen address {addr} resolved to nothing"))
 }
 
+/// Sample global CPU usage, per-process RSS/commit (MiB), and host-wide used RAM (MiB).
+pub(super) fn sample_memory_metrics(
+    sys: &mut System,
+    pid: Option<sysinfo::Pid>,
+) -> (f32, u64, u64, u64) {
+    sys.refresh_cpu_usage();
+    sys.refresh_memory();
+    let host_used_bytes = sys.total_memory().saturating_sub(sys.available_memory());
+    let host_ram_used_mb = host_used_bytes / (1024 * 1024);
+    let (process_rss_mb, process_commit_mb) = if let Some(p) = pid {
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[p]), true);
+        if let Some(proc_info) = sys.process(p) {
+            (
+                proc_info.memory() / (1024 * 1024),
+                proc_info.virtual_memory() / (1024 * 1024),
+            )
+        } else {
+            (0, 0)
+        }
+    } else {
+        (0, 0)
+    };
+    (
+        sys.global_cpu_usage(),
+        process_rss_mb,
+        process_commit_mb,
+        host_ram_used_mb,
+    )
+}
+
 /// Publish live CPU / RAM / session / throughput numbers with each heartbeat.
 pub(super) fn spawn_load_reporter(
     net: Arc<ControlPlaneNetwork>,
@@ -49,6 +79,7 @@ pub(super) fn spawn_load_reporter(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let sys = Arc::new(Mutex::new(System::new()));
+        let current_pid = sysinfo::get_current_pid().ok();
         let stats = handler.stats();
         let mut last_tokens = 0u64;
         let mut last_tick = Instant::now();
@@ -64,15 +95,13 @@ pub(super) fn spawn_load_reporter(
             let probe = sys.clone();
             let sample = tokio::task::spawn_blocking(move || {
                 let mut sys = probe.lock().unwrap_or_else(PoisonError::into_inner);
-                sys.refresh_cpu_usage();
-                sys.refresh_memory();
-                let used = sys.total_memory().saturating_sub(sys.available_memory());
-                (sys.global_cpu_usage(), (used / (1024 * 1024)) as u32)
+                sample_memory_metrics(&mut sys, current_pid)
             })
             .await;
-            let Ok((cpu, ram_used_mb)) = sample else {
+            let Ok((cpu, process_rss_mb, process_commit_mb, host_ram_used_mb)) = sample else {
                 continue;
             };
+            let ram_used_mb = u32::try_from(process_rss_mb).unwrap_or(u32::MAX);
 
             let tokens = stats
                 .tokens_processed
@@ -112,6 +141,9 @@ pub(super) fn spawn_load_reporter(
                 kv_quant_mode: handler.kv_quant_mode(),
                 kv_compression_ratio: kv_stats.compression_ratio() as f32,
                 kv_saved_bytes: kv_stats.saved_bytes(),
+                process_rss_mb,
+                process_commit_mb,
+                host_ram_used_mb,
             });
         }
     })
@@ -679,16 +711,16 @@ impl Orchestrator {
                     total_layers_hint: (self.total_layers > 0).then_some(self.total_layers),
                     model_hash: self.config.hf_model.clone(),
                     currently_loaded_range: self.loaded_range,
+                    model_spec_hint: self.cluster_model_spec.clone(),
                 };
                 if let Ok(resp) = self.net.request_cluster_assignment(&peer, req).await {
-                    if resp.assignment.is_none() && !resp.reason.is_empty() {
-                        bail!("coordinator rejected manual --layers: {}", resp.reason);
-                    }
-                    if !resp.layer_overlaps.is_empty() {
-                        warn!(
-                            overlaps = ?resp.layer_overlaps,
-                            "coordinator reported manual layer overlap conflict"
-                        );
+                    if !evaluate_manual_assignment_response(
+                        &resp,
+                        start,
+                        end,
+                        self.config.allow_layer_overlap,
+                    )? {
+                        return Ok(None);
                     }
                     break;
                 }
@@ -821,6 +853,7 @@ impl Orchestrator {
                     total_layers_hint: (self.total_layers > 0).then_some(self.total_layers),
                     model_hash: self.config.hf_model.clone(),
                     currently_loaded_range: self.loaded_range,
+                    model_spec_hint: self.cluster_model_spec.clone(),
                 };
                 match self.net.request_cluster_assignment(peer, req).await {
                     Ok(resp) => {
@@ -902,6 +935,49 @@ impl Orchestrator {
             wait_timeout.as_secs()
         )
     }
+}
+
+/// Fail-closed gate for manual `--layers start-end` against coordinator replies.
+///
+/// Returns `Ok(true)` when the worker may proceed to load `[start, end)`,
+/// `Ok(false)` when the coordinator placed the worker in `Standby` (skip load),
+/// and `Err(...)` when a `Conflict` / overlap or explicit rejection is reported.
+pub(super) fn evaluate_manual_assignment_response(
+    resp: &protocol::ClusterAssignmentResponse,
+    start: u16,
+    end: u16,
+    allow_layer_overlap: bool,
+) -> Result<bool> {
+    if !allow_layer_overlap
+        && (resp.planner_state == protocol::PlannerState::Conflict
+            || !resp.layer_overlaps.is_empty()
+            || resp.overlapping_layer_count > 0)
+    {
+        bail!(
+            "coordinator rejected manual --layers {start}-{end} due to layer overlap conflict (overlapping_layers={}, reason={})",
+            resp.overlapping_layer_count,
+            resp.reason
+        );
+    }
+    if let Some(assign) = resp.assignment.as_ref() {
+        if assign.mode == protocol::AssignmentMode::Standby {
+            info!(
+                plan_epoch = resp.plan_epoch,
+                reason = ?assign.standby_reason,
+                "coordinator assigned Standby for manual --layers (skipping shard download)"
+            );
+            return Ok(false);
+        }
+    } else if !resp.reason.is_empty() {
+        bail!("coordinator rejected manual --layers: {}", resp.reason);
+    }
+    if !resp.layer_overlaps.is_empty() {
+        warn!(
+            overlaps = ?resp.layer_overlaps,
+            "coordinator reported manual layer overlap conflict (--allow-layer-overlap active)"
+        );
+    }
+    Ok(true)
 }
 
 /// Monotonic `(gateway_boot_id, plan_epoch)` fencing: resets `last_epoch` when
@@ -1348,6 +1424,7 @@ pub(super) fn spawn_membership_supervisor(
                                     total_layers_hint: ctx.total_layers_hint,
                                     model_hash: ctx.model_hash.clone(),
                                     currently_loaded_range: None,
+                                    model_spec_hint: None,
                                 };
                                 if let Ok(resp) = net.request_cluster_assignment(peer, req).await {
                                     if accept_assignment_epoch(

@@ -154,6 +154,11 @@ pub fn format_effective_config(config: &Config) -> String {
         "  spillover_policy:      {}",
         config.spillover_policy.as_str()
     );
+    let _ = writeln!(
+        out,
+        "  planner_objective:     {}",
+        config.planner_objective.as_str()
+    );
     let _ = writeln!(out, "  ram_offload_mb:        {}", config.ram_offload_mb);
     let _ = writeln!(
         out,

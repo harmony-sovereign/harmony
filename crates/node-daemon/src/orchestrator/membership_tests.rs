@@ -2,7 +2,7 @@
 
 use super::*;
 use control_plane::{LayerPlan, PeerRegistry};
-use protocol::{ExecutionMode, KvQuantMode, LayerRange};
+use protocol::{ExecutionMode, LayerRange};
 
 #[test]
 fn test_auto_layers_absorbs_small_tail_for_full_28_layer_coverage_when_budget_fits() {
@@ -329,6 +329,7 @@ async fn worker_auto_reregisters_after_gateway_state_wipe_without_duplicates_and
         false,
         false,
         Duration::from_millis(500),
+        None,
         shutdown_rx,
     );
 
@@ -508,6 +509,7 @@ async fn dns_seed_only_worker_resolves_dns_seed_and_reregisters_without_no_boots
         false,
         false,
         Duration::from_millis(500),
+        None,
         shutdown_rx,
     );
 
@@ -573,4 +575,116 @@ fn test_accept_assignment_epoch_fencing_and_boot_id_reset() {
     ));
     assert_eq!(boot_id.as_deref(), Some("boot-b"));
     assert_eq!(epoch, 1);
+}
+
+#[test]
+fn evaluate_manual_assignment_response_fails_closed_on_conflict_and_respects_standby() {
+    use protocol::{
+        AllocationObjective, AssignmentMode, ClusterAssignmentResponse, LayerOverlap,
+        PeerLayerAssignment, PlannerState, SpilloverPolicy, StandbyReason,
+    };
+
+    let base_resp = |state: PlannerState,
+                     overlaps: Vec<LayerOverlap>,
+                     overlap_count: u16,
+                     assign: Option<PeerLayerAssignment>,
+                     reason: &str| ClusterAssignmentResponse {
+        gateway_boot_id: "boot-1".into(),
+        plan_epoch: 1,
+        planner_state: state,
+        total_layers: 48,
+        model_hash: "qwen3".into(),
+        assignment: assign,
+        reason: reason.into(),
+        retry_after_ms: 0,
+        layer_overlaps: overlaps,
+        overlapping_layer_count: overlap_count,
+        objective: AllocationObjective::Latency,
+    };
+
+    // 1. Conflict with 28 overlapping layers fails closed when allow_layer_overlap = false.
+    let conflict_resp = base_resp(
+        PlannerState::Conflict,
+        vec![LayerOverlap {
+            start: 0,
+            end: 28,
+            peers: vec!["9b9b336f".into(), "7e2501be".into()],
+            host_ips: vec!["192.168.1.10".into(), "192.168.1.11".into()],
+        }],
+        28,
+        Some(PeerLayerAssignment {
+            peer_id: "7e2501be".into(),
+            mode: AssignmentMode::Manual,
+            range: Some(LayerRange { start: 0, end: 28 }),
+            recommended_spillover: SpilloverPolicy::GpuPreferred,
+            recommended_ram_offload_mb: 0,
+            standby_reason: None,
+            standby_reason_code: None,
+        }),
+        "overlap conflict",
+    );
+    assert!(evaluate_manual_assignment_response(&conflict_resp, 0, 28, false).is_err());
+    // With allow_layer_overlap = true, warns and proceeds.
+    assert!(evaluate_manual_assignment_response(&conflict_resp, 0, 28, true).unwrap());
+
+    // 2. Standby assignment returns Ok(false) (skip load).
+    let standby_resp = base_resp(
+        PlannerState::Converged,
+        Vec::new(),
+        0,
+        Some(PeerLayerAssignment {
+            peer_id: "7e2501be".into(),
+            mode: AssignmentMode::Standby,
+            range: None,
+            recommended_spillover: SpilloverPolicy::GpuPreferred,
+            recommended_ram_offload_mb: 0,
+            standby_reason: Some("overlap_conflict".into()),
+            standby_reason_code: Some(StandbyReason::OverlapConflict),
+        }),
+        "standby",
+    );
+    assert!(!evaluate_manual_assignment_response(&standby_resp, 0, 28, false).unwrap());
+
+    // 3. Explicit rejection (assignment = None, non-empty reason) fails closed.
+    let rejected_resp = base_resp(
+        PlannerState::Converged,
+        Vec::new(),
+        0,
+        None,
+        "out of bounds",
+    );
+    assert!(evaluate_manual_assignment_response(&rejected_resp, 0, 28, false).is_err());
+
+    // 4. Clean Manual assignment proceeds.
+    let ok_resp = base_resp(
+        PlannerState::Converged,
+        Vec::new(),
+        0,
+        Some(PeerLayerAssignment {
+            peer_id: "9b9b336f".into(),
+            mode: AssignmentMode::Manual,
+            range: Some(LayerRange { start: 0, end: 28 }),
+            recommended_spillover: SpilloverPolicy::GpuPreferred,
+            recommended_ram_offload_mb: 0,
+            standby_reason: None,
+            standby_reason_code: None,
+        }),
+        "converged",
+    );
+    assert!(evaluate_manual_assignment_response(&ok_resp, 0, 28, false).unwrap());
+}
+
+#[test]
+fn sample_memory_metrics_reports_process_rss_and_host_used_ram() {
+    let mut sys = sysinfo::System::new();
+    let pid = sysinfo::get_current_pid().ok();
+    let (_cpu, rss_mb, commit_mb, host_used_mb) = sample_memory_metrics(&mut sys, pid);
+    assert!(rss_mb > 0, "expected non-zero current process RSS");
+    assert!(commit_mb >= rss_mb, "expected commit >= rss");
+    assert!(host_used_mb > 0, "expected non-zero host used RAM");
+
+    // Passing None pid returns 0 for process fields without panicking.
+    let (_cpu2, rss_none, commit_none, _host2) = sample_memory_metrics(&mut sys, None);
+    assert_eq!(rss_none, 0);
+    assert_eq!(commit_none, 0);
 }

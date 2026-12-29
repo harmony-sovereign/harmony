@@ -905,6 +905,10 @@ pub struct CliArgs {
     #[arg(long, default_value_t = false, action = ArgAction::SetTrue, global = true)]
     pub allow_layer_overlap: bool,
 
+    /// Global cluster planner optimization objective (`latency`, `throughput`, or `capacity`; also `HARMONY_PLANNER_OBJECTIVE`, default: `latency`).
+    #[arg(long, value_name = "OBJECTIVE", global = true)]
+    pub planner_objective: Option<protocol::AllocationObjective>,
+
     /// Directory for persistent node state (`node-profile.json`) and disk capacity checks.
     #[arg(long, value_name = "PATH", global = true)]
     pub data_dir: Option<PathBuf>,

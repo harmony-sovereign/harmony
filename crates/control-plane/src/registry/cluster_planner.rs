@@ -201,6 +201,7 @@ pub fn compute_cluster_plan(
                     recommended_spillover: SpilloverPolicy::GpuOnly,
                     recommended_ram_offload_mb: 0,
                     standby_reason: Some("excluded by forced gpu-only policy".into()),
+                    standby_reason_code: Some(protocol::StandbyReason::ForcedGpuOnly),
                 },
             );
             continue;
@@ -293,12 +294,36 @@ pub fn compute_cluster_plan(
                         recommended_spillover: policy,
                         recommended_ram_offload_mb: offload_mb,
                         standby_reason: None,
+                        standby_reason_code: None,
                     },
                 );
             }
             NodeDecision::Standby { peer_id, reason } => {
                 let Some(peer) = peer_by_id.get(peer_id.as_str()).copied() else {
                     continue;
+                };
+                let reason_code = match reason {
+                    super::allocation::StandbyReason::HurtsSerialLatency => {
+                        protocol::StandbyReason::HurtsSerialLatency
+                    }
+                    super::allocation::StandbyReason::AllLayersCovered => {
+                        protocol::StandbyReason::AllLayersCovered
+                    }
+                    super::allocation::StandbyReason::ConvergedNoRebalance => {
+                        protocol::StandbyReason::ConvergedNoRebalance
+                    }
+                    super::allocation::StandbyReason::OverlapConflict => {
+                        protocol::StandbyReason::OverlapConflict
+                    }
+                    super::allocation::StandbyReason::ForcedGpuOnly => {
+                        protocol::StandbyReason::ForcedGpuOnly
+                    }
+                    super::allocation::StandbyReason::InsufficientMemory => {
+                        protocol::StandbyReason::InsufficientMemory
+                    }
+                    super::allocation::StandbyReason::InteriorPlacementUnavailable => {
+                        protocol::StandbyReason::InteriorPlacementUnavailable
+                    }
                 };
                 assignments_by_id.insert(
                     peer_id.clone(),
@@ -312,6 +337,7 @@ pub fn compute_cluster_plan(
                             .unwrap_or(SpilloverPolicy::GpuPreferred),
                         recommended_ram_offload_mb: 0,
                         standby_reason: Some(reason.as_str().to_string()),
+                        standby_reason_code: Some(reason_code),
                     },
                 );
             }

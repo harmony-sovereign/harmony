@@ -39,6 +39,7 @@ const ALLOWED_KEYS: &[&str] = &[
     "rebalance_on_join",
     "plan_wait_timeout_secs",
     "allow_layer_overlap",
+    "planner_objective",
     "serve_http",
     "http_listen_addr",
     "data_dir",
@@ -341,6 +342,14 @@ pub fn apply_worker_toml_table(
     if let Some(v) = table.get("allow_layer_overlap") {
         if !args.allow_layer_overlap && !env_flag_is_true("HARMONY_ALLOW_LAYER_OVERLAP") {
             cfg.allow_layer_overlap = as_bool(v, "allow_layer_overlap")?;
+        }
+    }
+    if let Some(v) = table.get("planner_objective") {
+        if args.planner_objective.is_none() && !env_set("HARMONY_PLANNER_OBJECTIVE") {
+            let s = as_str(v, "planner_objective")?;
+            cfg.planner_objective = s
+                .parse()
+                .map_err(|e| anyhow::anyhow!("invalid 'planner_objective' in worker.toml: {e}"))?;
         }
     }
     if let Some(v) = table.get("serve_http") {

@@ -1730,3 +1730,43 @@ fn cli_resolves_independent_kv_cache_dtypes_from_flags_and_env() {
     assert_eq!(cli_cfg.cache_type_k, protocol::KvCacheDType::Q4_0);
     assert_eq!(cli_cfg.cache_type_v, protocol::KvCacheDType::F16);
 }
+
+#[test]
+fn planner_objective_cli_and_env_parsing() {
+    let _env = EnvGuard::acquire();
+    std::env::remove_var("HARMONY_PLANNER_OBJECTIVE");
+
+    let defaults: Config = parse(&["serve"]).unwrap().into();
+    assert_eq!(
+        defaults.planner_objective,
+        protocol::AllocationObjective::Latency
+    );
+
+    for (raw, expected) in [
+        ("latency", protocol::AllocationObjective::Latency),
+        ("throughput", protocol::AllocationObjective::Throughput),
+        ("capacity", protocol::AllocationObjective::Capacity),
+    ] {
+        let cfg: Config = parse(&["--planner-objective", raw, "serve"])
+            .unwrap()
+            .into();
+        assert_eq!(cfg.planner_objective, expected);
+    }
+    assert!(parse(&["--planner-objective", "bogus", "serve"]).is_err());
+
+    std::env::set_var("HARMONY_PLANNER_OBJECTIVE", "capacity");
+    let from_env: Config = parse(&["serve"]).unwrap().into();
+    assert_eq!(
+        from_env.planner_objective,
+        protocol::AllocationObjective::Capacity
+    );
+
+    // Invalid env falls back to Latency cleanly.
+    std::env::set_var("HARMONY_PLANNER_OBJECTIVE", "not-an-objective");
+    let fallback: Config = parse(&["serve"]).unwrap().into();
+    std::env::remove_var("HARMONY_PLANNER_OBJECTIVE");
+    assert_eq!(
+        fallback.planner_objective,
+        protocol::AllocationObjective::Latency
+    );
+}

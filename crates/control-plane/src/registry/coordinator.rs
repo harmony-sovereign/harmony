@@ -247,7 +247,9 @@ impl ClusterPlanCoordinator {
         now: Instant,
     ) -> ClusterAssignmentResponse {
         if self.model_spec.total_layers == 0 {
-            if let Some(total) = req.total_layers_hint.filter(|&n| n > 0) {
+            if let Some(hint) = req.model_spec_hint.clone().filter(|s| s.total_layers > 0) {
+                self.model_spec = hint;
+            } else if let Some(total) = req.total_layers_hint.filter(|&n| n > 0) {
                 self.model_spec = ClusterModelSpec {
                     total_layers: total,
                     tie_word_embeddings: false,
@@ -260,6 +262,11 @@ impl ClusterPlanCoordinator {
                 };
             }
         }
+        let proto_objective = match self.options.objective {
+            AllocationObjective::Latency => protocol::AllocationObjective::Latency,
+            AllocationObjective::Throughput => protocol::AllocationObjective::Throughput,
+            AllocationObjective::Capacity => protocol::AllocationObjective::Capacity,
+        };
         if self.model_spec.total_layers == 0 {
             return ClusterAssignmentResponse {
                 gateway_boot_id: self.gateway_boot_id.clone(),
@@ -271,6 +278,8 @@ impl ClusterPlanCoordinator {
                 reason: "coordinator model total_layers not yet known".into(),
                 retry_after_ms: 500,
                 layer_overlaps: Vec::new(),
+                overlapping_layer_count: 0,
+                objective: proto_objective,
             };
         }
 
@@ -289,6 +298,8 @@ impl ClusterPlanCoordinator {
                     ),
                     retry_after_ms: 0,
                     layer_overlaps: Vec::new(),
+                    overlapping_layer_count: 0,
+                    objective: proto_objective,
                 };
             }
         }
@@ -326,10 +337,13 @@ impl ClusterPlanCoordinator {
                     standby_reason: Some(
                         "cluster already converged (rebalance-on-join=false)".into(),
                     ),
+                    standby_reason_code: Some(protocol::StandbyReason::ConvergedNoRebalance),
                 }),
                 reason: "converged (standby)".into(),
                 retry_after_ms: 0,
                 layer_overlaps: Vec::new(),
+                overlapping_layer_count: 0,
+                objective: proto_objective,
             };
         }
 
@@ -370,6 +384,8 @@ impl ClusterPlanCoordinator {
                         reason,
                         retry_after_ms: 0,
                         layer_overlaps: plan.layer_overlaps,
+                        overlapping_layer_count: plan.overlapping_layer_count,
+                        objective: proto_objective,
                     };
                 }
             }
@@ -422,6 +438,8 @@ impl ClusterPlanCoordinator {
                 reason,
                 retry_after_ms: retry_ms,
                 layer_overlaps: Vec::new(),
+                overlapping_layer_count: 0,
+                objective: proto_objective,
             };
         }
 
@@ -459,6 +477,8 @@ impl ClusterPlanCoordinator {
             reason,
             retry_after_ms: 0,
             layer_overlaps: plan.layer_overlaps,
+            overlapping_layer_count: plan.overlapping_layer_count,
+            objective: proto_objective,
         }
     }
 }

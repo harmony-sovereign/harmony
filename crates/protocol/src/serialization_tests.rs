@@ -147,6 +147,9 @@ fn all_messages() -> Vec<Message> {
                 kv_quant_mode: crate::KvQuantMode::TurboQuant,
                 kv_compression_ratio: 4.0,
                 kv_saved_bytes: 12288,
+                process_rss_mb: 1450,
+                process_commit_mb: 1620,
+                host_ram_used_mb: 9800,
             },
             kv_prefix_bloom: vec![0x1234; 16],
             kv_block_tokens: 16,
@@ -161,6 +164,16 @@ fn all_messages() -> Vec<Message> {
             total_layers_hint: Some(28),
             model_hash: Some("qwen2.5".into()),
             currently_loaded_range: None,
+            model_spec_hint: Some(crate::ClusterModelSpec {
+                total_layers: 28,
+                tie_word_embeddings: true,
+                embed_bytes: 1024,
+                head_bytes: 1024,
+                per_layer_pinned_bytes: vec![512; 28],
+                per_layer_expert_bytes: vec![0; 28],
+                kv_bytes_per_token_per_layer_fp16: 128,
+                model_hash: "qwen2.5".into(),
+            }),
         }),
         Message::ClusterAssignmentResponse(ClusterAssignmentResponse {
             gateway_boot_id: "boot-uuid".into(),
@@ -175,10 +188,13 @@ fn all_messages() -> Vec<Message> {
                 recommended_spillover: crate::SpilloverPolicy::GpuPreferred,
                 recommended_ram_offload_mb: 0,
                 standby_reason: None,
+                standby_reason_code: None,
             }),
             reason: "converged".into(),
             retry_after_ms: 0,
             layer_overlaps: Vec::new(),
+            overlapping_layer_count: 0,
+            objective: crate::AllocationObjective::Latency,
         }),
         Message::Ping(Ping { nonce: 9 }),
         Message::Pong(Pong { nonce: 9 }),
@@ -1056,6 +1072,9 @@ fn test_load_metrics_kv_quant_and_forward_steps_wire_roundtrip() {
             kv_quant_mode: crate::KvQuantMode::TurboQuant,
             kv_compression_ratio: 4.84,
             kv_saved_bytes: 12288,
+            process_rss_mb: 1200,
+            process_commit_mb: 1400,
+            host_ram_used_mb: 8000,
         },
         kv_prefix_bloom: vec![0x5555; 16],
         kv_block_tokens: 16,
@@ -1520,4 +1539,187 @@ fn verify_batch_request_bin_rejects_empty_oversized_and_overflow_offsets() {
         decode_frame_body_bytes(overflow_bytes.slice(LEN_PREFIX_BYTES..)),
         Err(ProtocolError::Frame(_))
     ));
+}
+
+#[test]
+fn legacy_bincode_fallback_decodes_cluster_assignment_messages() {
+    #[derive(Serialize)]
+    struct LegacyGetClusterAssignmentRequest {
+        peer_id: crate::PeerId,
+        allocation_request: crate::AllocationRequest,
+        hardware: crate::WorkerHardwareTelemetry,
+        link_rtt_ms: Option<f32>,
+        total_layers_hint: Option<u16>,
+        model_hash: Option<String>,
+        currently_loaded_range: Option<LayerRange>,
+    }
+    let req_legacy = LegacyGetClusterAssignmentRequest {
+        peer_id: "p1".into(),
+        allocation_request: crate::AllocationRequest::Auto,
+        hardware: crate::WorkerHardwareTelemetry::default(),
+        link_rtt_ms: Some(3.0),
+        total_layers_hint: Some(48),
+        model_hash: Some("qwen3".into()),
+        currently_loaded_range: None,
+    };
+    let mut req_body = vec![WIRE_VERSION, MessageType::GetClusterAssignmentRequest as u8];
+    req_body.extend_from_slice(&codec().serialize(&req_legacy).unwrap());
+    match decode_frame_body(&req_body).unwrap() {
+        Message::GetClusterAssignmentRequest(r) => {
+            assert_eq!(r.peer_id, "p1");
+            assert!(r.model_spec_hint.is_none());
+        }
+        other => panic!("expected GetClusterAssignmentRequest, got {other:?}"),
+    }
+
+    #[derive(Serialize)]
+    struct LegacyPeerLayerAssignment {
+        peer_id: crate::PeerId,
+        mode: crate::AssignmentMode,
+        range: Option<LayerRange>,
+        recommended_spillover: crate::SpilloverPolicy,
+        recommended_ram_offload_mb: u64,
+        standby_reason: Option<String>,
+    }
+    #[derive(Serialize)]
+    struct LegacyClusterAssignmentResponse {
+        gateway_boot_id: String,
+        plan_epoch: u64,
+        planner_state: crate::PlannerState,
+        total_layers: u16,
+        model_hash: String,
+        assignment: Option<LegacyPeerLayerAssignment>,
+        reason: String,
+        retry_after_ms: u64,
+        layer_overlaps: Vec<crate::LayerOverlap>,
+    }
+    let resp_legacy = LegacyClusterAssignmentResponse {
+        gateway_boot_id: "boot-1".into(),
+        plan_epoch: 2,
+        planner_state: crate::PlannerState::Converged,
+        total_layers: 48,
+        model_hash: "qwen3".into(),
+        assignment: Some(LegacyPeerLayerAssignment {
+            peer_id: "p1".into(),
+            mode: crate::AssignmentMode::Standby,
+            range: None,
+            recommended_spillover: crate::SpilloverPolicy::GpuPreferred,
+            recommended_ram_offload_mb: 0,
+            standby_reason: Some("hurts_serial_latency".into()),
+        }),
+        reason: "converged".into(),
+        retry_after_ms: 0,
+        layer_overlaps: Vec::new(),
+    };
+    let mut resp_body = vec![WIRE_VERSION, MessageType::ClusterAssignmentResponse as u8];
+    resp_body.extend_from_slice(&codec().serialize(&resp_legacy).unwrap());
+    match decode_frame_body(&resp_body).unwrap() {
+        Message::ClusterAssignmentResponse(r) => {
+            assert_eq!(r.overlapping_layer_count, 0);
+            assert_eq!(r.objective, crate::AllocationObjective::Latency);
+            assert_eq!(
+                r.assignment.as_ref().and_then(|a| a.standby_reason_code),
+                None
+            );
+        }
+        other => panic!("expected ClusterAssignmentResponse, got {other:?}"),
+    }
+}
+
+#[test]
+fn legacy_bincode_fallback_decodes_peer_register_and_heartbeat() {
+    #[derive(Serialize)]
+    struct LegacyLoadMetrics {
+        cpu_load_pct: f32,
+        ram_used_mb: u32,
+        active_sessions: u32,
+        tokens_per_sec: f32,
+        queue_depth: u32,
+        rolling_tok_per_sec: f32,
+        kv_compressed_bytes: u64,
+        kv_fp16_equiv_bytes: u64,
+        forward_steps_total: u64,
+        tokens_processed_total: u64,
+        kv_quant_mode: crate::KvQuantMode,
+        kv_compression_ratio: f32,
+        kv_saved_bytes: u64,
+    }
+    let legacy_load = LegacyLoadMetrics {
+        cpu_load_pct: 12.5,
+        ram_used_mb: 512,
+        active_sessions: 1,
+        tokens_per_sec: 10.0,
+        queue_depth: 0,
+        rolling_tok_per_sec: 10.0,
+        kv_compressed_bytes: 0,
+        kv_fp16_equiv_bytes: 0,
+        forward_steps_total: 1,
+        tokens_processed_total: 5,
+        kv_quant_mode: crate::KvQuantMode::Fp16,
+        kv_compression_ratio: 1.0,
+        kv_saved_bytes: 0,
+    };
+    #[derive(Serialize)]
+    struct LegacyPeerRegisterV2<'a> {
+        capability: PeerCapability,
+        role: NodeRole,
+        load: &'a LegacyLoadMetrics,
+        knowledge: Option<PublishCentroids>,
+        admission: Option<AdmissionProof>,
+        kv_prefix_bloom: Vec<u64>,
+        kv_block_tokens: u16,
+        allocation_request: crate::AllocationRequest,
+        hardware: Option<crate::WorkerHardwareTelemetry>,
+        link_rtt_ms: Option<f32>,
+    }
+    let reg_v2 = LegacyPeerRegisterV2 {
+        capability: capability(),
+        role: NodeRole::ComputeWorker,
+        load: &legacy_load,
+        knowledge: None,
+        admission: None,
+        kv_prefix_bloom: Vec::new(),
+        kv_block_tokens: 0,
+        allocation_request: crate::AllocationRequest::Auto,
+        hardware: None,
+        link_rtt_ms: Some(1.5),
+    };
+    let mut reg_body = vec![WIRE_VERSION, MessageType::PeerRegister as u8];
+    reg_body.extend_from_slice(&codec().serialize(&reg_v2).unwrap());
+    match decode_frame_body(&reg_body).unwrap() {
+        Message::PeerRegister(r) => {
+            assert_eq!(r.load.ram_used_mb, 512);
+            assert_eq!(r.load.process_rss_mb, 0);
+            assert_eq!(r.link_rtt_ms, Some(1.5));
+        }
+        other => panic!("expected PeerRegister, got {other:?}"),
+    }
+
+    #[derive(Serialize)]
+    struct LegacyPeerHeartbeatV2<'a> {
+        capability: PeerCapability,
+        load: &'a LegacyLoadMetrics,
+        kv_prefix_bloom: Vec<u64>,
+        kv_block_tokens: u16,
+        hardware: Option<crate::WorkerHardwareTelemetry>,
+        link_rtt_ms: Option<f32>,
+    }
+    let hb_v2 = LegacyPeerHeartbeatV2 {
+        capability: capability(),
+        load: &legacy_load,
+        kv_prefix_bloom: Vec::new(),
+        kv_block_tokens: 0,
+        hardware: None,
+        link_rtt_ms: Some(2.0),
+    };
+    let mut hb_body = vec![WIRE_VERSION, MessageType::PeerHeartbeat as u8];
+    hb_body.extend_from_slice(&codec().serialize(&hb_v2).unwrap());
+    match decode_frame_body(&hb_body).unwrap() {
+        Message::PeerHeartbeat(hb) => {
+            assert_eq!(hb.load.ram_used_mb, 512);
+            assert_eq!(hb.load.process_rss_mb, 0);
+            assert_eq!(hb.link_rtt_ms, Some(2.0));
+        }
+        other => panic!("expected PeerHeartbeat, got {other:?}"),
+    }
 }

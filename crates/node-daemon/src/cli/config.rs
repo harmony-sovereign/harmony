@@ -212,6 +212,8 @@ pub struct Config {
     pub plan_wait_timeout_secs: u64,
     /// Allow overlapping manual layer ranges instead of failing closed.
     pub allow_layer_overlap: bool,
+    /// Global cluster planner optimization objective (`latency`, `throughput`, or `capacity`).
+    pub planner_objective: protocol::AllocationObjective,
 }
 
 pub(crate) fn env_optional_bool(name: &str) -> Option<bool> {
@@ -441,6 +443,7 @@ impl Default for Config {
             plan_debounce_ms: 5000,
             plan_wait_timeout_secs: 30,
             allow_layer_overlap: false,
+            planner_objective: protocol::AllocationObjective::Latency,
         }
     }
 }
@@ -1148,6 +1151,29 @@ impl From<CliArgs> for Config {
                 .unwrap_or(30),
             allow_layer_overlap: a.allow_layer_overlap
                 || env_flag_is_true("HARMONY_ALLOW_LAYER_OVERLAP"),
+            planner_objective: a
+                .planner_objective
+                .or_else(|| {
+                    std::env::var("HARMONY_PLANNER_OBJECTIVE")
+                        .ok()
+                        .and_then(|v| {
+                            let trimmed = v.trim();
+                            if trimmed.is_empty() {
+                                return None;
+                            }
+                            match trimmed.parse::<protocol::AllocationObjective>() {
+                                Ok(obj) => Some(obj),
+                                Err(err) => {
+                                    warn!(
+                                        error = %err,
+                                        "ignoring invalid HARMONY_PLANNER_OBJECTIVE; falling back to latency"
+                                    );
+                                    None
+                                }
+                            }
+                        })
+                })
+                .unwrap_or_default(),
         }
     }
 }
