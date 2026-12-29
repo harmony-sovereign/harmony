@@ -773,7 +773,9 @@ The path has not been run against a released checkpoint in this repository's tes
 
 `CandleDevicePreference` gates runtime device choice: `Cpu` pins CPU, `Auto { max_vram_mb }` uses
 CUDA/Metal only when compiled in and when pledged VRAM covers the estimated slice footprint;
-otherwise loading logs a fallback to CPU.
+otherwise loading logs a fallback to CPU. For quantized MoE GGUF models (e.g. `Q4_K_M`), `MoeLayer::expert_cache`
+is device-aware (preventing `tensor math: Invalid storage` mismatches), non-CUDA layers clamp to CPU-only,
+and failures surface structured layer, op, and device error context.
 
 **Hugging Face shard-only onboarding.** `--hf-model` downloads `config.json` and `tokenizer.json`
 first, determines the assigned `LayerRange`, then (when the repo publishes

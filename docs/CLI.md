@@ -94,7 +94,7 @@ harmony --hf-model Qwen/Qwen2.5-7B-Instruct --listen-addr 0.0.0.0:7777 --layers 
 | `--hf-gguf-file <FILENAME>` | `HARMONY_HF_GGUF_FILE` | Unset | Specific quantized `.gguf` artifact (or split-shard prefix) to fetch from `--hf-model` without requiring `.safetensors` / `config.json`. |
 | `--hf-revision <REV>` | `HARMONY_HF_REVISION` | Unset | Git revision (40-hex commit SHA, tag, or branch) for `--hf-model`. |
 | `--hf-cache-dir <PATH>` | — | Default HF cache | Cache directory for `--hf-model` downloads (requires `--hf-model`). |
-| `--candle-model <PATH>` | — | Unset | Local pure-Rust Candle model: single `.gguf`, split-shard GGUF (`*-00001-of-0000N.gguf` or directory), `.safetensors` next to `config.json`, or directory of safetensors shards. |
+| `--candle-model <PATH>` | — | Unset | Local pure-Rust Candle model: single `.gguf` (including MoE such as `Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf` alongside `tokenizer.json` and `config.json` in the same directory), split-shard GGUF (`*-00001-of-0000N.gguf` or directory), `.safetensors` next to `config.json`, or directory of safetensors shards. |
 | `--candle-draft-model <PATH>` | — | Unset | Local Candle draft model for speculative decoding (same vocab as `--tokenizer-path`). |
 | `--model-path <PATH>` | — | Unset | Whole-model GGUF worker via `--features llama-cpp` (requires `cmake` + C++ toolchain). |
 | `--local-runtime-url <URL>` | — | Unset | Loopback runtime bridge (Ollama, `llama-server`, LM Studio), e.g. `http://127.0.0.1:11434`. |
@@ -113,6 +113,11 @@ harmony --hf-model Qwen/Qwen2.5-7B-Instruct --listen-addr 0.0.0.0:7777 --layers 
 | `--vram-budget-mb <MB>` | `HARMONY_VRAM_BUDGET_MB` | Auto-probed usable VRAM minus `350 MB` | Explicit usable GPU VRAM budget in MiB for hybrid layer/KV placement. |
 | `--ram-offload-mb <MB>` | `HARMONY_RAM_OFFLOAD_MB` | `0` (strict VRAM-only) | Explicit host system-RAM ceiling in MiB for overflow transformer layers and cold `TurboQuant` KV blocks via double-buffered H2D staging. |
 | `--kv-vram-reserve-mb <MB>` | `HARMONY_KV_VRAM_RESERVE_MB` | Auto-derived after weight + workspace + staging | Explicit GPU VRAM reserve in MiB for resident KV cache. |
+| `--gpu-index <INDICES>` | `HARMONY_GPU_INDEX` | All detected GPUs | Comma-separated PCI-ordered CUDA GPU indices to target (e.g. `0` or `1`). |
+| `--offload-mode <MODE>` | `HARMONY_OFFLOAD_MODE` | `auto` | Phase-aware offload execution mode: `auto`, `always-cpu-ram`, or `always-gpu-prefetch`. |
+| `--moe-split-mode <MODE>` | `HARMONY_MOE_SPLIT_MODE` | `auto` | MoE tensor partitioning policy: `auto`, `layer`, or `role-aware`. |
+| `--moe-cpu-repack <MODE>` | `HARMONY_MOE_CPU_REPACK` | `auto` | MoE CPU cache-line repacking policy: `auto`, `off`, or `force`. |
+| `--moe-expert-replicas <N>` | `HARMONY_MOE_EXPERT_REPLICAS` | `2` | Maximum hot-expert replica slots per layer (`1..=16`). |
 | `--layer-mem-mb <MB>` | — | `512` | Estimated memory per layer in MB for slice sizing when `--total-layers` is used without measured weights. |
 | `--max-slice-layers <N>` | — | `8` | Upper bound on layers assigned to one slice request. |
 | `--rebalance-on-join <BOOL>` | — | `true` | Live-splits the most-loaded worker's slice when a `--layers auto` worker joins a 100%-covered cluster. |
@@ -291,25 +296,50 @@ Layer slices use **half-open `[start, end)`** semantics (`--layers START-END`). 
 
 > **Off-by-one pitfall & gateway role:** Because ranges are half-open `[start, end)`, `0-12` covers layers `0..11` and `12-28` covers `12..27`. Leaving a gap (e.g., `0-12`, `13-28`) leaves layer `12` uncovered and keeps `/readyz` at `503 warming_up`. The `harmony-gateway` (`serve`) pod does **not** host compute layers by default.
 
-Always pin `--hf-revision 2e1fd397ee46e1388853d2af2c993145b0f1098a` across every node to avoid `revision="main"` warnings and tokenizer/weight drift. On Windows dual-GPU hosts, set `CUDA_DEVICE_ORDER=PCI_BUS_ID` and confirm `CUDA_VISIBLE_DEVICES` indices against `nvidia-smi`, use distinct `--listen-addr` ports and `--data-dir` paths, pass `--no-lan-discovery` when bootstrapping directly, or use `--join "swarm://..."`:
+Always pin `--hf-revision 2e1fd397ee46e1388853d2af2c993145b0f1098a` across every node to avoid `revision="main"` warnings and tokenizer/weight drift when using `--hf-model`. For local GGUF / MoE models (e.g. `Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf`), place `tokenizer.json` and `config.json` in the same directory as the `.gguf` file and pass `--candle-model <path-to-gguf>`.
+
+#### Hybrid K3s + Windows Multi-GPU Deployment Workflow
+
+- **K3s Gateway (`harmony-gateway`):** Serves QUIC mesh (`7777`) and HTTP API/dashboard (`8787`, `/readyz`, `/v1/swarm/status`, `/v1/models`, `/v1/chat/completions`), loading the GGUF from its PVC.
+- **K3s CPU Worker (`harmony-worker`):** Mounts `/var/lib/harmony-models` read-only with a unique `mountPath` (remove any conflicting `/models` mount before patching) and acts as a CPU worker or `Standby` peer when GPUs cover all layers.
+- **Windows Multi-GPU Workers:** Run one `harmony.exe` process per GPU using distinct `--listen-addr` ports (`7777`, `7778`), separate `--data-dir` paths, `--gpu-index 0` / `--gpu-index 1`, and `--no-lan-discovery`.
 
 ```powershell
-# Terminal 1 — GTX 1660 (PCI index 0, layers [8..20))
-$env:CUDA_DEVICE_ORDER = "PCI_BUS_ID"
-$env:CUDA_VISIBLE_DEVICES = "0"
-.\harmony.exe --listen-addr 0.0.0.0:7777 --hf-model Qwen/Qwen2.5-Coder-1.5B-Instruct `
-  --hf-revision 2e1fd397ee46e1388853d2af2c993145b0f1098a --hf-cache-dir C:\harmony\hf-cache `
-  --layers 8-20 --contribute-vram-gb 4.0 --data-dir C:\harmony\gtx1660 `
-  --no-lan-discovery --bootstrap-peers 192.168.0.10:7777 contribute
+# Terminal 1 — Windows GPU 0
+.\harmony.exe --listen-addr 0.0.0.0:7777 --gpu-index 0 `
+  --candle-model C:\models\Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf `
+  --offload-mode auto --moe-split-mode auto --moe-cpu-repack auto --moe-expert-replicas 2 `
+  --wire-quant aswt-int8 --spillover-policy gpu-preferred --no-lan-discovery `
+  --layers auto --data-dir C:\harmony\gpu0 --bootstrap-peers 192.168.0.10:7777 contribute
 
-# Terminal 2 — GTX 1070 (PCI index 1, layers [20..28))
-$env:CUDA_DEVICE_ORDER = "PCI_BUS_ID"
-$env:CUDA_VISIBLE_DEVICES = "1"
-.\harmony.exe --listen-addr 0.0.0.0:7778 --hf-model Qwen/Qwen2.5-Coder-1.5B-Instruct `
-  --hf-revision 2e1fd397ee46e1388853d2af2c993145b0f1098a --hf-cache-dir C:\harmony\hf-cache `
-  --layers 20-28 --contribute-vram-gb 6.5 --data-dir C:\harmony\gtx1070 `
-  --no-lan-discovery --bootstrap-peers 192.168.0.10:7777 contribute
+# Terminal 2 — Windows GPU 1
+.\harmony.exe --listen-addr 0.0.0.0:7778 --gpu-index 1 `
+  --candle-model C:\models\Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf `
+  --offload-mode auto --moe-split-mode auto --moe-cpu-repack auto --moe-expert-replicas 2 `
+  --wire-quant aswt-int8 --spillover-policy gpu-preferred --no-lan-discovery `
+  --layers auto --data-dir C:\harmony\gpu1 --bootstrap-peers 192.168.0.10:7777 contribute
 ```
+
+**Startup order (`--rebalance-on-join=false`):**
+1. Start or restart `harmony-gateway` (with `harmony-worker` scaled to `0` if you want GPUs to lead).
+2. Start the Windows GPU workers and wait for `connected to bootstrap peer`.
+3. Scale `harmony-worker` to `1` once the GPU workers are connected so `plan_epoch=1` converges cleanly with `overlaps=0, gaps=0`.
+
+**Quick verification:**
+
+```bash
+# 1. Confirm converged Cluster Plan Table in gateway logs
+kubectl logs deploy/harmony-gateway | grep -A 8 "Cluster Plan Table"
+
+# 2. Check readiness, swarm status, and run a chat smoke test
+curl -kfsS https://127.0.0.1:8787/readyz
+curl -kfsS -H "Authorization: Bearer <API_KEY>" https://127.0.0.1:8787/v1/swarm/status
+curl -kfsS -H "Authorization: Bearer <API_KEY>" -H "Content-Type: application/json" \
+  https://127.0.0.1:8787/v1/chat/completions \
+  -d '{"model":"swarm-auto","max_tokens":32,"messages":[{"role":"user","content":"ping"}]}'
+```
+
+> **Known Limitations:** On hosts with multiple GPUs, automatic VRAM pledging currently sums free VRAM across detected GPUs even when targeting a single `--gpu-index`; tune balance with manual `--layers` ranges or `--contribute-vram-gb` if needed. Peers that initially join as `Standby` under `--rebalance-on-join=false` may need a restart to pick up a later `plan_epoch` assignment after a coordinator replan.
 
 When scaling the Kubernetes cluster to zero while idle:
 
