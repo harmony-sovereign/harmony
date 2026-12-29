@@ -22,6 +22,8 @@ fn stage(id: &str, start: u16, end: u16) -> PeerCapability {
         specialization: protocol::ComputeSpecialization::default(),
         advertised_adapters: Vec::new(),
         activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+        build_sha: None,
+        compiled_backends: Vec::new(),
     }
 }
 

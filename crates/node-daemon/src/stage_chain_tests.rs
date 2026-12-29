@@ -59,6 +59,8 @@ fn cap(peer_id: &str, listen_addr: String, start: u16, end: u16) -> PeerCapabili
         specialization: protocol::ComputeSpecialization::default(),
         advertised_adapters: Vec::new(),
         activation_wire_version: ACTIVATION_WIRE_VERSION,
+        build_sha: None,
+        compiled_backends: Vec::new(),
     }
 }
 

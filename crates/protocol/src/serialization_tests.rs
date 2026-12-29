@@ -37,6 +37,8 @@ fn capability() -> PeerCapability {
         specialization: ComputeSpecialization::PrefillHeavy,
         advertised_adapters: vec![adapter_descriptor()],
         activation_wire_version: ACTIVATION_WIRE_VERSION,
+        build_sha: Some("abc123def456".into()),
+        compiled_backends: vec!["cpu".into()],
     }
 }
 

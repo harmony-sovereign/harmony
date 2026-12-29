@@ -133,6 +133,8 @@ fn sample_peer_capability(available_vram_mb: u32) -> PeerCapability {
         specialization: ComputeSpecialization::Balanced,
         advertised_adapters: Vec::new(),
         activation_wire_version: 1,
+        build_sha: None,
+        compiled_backends: Vec::new(),
     }
 }
 

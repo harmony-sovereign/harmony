@@ -13,9 +13,10 @@ use node_daemon::cli::swarm_config::{
     parse_invite_ttl, resolve_identity_for_port, rotate_cluster_secret, SwarmJoinUri,
     CLUSTER_SECRET_FILENAME,
 };
+use node_daemon::cli::print_config::format_effective_config;
 use node_daemon::cli::warn_if_cli_secret_args;
 use node_daemon::cli::wizard::{detect_wizard_hardware, run_wizard_with_opts, WizardRunOpts};
-use node_daemon::cli::{CliArgs, CliCommand, Config};
+use node_daemon::cli::{CliArgs, CliCommand, Config, NodeMode};
 use node_daemon::onboarding::{
     apply_saved_profile_to_config, run_scan_command, run_setup_wizard, ScanCommandOpts,
 };
@@ -323,6 +324,15 @@ async fn main() -> Result<()> {
         let open = cfg.open_dashboard;
         (cfg, None, open)
     };
+
+    if config.print_config {
+        print!("{}", format_effective_config(&config));
+        return Ok(());
+    }
+
+    if config.serve_http || matches!(config.mode, NodeMode::SwarmNode | NodeMode::Hybrid) {
+        print!("{}", format_effective_config(&config));
+    }
 
     let serve_http = config.serve_http;
     let http_listen_addr = config.http_listen_addr.clone();

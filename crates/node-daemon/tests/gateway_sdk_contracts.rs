@@ -1474,6 +1474,8 @@ async fn test_readyz_reports_warming_up_then_ready_without_auth_or_sensitive_met
             specialization: protocol::ComputeSpecialization::default(),
             advertised_adapters: Vec::new(),
             activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+            build_sha: None,
+            compiled_backends: Vec::new(),
         },
         role: NodeRole::ComputeWorker,
         load: LoadMetrics::default(),

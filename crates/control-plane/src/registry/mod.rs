@@ -680,6 +680,8 @@ impl PeerRegistry {
                         specialization: protocol::ComputeSpecialization::default(),
                         advertised_adapters: Vec::new(),
                         activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+                        build_sha: None,
+                        compiled_backends: Vec::new(),
                     },
                     role: NodeRole::ComputeWorker,
                     load: LoadMetrics::default(),

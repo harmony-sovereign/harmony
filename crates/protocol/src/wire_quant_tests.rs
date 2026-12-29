@@ -127,6 +127,8 @@ fn cap_with_wire(activation_wire_version: u8, quantization_capable: bool) -> cra
         specialization: crate::ComputeSpecialization::Balanced,
         advertised_adapters: Vec::new(),
         activation_wire_version,
+        build_sha: None,
+        compiled_backends: Vec::new(),
     }
 }
 

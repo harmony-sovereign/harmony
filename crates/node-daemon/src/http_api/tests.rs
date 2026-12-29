@@ -88,6 +88,8 @@ fn peer(id: &str, total: Option<u16>) -> PeerCapability {
         specialization: protocol::ComputeSpecialization::default(),
         advertised_adapters: vec![],
         activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+        build_sha: None,
+        compiled_backends: Vec::new(),
     }
 }
 
@@ -137,6 +139,8 @@ pub(super) async fn test_state(api_key: Option<String>) -> HttpApiState {
         specialization: protocol::ComputeSpecialization::default(),
         advertised_adapters: vec![],
         activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+        build_sha: None,
+        compiled_backends: Vec::new(),
     });
     net.enable_local_hosting().unwrap();
 
@@ -734,6 +738,8 @@ async fn test_chatml_im_end_halts_and_default_repetition_penalty_is_1_1() {
         specialization: protocol::ComputeSpecialization::default(),
         advertised_adapters: vec![],
         activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+        build_sha: None,
+        compiled_backends: Vec::new(),
     });
     net.enable_local_hosting().unwrap();
 
@@ -888,6 +894,8 @@ pub(super) async fn test_state_with_counting_engine(
         specialization: protocol::ComputeSpecialization::default(),
         advertised_adapters: vec![],
         activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+        build_sha: None,
+        compiled_backends: Vec::new(),
     });
     net.enable_local_hosting().unwrap();
 
@@ -1107,6 +1115,8 @@ fn test_aggregate_cluster_kv_computes_weighted_ratio_and_summed_saved_bytes() {
             specialization: protocol::ComputeSpecialization::default(),
             advertised_adapters: Vec::new(),
             activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+            build_sha: None,
+            compiled_backends: Vec::new(),
         },
         role: NodeRole::ComputeWorker,
         load: LoadMetrics {
@@ -1194,6 +1204,8 @@ async fn test_swarm_status_exposes_stage_forward_steps_rag_silos_and_governance_
             specialization: protocol::ComputeSpecialization::default(),
             advertised_adapters: Vec::new(),
             activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+            build_sha: None,
+            compiled_backends: Vec::new(),
         },
         role: NodeRole::Hybrid,
         load: LoadMetrics {
@@ -2730,3 +2742,33 @@ async fn security_audit_logs_emit_structured_events_for_auth_rate_limit_credenti
     state.net.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_swarm_status_exposes_build_sha_and_compiled_backends_additively() {
+    let state = test_state(None).await;
+    let resp = status(
+        State(state.clone()),
+        None,
+        "/v1/swarm/status?format=json".parse().unwrap(),
+        accepts("application/json"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = response_json(resp).await;
+    assert_eq!(
+        body["build_sha"].as_str(),
+        Some(crate::cli::HARMONY_GIT_SHA)
+    );
+    let top_backends = body["compiled_backends"]
+        .as_array()
+        .expect("top-level compiled_backends array");
+    assert!(top_backends.iter().any(|b| b.as_str() == Some("cpu")));
+
+    let peers = body["peers"].as_array().expect("peers array");
+    assert!(!peers.is_empty());
+    assert!(peers[0].get("build_sha").is_some());
+    assert!(peers[0].get("compiled_backends").is_some());
+
+    state.net.shutdown().await;
+}
+

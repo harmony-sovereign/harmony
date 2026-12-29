@@ -49,7 +49,9 @@ use latency_engine::ActivationQuantizer;
 pub use membership::{
     compute_auto_layer_gap_diagnostic, format_auto_layer_gap_warning, AutoLayerGapDiagnostic,
 };
-use membership::{node_role, resolve_addr, spawn_load_reporter, spawn_session_reaper};
+use membership::{
+    node_role, resolve_addr, spawn_load_reporter, spawn_membership_supervisor, spawn_session_reaper,
+};
 use protocol::{
     DraftGenerator, ExecutionMode, InferenceEngine, KvMemoryStats, LayerRange, QueryAnswerer,
 };
@@ -808,6 +810,16 @@ impl Orchestrator {
             node.handler.clone(),
             ping,
             shutdown_rx,
+        ));
+        node.tasks.push(spawn_membership_supervisor(
+            node.net.clone(),
+            node.config.bootstrap_peers.clone(),
+            node.config.dns_seed.clone(),
+            node.range.clone(),
+            node.knowledge.as_ref().is_some_and(|k| !k.is_empty()),
+            node.config.rag_private,
+            ping,
+            node.shutdown_tx.subscribe(),
         ));
         if node.config.session_ttl_secs > 0 {
             let ttl = Duration::from_secs(node.config.session_ttl_secs.max(1));

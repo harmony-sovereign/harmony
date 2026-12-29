@@ -13,13 +13,14 @@ use control_plane::ControlPlaneNetwork;
 use protocol::{
     ExecutionMode, InferenceEngine, KvQuantMode, LayerRange, LoadMetrics, NodeRole, PeerCapability,
 };
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use sysinfo::System;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
+use tracing::{debug, error, info, warn};
 
 pub(super) fn node_role(mode: NodeMode, kind: EngineKind, has_knowledge: bool) -> NodeRole {
     match (mode.role(), kind, has_knowledge) {
@@ -497,6 +498,8 @@ impl Orchestrator {
             ),
             advertised_adapters: self.handler.adapter_store().descriptors(),
             activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+            build_sha: Some(crate::cli::HARMONY_GIT_SHA.to_string()),
+            compiled_backends: crate::cli::compiled_backends_list(),
         };
         self.net.set_local_capability(capability);
         if !self.config.rag_private {
@@ -944,6 +947,339 @@ pub fn format_auto_layer_gap_warning(diag: &AutoLayerGapDiagnostic) -> String {
         diag.min_vram_mb_fp16,
         f64::from(diag.min_vram_mb_fp16) / 1024.0,
     )
+}
+
+/// Exponential backoff with `±20%` jitter for worker auto-re-registration.
+///
+/// Starts at `500 ms`, doubles up to `15s` for transient network/restart errors
+/// (or `60s` for explicit auth/allowlist rejections), and resets to `500 ms` on
+/// `accepted=1`.
+#[derive(Debug, Clone)]
+pub struct ReconnectBackoff {
+    current_ms: u64,
+    attempts: u32,
+}
+
+impl Default for ReconnectBackoff {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReconnectBackoff {
+    pub const INITIAL_MS: u64 = 500;
+    pub const MAX_TRANSIENT_MS: u64 = 15_000;
+    pub const MAX_AUTH_MS: u64 = 60_000;
+
+    /// Create a new backoff starting at `500 ms`.
+    pub fn new() -> Self {
+        Self {
+            current_ms: Self::INITIAL_MS,
+            attempts: 0,
+        }
+    }
+
+    /// Number of failed attempts since the last reset.
+    pub fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    /// Reset backoff to `500 ms` and zero attempts after a successful registration.
+    pub fn reset(&mut self) {
+        self.current_ms = Self::INITIAL_MS;
+        self.attempts = 0;
+    }
+
+    /// Compute the next delay with `±20%` jitter and advance the exponential state.
+    pub fn next_delay(&mut self, auth_rejected: bool) -> Duration {
+        let mut rand_byte = [0u8; 1];
+        let jitter_pct: i64 = if getrandom::getrandom(&mut rand_byte).is_ok() {
+            (i64::from(rand_byte[0]) % 41) - 20
+        } else {
+            0
+        };
+        self.next_delay_with_jitter_pct(auth_rejected, jitter_pct)
+    }
+
+    /// Deterministic variant of [`Self::next_delay`] for unit testing (`jitter_pct` clamped to `-20..=20`).
+    pub fn next_delay_with_jitter_pct(&mut self, auth_rejected: bool, jitter_pct: i64) -> Duration {
+        let cap = if auth_rejected {
+            Self::MAX_AUTH_MS
+        } else {
+            Self::MAX_TRANSIENT_MS
+        };
+        let base = self.current_ms.min(cap);
+        let clamped_pct = jitter_pct.clamp(-20, 20);
+        let jittered = ((base as i64 * (100 + clamped_pct)) / 100).max(100) as u64;
+        self.current_ms = self.current_ms.saturating_mul(2).min(cap);
+        self.attempts = self.attempts.saturating_add(1);
+        Duration::from_millis(jittered)
+    }
+}
+
+/// Return `true` when an error message represents an explicit authentication,
+/// cluster-secret, or allowlist rejection (as opposed to transient unreachability
+/// or `"unknown peer, register first"`).
+pub fn is_auth_rejection_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("unknown peer") {
+        return false;
+    }
+    lower.contains("cluster key")
+        || lower.contains("admission")
+        || lower.contains("allowlist")
+        || lower.contains("revoked")
+        || lower.contains("join rejected")
+}
+
+/// Check registered remote peers for build SHA mismatches against `gateway_sha`
+/// (or SHA changes across reconnects) and emit `warn!` logs without rejecting peers.
+pub(crate) fn check_and_warn_peer_build_shas(
+    seen: &mut HashMap<String, Option<String>>,
+    peers: &[PeerCapability],
+    local_peer_id: &str,
+    gateway_sha: &str,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for peer in peers {
+        if peer.peer_id == local_peer_id {
+            continue;
+        }
+        let host_ip = peer
+            .listen_addr
+            .split(':')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown");
+        match seen.get(&peer.peer_id) {
+            None => {
+                if let Some(peer_sha) = peer.build_sha.as_deref() {
+                    if peer_sha != gateway_sha
+                        && peer_sha != "unknown"
+                        && gateway_sha != "unknown"
+                    {
+                        let msg = format!(
+                            "peer {} ({host_ip}) registered with build_sha={peer_sha} != gateway_sha={gateway_sha}",
+                            short(&peer.peer_id)
+                        );
+                        warn!(
+                            peer = %short(&peer.peer_id),
+                            host_ip = %host_ip,
+                            peer_sha = %peer_sha,
+                            gateway_sha = %gateway_sha,
+                            "peer build SHA mismatch (warn-only)"
+                        );
+                        warnings.push(msg);
+                    }
+                }
+                seen.insert(peer.peer_id.clone(), peer.build_sha.clone());
+            }
+            Some(prev_sha) if prev_sha != &peer.build_sha => {
+                let msg = format!(
+                    "peer {} ({host_ip}) reconnected with changed build_sha: {:?} -> {:?}",
+                    short(&peer.peer_id),
+                    prev_sha,
+                    peer.build_sha
+                );
+                warn!(
+                    peer = %short(&peer.peer_id),
+                    host_ip = %host_ip,
+                    prev_sha = ?prev_sha,
+                    new_sha = ?peer.build_sha,
+                    gateway_sha = %gateway_sha,
+                    "peer reconnected with changed build SHA"
+                );
+                warnings.push(msg);
+                seen.insert(peer.peer_id.clone(), peer.build_sha.clone());
+            }
+            _ => {}
+        }
+    }
+    warnings
+}
+
+async fn attempt_bootstrap_reregister(
+    net: &Arc<ControlPlaneNetwork>,
+    bootstrap_specs: &[String],
+    dns_seeds: &[String],
+    range: &Arc<std::sync::RwLock<Option<LayerRange>>>,
+    has_knowledge: bool,
+    rag_private: bool,
+    backoff: &mut ReconnectBackoff,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    loop {
+        for spec in bootstrap_specs {
+            let _ = net.connect_bootstrap(spec).await;
+        }
+        if !dns_seeds.is_empty() {
+            let _ = net.bootstrap_dns_seeds().await;
+        }
+
+        match net.register_with_bootstrap().await {
+            Ok(accepted) if accepted > 0 => {
+                if has_knowledge && !rag_private {
+                    let _ = net.publish_knowledge().await;
+                }
+                let attempts = backoff.attempts().saturating_add(1);
+                let span = range.read().ok().and_then(|g| *g);
+                match span {
+                    Some(r) => info!(
+                        accepted,
+                        attempts,
+                        start = r.start,
+                        end = r.end,
+                        "re-registered with gateway accepted={accepted} after {attempts} attempts, layers=[{},{})",
+                        r.start,
+                        r.end
+                    ),
+                    None => info!(
+                        accepted,
+                        attempts,
+                        "re-registered with gateway accepted={accepted} after {attempts} attempts"
+                    ),
+                }
+                backoff.reset();
+                return true;
+            }
+            Ok(_) => {
+                let delay = backoff.next_delay(false);
+                debug!(
+                    attempt = backoff.attempts(),
+                    backoff_ms = delay.as_millis() as u64,
+                    "gateway returned accepted=0; backing off"
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = shutdown.changed() => return false,
+                }
+            }
+            Err(err) => {
+                let err_str = err.to_string();
+                let auth_rejected = is_auth_rejection_error(&err_str);
+                let delay = backoff.next_delay(auth_rejected);
+                if auth_rejected {
+                    error!(
+                        attempt = backoff.attempts(),
+                        backoff_ms = delay.as_millis() as u64,
+                        error = %err_str,
+                        "gateway rejected re-registration (auth/allowlist); retrying with slow backoff"
+                    );
+                } else {
+                    info!(
+                        attempt = backoff.attempts(),
+                        backoff_ms = delay.as_millis() as u64,
+                        error = %err_str,
+                        "re-registration attempt failed; backing off"
+                    );
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = shutdown.changed() => return false,
+                }
+            }
+        }
+    }
+}
+
+/// Background supervisor that:
+/// 1. Watches for peer build SHA mismatches / changes on the gateway registry.
+/// 2. Detects gateway restarts or transport drops and drives exponential-backoff
+///    auto-re-registration for `contribute` / worker nodes.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn_membership_supervisor(
+    net: Arc<ControlPlaneNetwork>,
+    bootstrap_specs: Vec<String>,
+    dns_seeds: Vec<String>,
+    range: Arc<std::sync::RwLock<Option<LayerRange>>>,
+    has_knowledge: bool,
+    rag_private: bool,
+    probe_interval: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(probe_interval.max(Duration::from_millis(500)));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut seen_shas: HashMap<String, Option<String>> = HashMap::new();
+        let mut consecutive_failures: u32 = 0;
+        let mut backoff = ReconnectBackoff::new();
+
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {}
+                _ = shutdown.changed() => return,
+            }
+
+            let registered = net.registry().registered();
+            let _ = check_and_warn_peer_build_shas(
+                &mut seen_shas,
+                &registered,
+                net.local_peer_id(),
+                crate::cli::HARMONY_GIT_SHA,
+            );
+
+            if bootstrap_specs.is_empty() && dns_seeds.is_empty() {
+                continue;
+            }
+
+            let current_bootstrap = net.bootstrap_peers();
+            let mut needs_reregister = current_bootstrap.is_empty();
+            let mut loss_reason = if current_bootstrap.is_empty() {
+                Some("no active bootstrap peers".to_string())
+            } else {
+                None
+            };
+
+            for peer in &current_bootstrap {
+                if !net.transport().is_connected(peer) {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    needs_reregister = true;
+                    loss_reason = Some(format!("transport disconnected from {}", short(peer)));
+                    break;
+                }
+                if let Err(err) = net.ping_peer(peer).await {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    if consecutive_failures >= 2 {
+                        needs_reregister = true;
+                        loss_reason = Some(format!(
+                            "bootstrap probe failed {} consecutive times on {}: {err}",
+                            consecutive_failures,
+                            short(peer)
+                        ));
+                        break;
+                    }
+                } else {
+                    consecutive_failures = 0;
+                }
+            }
+
+            if !needs_reregister {
+                continue;
+            }
+
+            warn!(
+                reason = %loss_reason.as_deref().unwrap_or("bootstrap connection lost"),
+                bootstrap_peers = ?bootstrap_specs,
+                "lost gateway registration/connectivity; starting auto-re-registration"
+            );
+
+            if !attempt_bootstrap_reregister(
+                &net,
+                &bootstrap_specs,
+                &dns_seeds,
+                &range,
+                has_knowledge,
+                rag_private,
+                &mut backoff,
+                &mut shutdown,
+            )
+            .await
+            {
+                return;
+            }
+            consecutive_failures = 0;
+        }
+    })
 }
 
 #[cfg(test)]

@@ -116,6 +116,8 @@ pub struct Config {
     pub invite_sig: Option<zeroize::Zeroizing<String>>,
     pub allow_unauthenticated_cluster: bool,
     pub join_uri_parse_error: Option<String>,
+    /// Redacted `--join` URI (with `?token=` masked) for display in `--print-config` / banners.
+    pub join_uri_redacted: Option<String>,
     pub allowed_peers: Vec<String>,
     pub allowed_peers_file: Option<PathBuf>,
     pub dns_seed: Vec<String>,
@@ -198,6 +200,8 @@ pub struct Config {
     pub moe: super::moe_args::MoeCliConfig,
     /// Internal flag preventing recursive supervision in child worker processes (`--supervisor-child`).
     pub supervisor_child: bool,
+    /// Dry-run flag: print redacted effective config and exit 0.
+    pub print_config: bool,
 }
 
 pub(crate) fn env_optional_bool(name: &str) -> Option<bool> {
@@ -378,6 +382,7 @@ impl Default for Config {
             invite_sig: None,
             allow_unauthenticated_cluster: false,
             join_uri_parse_error: None,
+            join_uri_redacted: None,
             allowed_peers: Vec::new(),
             allowed_peers_file: None,
             dns_seed: Vec::new(),
@@ -420,6 +425,7 @@ impl Default for Config {
             pcie_h2d_gbps: None,
             moe: super::moe_args::MoeCliConfig::default(),
             supervisor_child: false,
+            print_config: false,
         }
     }
 }
@@ -685,9 +691,11 @@ impl From<CliArgs> for Config {
         }
         let mut bootstrap_peers = a.bootstrap_peers;
         let mut join_uri_parse_error = None;
+        let mut join_uri_redacted = None;
         let mut invite_exp_sec = None;
         let mut invite_sig = None;
         if let Some(raw_join) = a.join.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            join_uri_redacted = Some(super::print_config::redact_swarm_uri(raw_join));
             match super::swarm_config::parse_swarm_uri(raw_join) {
                 Ok(parsed) => {
                     let target = parsed.to_bootstrap_peer();
@@ -940,6 +948,7 @@ impl From<CliArgs> for Config {
             invite_sig,
             allow_unauthenticated_cluster: a.allow_unauthenticated_cluster,
             join_uri_parse_error,
+            join_uri_redacted,
             allowed_peers: a.allowed_peers,
             allowed_peers_file: a.allowed_peers_file.or_else(|| {
                 std::env::var("HARMONY_ALLOWED_PEERS_FILE")
@@ -1078,6 +1087,7 @@ impl From<CliArgs> for Config {
                 a.moe_max_migration_mb,
             ),
             supervisor_child: a.supervisor_child,
+            print_config: a.print_config,
         }
     }
 }

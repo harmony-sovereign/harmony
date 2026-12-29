@@ -5,8 +5,43 @@ pub(crate) mod config;
 pub mod launch;
 mod launch_anim;
 pub mod moe_args;
+pub mod print_config;
 pub mod swarm_config;
 pub mod wizard;
+
+/// Short Git SHA embedded at compile time (`HARMONY_GIT_SHA`).
+pub const HARMONY_GIT_SHA: &str = env!("HARMONY_GIT_SHA");
+/// Full 40-character Git SHA embedded at compile time (`HARMONY_GIT_SHA_FULL`).
+pub const HARMONY_GIT_SHA_FULL: &str = env!("HARMONY_GIT_SHA_FULL");
+/// Comma-separated compiled compute backends (`HARMONY_BACKENDS`).
+pub const HARMONY_BACKENDS: &str = env!("HARMONY_BACKENDS");
+/// Cargo build profile (`HARMONY_BUILD_PROFILE`).
+pub const HARMONY_BUILD_PROFILE: &str = env!("HARMONY_BUILD_PROFILE");
+/// Rust target triple (`HARMONY_TARGET`).
+pub const HARMONY_TARGET: &str = env!("HARMONY_TARGET");
+/// Formatted version banner printed by `harmony --version`.
+pub const HARMONY_VERSION_BANNER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("HARMONY_GIT_SHA"),
+    " | backends: ",
+    env!("HARMONY_BACKENDS"),
+    " | ",
+    env!("HARMONY_TARGET"),
+    " ",
+    env!("HARMONY_BUILD_PROFILE"),
+    ")"
+);
+
+/// Return the compiled compute backends as a `Vec<String>`.
+pub fn compiled_backends_list() -> Vec<String> {
+    HARMONY_BACKENDS
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
 
 pub use config::Config;
 pub use moe_args::MoeCliConfig;
@@ -277,7 +312,7 @@ pub(super) fn listen_addr_is_local_or_private(addr: &str) -> bool {
 }
 
 #[derive(Parser, Debug, Clone)]
-#[command(name = "harmony", version)]
+#[command(name = "harmony", version = HARMONY_VERSION_BANNER, long_version = HARMONY_VERSION_BANNER)]
 #[command(about = "Decentralized Peer-to-Peer Generative AI & Federated Knowledge Network")]
 pub struct CliArgs {
     #[command(subcommand)]
@@ -945,6 +980,10 @@ pub struct CliArgs {
     /// Internal guard flag set by the multi-GPU supervisor when spawning per-GPU child workers.
     #[arg(long, hide = true, action = ArgAction::SetTrue, global = true)]
     pub supervisor_child: bool,
+
+    /// Print the redacted effective configuration and exit 0 without binding sockets or downloading models.
+    #[arg(long, action = ArgAction::SetTrue, global = true)]
+    pub print_config: bool,
 }
 
 impl CliArgs {
@@ -992,6 +1031,7 @@ impl CliArgs {
             && !self.rotate_token
             && !self.rotate_all_secrets
             && self.export_credentials.is_none()
+            && !self.print_config
     }
 }
 

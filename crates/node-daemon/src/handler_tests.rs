@@ -821,6 +821,8 @@ async fn handler_negotiates_aswt_int8_with_v1_peer_and_falls_back_to_fp16_for_le
         answers_subqueries: false,
         advertised_models: Vec::new(),
         advertised_adapters: Vec::new(),
+        build_sha: None,
+        compiled_backends: Vec::new(),
     };
     net.registry()
         .register(
@@ -918,6 +920,8 @@ async fn handler_negotiates_aswt_int8_with_v1_peer_and_falls_back_to_fp16_for_le
         answers_subqueries: false,
         advertised_models: Vec::new(),
         advertised_adapters: Vec::new(),
+        build_sha: None,
+        compiled_backends: Vec::new(),
     };
     net.registry()
         .register(
@@ -1045,6 +1049,8 @@ async fn chained_two_stage_forward_reports_both_stages_compute_micros_network_mi
         answers_subqueries: false,
         advertised_models: Vec::new(),
         advertised_adapters: Vec::new(),
+        build_sha: None,
+        compiled_backends: Vec::new(),
     };
     net0.registry()
         .register(

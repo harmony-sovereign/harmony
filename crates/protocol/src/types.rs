@@ -733,6 +733,14 @@ pub struct PeerCapability {
     /// Inner binary activation frame version supported by this peer (`1` when upgraded).
     #[serde(default)]
     pub activation_wire_version: u8,
+
+    /// Short Git SHA of the running binary (e.g. `"abc123def456"` or `"unknown"`).
+    #[serde(default)]
+    pub build_sha: Option<String>,
+
+    /// Compiled compute backends advertised by this peer (e.g. `["cuda", "cpu"]`).
+    #[serde(default)]
+    pub compiled_backends: Vec<String>,
 }
 
 impl PeerCapability {

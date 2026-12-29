@@ -55,7 +55,17 @@ impl Orchestrator {
             );
         }
         if self.config.serve_http {
-            println!("http api:  http://{}", self.config.http_listen_addr);
+            let urls = crate::cli::launch::resolve_dashboard_urls(
+                &self.config.http_listen_addr,
+                Some(crate::cli::swarm_config::detect_primary_lan_ip()),
+                self.http_tls_enabled,
+            );
+            let base = urls
+                .lan_url
+                .as_deref()
+                .unwrap_or(&urls.loopback_url)
+                .trim_end_matches("/dashboard");
+            println!("http api:  {base}");
         }
 
         if self.config.run_bench {

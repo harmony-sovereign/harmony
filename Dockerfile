@@ -4,7 +4,9 @@
 FROM rust:1.100-bookworm AS builder
 
 ARG FEATURES=""
+ARG HARMONY_GIT_SHA=unknown
 ARG TARGETARCH
+ENV HARMONY_GIT_SHA=${HARMONY_GIT_SHA}
 WORKDIR /src
 
 # Pre-copy manifests to maximize Docker layer caching for dependency builds.

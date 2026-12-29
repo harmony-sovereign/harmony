@@ -48,6 +48,8 @@ fn stream_class_priorities_and_message_mapping() {
             specialization: protocol::ComputeSpecialization::Balanced,
             advertised_adapters: vec![],
             activation_wire_version: 1,
+            build_sha: None,
+            compiled_backends: Vec::new(),
         },
         load: protocol::LoadMetrics {
             cpu_load_pct: 0.0,

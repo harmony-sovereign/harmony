@@ -334,7 +334,7 @@ pub(super) async fn status(
                         .map(|(_, t)| (t.offload_h2d_ms, t.ram_offloaded_layers))
                 })
                 .unwrap_or((0.0, 0));
-            json!({
+            let mut entry = json!({
                 "peer_id": p.peer_id,
                 "is_local": p.peer_id == state.local_peer_id,
                 "listen_addr": p.listen_addr,
@@ -375,7 +375,12 @@ pub(super) async fn status(
                 "advertised_models": p.advertised_models,
                 "specialization": format!("{:?}", p.specialization),
                 "advertised_adapters": p.advertised_adapters.iter().map(|a| &a.adapter_id).collect::<Vec<_>>(),
-            })
+            });
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("build_sha".to_string(), json!(p.build_sha));
+                obj.insert("compiled_backends".to_string(), json!(p.compiled_backends));
+            }
+            entry
         })
         .collect();
 
@@ -417,6 +422,8 @@ pub(super) async fn status(
                 "advertised_models": [],
                 "specialization": "Balanced",
                 "advertised_adapters": [],
+                "build_sha": Value::Null,
+                "compiled_backends": [],
             }));
         }
     }
@@ -528,7 +535,7 @@ pub(super) async fn status(
     });
 
     let wire_snap = state.net.transport().wire_telemetry();
-    Json(json!({
+    let mut payload = json!({
         "peer_id": state.local_peer_id,
         "known_peers": known_peers,
         "mesh_peers": state.net.mesh_peers().len(),
@@ -578,8 +585,15 @@ pub(super) async fn status(
         "stages": stages,
         "local_model": local_model,
         "peers": peer_details,
-    }))
-    .into_response()
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("build_sha".to_string(), json!(crate::cli::HARMONY_GIT_SHA));
+        obj.insert(
+            "compiled_backends".to_string(),
+            json!(crate::cli::compiled_backends_list()),
+        );
+    }
+    Json(payload).into_response()
 }
 fn execution_mode_label(mode: ExecutionMode) -> &'static str {
     match mode {

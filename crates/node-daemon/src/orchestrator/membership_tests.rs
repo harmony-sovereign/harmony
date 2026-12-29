@@ -33,6 +33,8 @@ fn test_auto_layers_absorbs_small_tail_for_full_28_layer_coverage_when_budget_fi
         specialization: protocol::ComputeSpecialization::Balanced,
         advertised_adapters: Vec::new(),
         activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+        build_sha: None,
+        compiled_backends: Vec::new(),
     };
     reg.register(
         "node-1",
@@ -101,6 +103,8 @@ fn test_auto_layers_does_not_extend_tail_when_memory_budget_exceeded() {
         specialization: protocol::ComputeSpecialization::Balanced,
         advertised_adapters: Vec::new(),
         activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+        build_sha: None,
+        compiled_backends: Vec::new(),
     };
     reg.register(
         "node-1",
@@ -139,3 +143,247 @@ fn test_auto_layers_does_not_extend_tail_when_memory_budget_exceeded() {
     );
     assert_eq!(not_extended, LayerRange { start: 18, end: 26 });
 }
+
+#[test]
+fn reconnect_backoff_doubles_caps_and_distinguishes_auth_rejections() {
+    let mut backoff = ReconnectBackoff::new();
+    assert_eq!(
+        backoff.next_delay_with_jitter_pct(false, 0),
+        Duration::from_millis(500)
+    );
+    assert_eq!(
+        backoff.next_delay_with_jitter_pct(false, 0),
+        Duration::from_millis(1_000)
+    );
+    assert_eq!(
+        backoff.next_delay_with_jitter_pct(false, 0),
+        Duration::from_millis(2_000)
+    );
+    assert_eq!(
+        backoff.next_delay_with_jitter_pct(false, 0),
+        Duration::from_millis(4_000)
+    );
+    assert_eq!(
+        backoff.next_delay_with_jitter_pct(false, 0),
+        Duration::from_millis(8_000)
+    );
+    // Transient cap is 15s (with ±20% jitter).
+    assert_eq!(
+        backoff.next_delay_with_jitter_pct(false, 0),
+        Duration::from_millis(15_000)
+    );
+    let plus20 = backoff.next_delay_with_jitter_pct(false, 20);
+    assert_eq!(plus20, Duration::from_millis(18_000));
+
+    // Reset restores 500ms.
+    backoff.reset();
+    assert_eq!(backoff.attempts(), 0);
+    assert_eq!(
+        backoff.next_delay_with_jitter_pct(false, -20),
+        Duration::from_millis(400)
+    );
+
+    // Auth rejections use the slower 60s cap.
+    assert!(is_auth_rejection_error(
+        "Join rejected: cluster key mismatch"
+    ));
+    assert!(is_auth_rejection_error("peer is not in the allowlist"));
+    assert!(!is_auth_rejection_error("unknown peer, register first"));
+    let mut auth_backoff = ReconnectBackoff::new();
+    for _ in 0..8 {
+        let _ = auth_backoff.next_delay_with_jitter_pct(true, 0);
+    }
+    assert_eq!(
+        auth_backoff.next_delay_with_jitter_pct(true, 0),
+        Duration::from_millis(60_000)
+    );
+}
+
+#[test]
+fn check_and_warn_peer_build_shas_emits_mismatch_and_reconnect_change_warnings() {
+    let mut seen = HashMap::new();
+    let p1 = protocol::PeerCapability {
+        peer_id: "peer-worker-123456".to_string(),
+        available_ram_mb: 8192,
+        available_vram_mb: 0,
+        compute_score: 1.0,
+        rtt_bucket_ms: 1,
+        layer_range: LayerRange { start: 0, end: 14 },
+        quantization_capable: true,
+        uptime_pct: 100.0,
+        execution_mode: ExecutionMode::TensorSlice,
+        listen_addr: "192.168.0.179:7777".to_string(),
+        vocab_fingerprint: 1,
+        answers_subqueries: false,
+        token_input: true,
+        total_layers: Some(28),
+        advertised_models: Vec::new(),
+        specialization: protocol::ComputeSpecialization::Balanced,
+        advertised_adapters: Vec::new(),
+        activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+        build_sha: Some("deadbeef1111".to_string()),
+        compiled_backends: vec!["cuda".to_string(), "cpu".to_string()],
+    };
+    let warnings = check_and_warn_peer_build_shas(
+        &mut seen,
+        &[p1.clone()],
+        "gateway-local",
+        "cafebabe2222",
+    );
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("192.168.0.179"));
+    assert!(warnings[0].contains("deadbeef1111"));
+    assert!(warnings[0].contains("cafebabe2222"));
+
+    // Same SHA on next tick emits zero duplicate warnings.
+    let warnings2 = check_and_warn_peer_build_shas(
+        &mut seen,
+        &[p1.clone()],
+        "gateway-local",
+        "cafebabe2222",
+    );
+    assert!(warnings2.is_empty());
+
+    // Changed SHA on reconnect emits a warning.
+    let mut p1_updated = p1;
+    p1_updated.build_sha = Some("cafebabe2222".to_string());
+    let warnings3 = check_and_warn_peer_build_shas(
+        &mut seen,
+        &[p1_updated],
+        "gateway-local",
+        "cafebabe2222",
+    );
+    assert_eq!(warnings3.len(), 1);
+    assert!(warnings3[0].contains("changed build_sha"));
+}
+
+
+#[tokio::test]
+async fn worker_auto_reregisters_after_gateway_state_wipe_without_duplicates_and_stops_on_cancel() {
+    use control_plane::{
+        ControlPlaneNetwork, LayerPlan, NetworkConfig, RequestHandler, TransportConfig,
+    };
+    use protocol::Message;
+
+    struct NoopHandler;
+    #[async_trait::async_trait]
+    impl RequestHandler for NoopHandler {
+        async fn handle(&self, _from: &protocol::PeerId, _msg: Message) -> Message {
+            Message::Ack(protocol::Ack)
+        }
+    }
+
+    let gw_cfg = NetworkConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        plan: LayerPlan {
+            total_layers: 16,
+            layer_mem_mb: 16,
+            max_slice_layers: 16,
+            vocab_fingerprint: 1,
+        },
+        lan_discovery: false,
+        dns_seeds: Vec::new(),
+        transport: TransportConfig {
+            connect_timeout: Duration::from_secs(2),
+            request_timeout: Duration::from_secs(2),
+            ..TransportConfig::default()
+        },
+        ..NetworkConfig::default()
+    };
+    let gw = ControlPlaneNetwork::start(gw_cfg, Arc::new(NoopHandler))
+        .await
+        .unwrap();
+    let gw_addr = gw.local_addr().unwrap();
+    let gw_spec = format!("{}@{gw_addr}", gw.local_peer_id());
+
+    let worker_cfg = NetworkConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        plan: LayerPlan {
+            total_layers: 16,
+            layer_mem_mb: 16,
+            max_slice_layers: 16,
+            vocab_fingerprint: 1,
+        },
+        lan_discovery: false,
+        dns_seeds: Vec::new(),
+        transport: TransportConfig {
+            connect_timeout: Duration::from_secs(2),
+            request_timeout: Duration::from_secs(2),
+            ..TransportConfig::default()
+        },
+        ..NetworkConfig::default()
+    };
+    let worker = ControlPlaneNetwork::start(worker_cfg, Arc::new(NoopHandler))
+        .await
+        .unwrap();
+    worker.connect_bootstrap(&gw_spec).await.unwrap();
+    let worker_cap = protocol::PeerCapability {
+        peer_id: worker.local_peer_id().clone(),
+        available_ram_mb: 4096,
+        available_vram_mb: 0,
+        compute_score: 1.0,
+        rtt_bucket_ms: 1,
+        layer_range: LayerRange { start: 0, end: 16 },
+        quantization_capable: true,
+        uptime_pct: 100.0,
+        execution_mode: ExecutionMode::TensorSlice,
+        listen_addr: String::new(),
+        vocab_fingerprint: 1,
+        answers_subqueries: false,
+        token_input: true,
+        total_layers: Some(16),
+        advertised_models: vec!["test-model".to_string()],
+        specialization: protocol::ComputeSpecialization::Balanced,
+        advertised_adapters: Vec::new(),
+        activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+        build_sha: Some("abc123def456".to_string()),
+        compiled_backends: vec!["cpu".to_string()],
+    };
+    worker.set_local_capability(worker_cap);
+    assert_eq!(worker.register_with_bootstrap().await.unwrap(), 1);
+    assert_eq!(gw.registry().registered().len(), 1);
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let range = Arc::new(std::sync::RwLock::new(Some(LayerRange { start: 0, end: 16 })));
+    let sup = spawn_membership_supervisor(
+        worker.clone(),
+        vec![gw_spec.clone()],
+        Vec::new(),
+        range,
+        false,
+        false,
+        Duration::from_millis(500),
+        shutdown_rx,
+    );
+
+    // Simulate gateway restart / state wipe: remove worker from gateway registry & disconnect.
+    gw.registry().remove(worker.local_peer_id());
+    gw.transport().disconnect(worker.local_peer_id());
+    assert_eq!(gw.registry().registered().len(), 0);
+
+    // Wait for supervisor to detect disconnect and re-register cleanly.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if gw.registry().contains(worker.local_peer_id()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        gw.registry().contains(worker.local_peer_id()),
+        "worker must auto-re-register after gateway state wipe"
+    );
+    // Idempotent: no duplicate peer entries.
+    assert_eq!(gw.registry().registered().len(), 1);
+
+    // Explicit cancellation stops the retry loop promptly.
+    let _ = shutdown_tx.send(true);
+    tokio::time::timeout(Duration::from_secs(2), sup)
+        .await
+        .expect("supervisor must stop promptly on cancellation")
+        .expect("supervisor task clean exit");
+
+    worker.shutdown().await;
+    gw.shutdown().await;
+}
+
