@@ -95,12 +95,37 @@ pub fn default_gpu_vram_pledge_gb(
     profile: &HardwareProfile,
     gpu_backend_compiled: bool,
 ) -> Option<f64> {
+    default_gpu_vram_pledge_gb_for_indices(profile, gpu_backend_compiled, None)
+}
+
+/// Scoped variant of [`default_gpu_vram_pledge_gb`] that restricts free-VRAM
+/// accounting to `--gpu-index` when provided (or the primary selected GPU on
+/// multi-GPU hosts) instead of summing across all detected GPUs.
+pub fn default_gpu_vram_pledge_gb_for_indices(
+    profile: &HardwareProfile,
+    gpu_backend_compiled: bool,
+    gpu_indices: Option<&[usize]>,
+) -> Option<f64> {
     if !gpu_backend_compiled {
         return None;
     }
-    let usable_mb = profile
-        .free_vram_mb()
-        .saturating_sub(compute_plane::offload::GPU_DISPLAY_RESERVE_MB);
+    let free_vram_mb: u64 = match gpu_indices {
+        Some(indices) if !indices.is_empty() => indices
+            .iter()
+            .filter_map(|&idx| profile.gpus.get(idx))
+            .filter(|g| !g.unified_memory)
+            .map(|g| g.vram_free_mb)
+            .sum(),
+        _ if profile.gpus.len() > 1 => profile
+            .gpus
+            .iter()
+            .filter(|g| !g.unified_memory)
+            .map(|g| g.vram_free_mb)
+            .max()
+            .unwrap_or(0),
+        _ => profile.free_vram_mb(),
+    };
+    let usable_mb = free_vram_mb.saturating_sub(compute_plane::offload::GPU_DISPLAY_RESERVE_MB);
     let whole_gb = usable_mb / 1024;
     (whole_gb >= 1).then(|| f64::from(whole_gb))
 }
@@ -361,7 +386,8 @@ pub(super) async fn build_engine(
         let usable_vram_mb = effective_usable_vram_mb(pledge, config);
         let usable_vram_bytes = u64::from(usable_vram_mb).saturating_mul(1024 * 1024);
         let ram_offload_bytes = u64::from(config.ram_offload_mb).saturating_mul(1024 * 1024);
-        let configure_vram_budget = config.vram_budget_mb.is_some() || config.ram_offload_mb > 0;
+        let configure_vram_budget =
+            config.vram_budget_mb.is_some() || config.ram_offload_mb > 0 || usable_vram_bytes > 0;
         let pledge_clone = *pledge;
         let config_clone = config.clone();
         let tok_ref = tokenizer.clone();
@@ -819,9 +845,13 @@ impl Orchestrator {
         profile.cpu_cores = u32::try_from(effective_cores)
             .unwrap_or(profile.cpu_cores)
             .max(1);
-        let effective_vram_gb = config
-            .contribute_vram_gb
-            .or_else(|| default_gpu_vram_pledge_gb(&profile, GPU_BACKEND_COMPILED));
+        let effective_vram_gb = config.contribute_vram_gb.or_else(|| {
+            default_gpu_vram_pledge_gb_for_indices(
+                &profile,
+                GPU_BACKEND_COMPILED,
+                config.gpu_index.as_deref(),
+            )
+        });
         let resolution =
             profiler::resolve_pledge(&profile, config.contribute_ram_gb, effective_vram_gb);
         info!("detected: {}", profile.summary());

@@ -133,7 +133,11 @@ pub fn resolve_dashboard_urls(
     let parsed = trimmed.parse::<SocketAddr>().ok();
     let port = parsed
         .map(|s| s.port())
-        .or_else(|| trimmed.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()))
+        .or_else(|| {
+            trimmed
+                .rsplit_once(':')
+                .and_then(|(_, p)| p.parse::<u16>().ok())
+        })
         .unwrap_or(8787);
     let is_unspecified = parsed.is_some_and(|s| s.ip().is_unspecified())
         || trimmed.starts_with("0.0.0.0:")

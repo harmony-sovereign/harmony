@@ -505,4 +505,3 @@ fn resolve_dashboard_urls_handles_wildcard_lan_and_loopback_binds() {
     assert!(lo_banner.contains("Dashboard: http://127.0.0.1:8787/dashboard"));
     assert!(!lo_banner.contains("unencrypted on the LAN"));
 }
-

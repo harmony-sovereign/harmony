@@ -132,6 +132,11 @@ pub trait InferenceEngine: Send + Sync {
         (0, 0.0)
     }
 
+    /// Report live Hybrid MoE telemetry (`None` when the backend has no active MoE layers).
+    fn moe_telemetry_snapshot(&self) -> Option<crate::moe::MoeTelemetrySnapshot> {
+        None
+    }
+
     /// Whether this engine prefers `Fp16` over `Int8` on `<= 15 ms` LAN hops
     /// (true for full-scale models whose `hidden_size > 256`).
     fn prefers_lan_fp16(&self) -> bool {

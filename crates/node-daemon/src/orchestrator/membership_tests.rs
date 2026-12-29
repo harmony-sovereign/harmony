@@ -209,39 +209,26 @@ fn check_and_warn_peer_build_shas_emits_mismatch_and_reconnect_change_warnings()
         build_sha: Some("deadbeef1111".to_string()),
         compiled_backends: vec!["cuda".to_string(), "cpu".to_string()],
     };
-    let warnings = check_and_warn_peer_build_shas(
-        &mut seen,
-        &[p1.clone()],
-        "gateway-local",
-        "cafebabe2222",
-    );
+    let warnings =
+        check_and_warn_peer_build_shas(&mut seen, &[p1.clone()], "gateway-local", "cafebabe2222");
     assert_eq!(warnings.len(), 1);
     assert!(warnings[0].contains("192.168.0.179"));
     assert!(warnings[0].contains("deadbeef1111"));
     assert!(warnings[0].contains("cafebabe2222"));
 
     // Same SHA on next tick emits zero duplicate warnings.
-    let warnings2 = check_and_warn_peer_build_shas(
-        &mut seen,
-        &[p1.clone()],
-        "gateway-local",
-        "cafebabe2222",
-    );
+    let warnings2 =
+        check_and_warn_peer_build_shas(&mut seen, &[p1.clone()], "gateway-local", "cafebabe2222");
     assert!(warnings2.is_empty());
 
     // Changed SHA on reconnect emits a warning.
     let mut p1_updated = p1;
     p1_updated.build_sha = Some("cafebabe2222".to_string());
-    let warnings3 = check_and_warn_peer_build_shas(
-        &mut seen,
-        &[p1_updated],
-        "gateway-local",
-        "cafebabe2222",
-    );
+    let warnings3 =
+        check_and_warn_peer_build_shas(&mut seen, &[p1_updated], "gateway-local", "cafebabe2222");
     assert_eq!(warnings3.len(), 1);
     assert!(warnings3[0].contains("changed build_sha"));
 }
-
 
 #[tokio::test]
 async fn worker_auto_reregisters_after_gateway_state_wipe_without_duplicates_and_stops_on_cancel() {
@@ -329,7 +316,10 @@ async fn worker_auto_reregisters_after_gateway_state_wipe_without_duplicates_and
     assert_eq!(gw.registry().registered().len(), 1);
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let range = Arc::new(std::sync::RwLock::new(Some(LayerRange { start: 0, end: 16 })));
+    let range = Arc::new(std::sync::RwLock::new(Some(LayerRange {
+        start: 0,
+        end: 16,
+    })));
     let sup = spawn_membership_supervisor(
         worker.clone(),
         false,
@@ -372,8 +362,6 @@ async fn worker_auto_reregisters_after_gateway_state_wipe_without_duplicates_and
     worker.shutdown().await;
     gw.shutdown().await;
 }
-
-
 
 #[test]
 fn serve_coordinator_with_empty_bootstrap_peers_skips_worker_reregistration() {
@@ -507,7 +495,10 @@ async fn dns_seed_only_worker_resolves_dns_seed_and_reregisters_without_no_boots
     assert!(worker.bootstrap_peers().is_empty());
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let range = Arc::new(std::sync::RwLock::new(Some(LayerRange { start: 0, end: 16 })));
+    let range = Arc::new(std::sync::RwLock::new(Some(LayerRange {
+        start: 0,
+        end: 16,
+    })));
     let sup = spawn_membership_supervisor(
         worker.clone(),
         false,
@@ -547,14 +538,39 @@ fn test_accept_assignment_epoch_fencing_and_boot_id_reset() {
     let mut boot_id = None;
     let mut epoch = 0u64;
 
-    assert!(accept_assignment_epoch(&mut boot_id, &mut epoch, "boot-a", 1));
+    assert!(accept_assignment_epoch(
+        &mut boot_id,
+        &mut epoch,
+        "boot-a",
+        1
+    ));
     assert_eq!(epoch, 1);
-    assert!(accept_assignment_epoch(&mut boot_id, &mut epoch, "boot-a", 2));
+    assert!(accept_assignment_epoch(
+        &mut boot_id,
+        &mut epoch,
+        "boot-a",
+        2
+    ));
     assert_eq!(epoch, 2);
-    assert!(!accept_assignment_epoch(&mut boot_id, &mut epoch, "boot-a", 1));
+    assert!(!accept_assignment_epoch(
+        &mut boot_id,
+        &mut epoch,
+        "boot-a",
+        1
+    ));
     assert_eq!(epoch, 2);
-    assert!(accept_assignment_epoch(&mut boot_id, &mut epoch, "boot-a", 2));
-    assert!(accept_assignment_epoch(&mut boot_id, &mut epoch, "boot-b", 1));
+    assert!(accept_assignment_epoch(
+        &mut boot_id,
+        &mut epoch,
+        "boot-a",
+        2
+    ));
+    assert!(accept_assignment_epoch(
+        &mut boot_id,
+        &mut epoch,
+        "boot-b",
+        1
+    ));
     assert_eq!(boot_id.as_deref(), Some("boot-b"));
     assert_eq!(epoch, 1);
 }

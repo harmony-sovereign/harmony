@@ -14,18 +14,7 @@ use crate::path_safety::GgufStorageMode;
 use protocol::moe::CpuRepackMode;
 
 /// Non-breaking MoE telemetry snapshot emitted by `compute-plane` and surfaced by `node-daemon`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct MoeStepTelemetry {
-    pub moe_is_active: bool,
-    pub moe_dense_pinned_bytes: u64,
-    pub moe_cpu_branch_experts: u64,
-    pub moe_gpu_branch_experts: u64,
-    pub moe_remote_expert_hops: u64,
-    pub moe_replicated_hits: u64,
-    pub moe_branch_imbalance_ms: f64,
-    pub moe_migration_bytes: u64,
-    pub moe_thrash_fallbacks: u64,
-}
+pub type MoeStepTelemetry = protocol::moe::MoeTelemetrySnapshot;
 
 /// Optional MoE runtime extension attached to `CandleSliceBackend` only when `is_moe() == true`.
 #[derive(Debug)]

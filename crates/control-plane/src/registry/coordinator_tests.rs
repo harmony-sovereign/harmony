@@ -140,8 +140,8 @@ fn expected_peers_finalizes_after_3x_debounce_cap_even_if_fewer_peers_joined() {
 }
 
 #[test]
-fn second_peer_polling_after_3x_cap_convergence_receives_assignment_without_reverting_to_debouncing()
-{
+fn second_peer_polling_after_3x_cap_convergence_receives_assignment_without_reverting_to_debouncing(
+) {
     let mut coord = ClusterPlanCoordinator::new(
         test_model(28),
         ClusterPlanOptions::default(),
@@ -167,7 +167,10 @@ fn second_peer_polling_after_3x_cap_convergence_receives_assignment_without_reve
         coord.handle_assignment_request(auto_req("peer-a", 8000), "10.0.0.1".into(), past_cap);
     assert_eq!(conv_a.planner_state, PlannerState::Converged);
     assert_eq!(conv_a.plan_epoch, 1);
-    let range_a = conv_a.assignment.expect("Peer A should have assignment").range;
+    let range_a = conv_a
+        .assignment
+        .expect("Peer A should have assignment")
+        .range;
     assert!(range_a.is_some());
 
     // Poll Peer B right after (still 2/3 peers) -> must stay Converged and return Peer B's assignment.
@@ -179,7 +182,10 @@ fn second_peer_polling_after_3x_cap_convergence_receives_assignment_without_reve
     assert_eq!(conv_b.planner_state, PlannerState::Converged);
     assert_eq!(conv_b.plan_epoch, 1);
     assert!(conv_b.layer_overlaps.is_empty());
-    let range_b = conv_b.assignment.expect("Peer B should have assignment").range;
+    let range_b = conv_b
+        .assignment
+        .expect("Peer B should have assignment")
+        .range;
     assert!(range_b.is_some());
     assert_eq!(
         range_a.unwrap().layer_count() + range_b.unwrap().layer_count(),

@@ -32,13 +32,9 @@ rebalance_on_join = true
     std::env::remove_var("HARMONY_HF_MODEL");
     std::env::remove_var("HARMONY_LAYERS");
     std::env::remove_var("HARMONY_CONTRIBUTE_VRAM_GB");
-    let args = CliArgs::try_parse_from([
-        "harmony",
-        "--config",
-        path.to_str().unwrap(),
-        "contribute",
-    ])
-    .unwrap();
+    let args =
+        CliArgs::try_parse_from(["harmony", "--config", path.to_str().unwrap(), "contribute"])
+            .unwrap();
     let cfg = Config::from_cli_with_worker_toml(args).unwrap();
     assert_eq!(
         cfg.hf_model.as_deref(),
@@ -53,13 +49,9 @@ rebalance_on_join = true
     // 2. Env overrides TOML.
     std::env::set_var("HARMONY_HF_MODEL", "Qwen/EnvModel");
     std::env::set_var("HARMONY_CONTRIBUTE_VRAM_GB", "6.0");
-    let args_env = CliArgs::try_parse_from([
-        "harmony",
-        "--config",
-        path.to_str().unwrap(),
-        "contribute",
-    ])
-    .unwrap();
+    let args_env =
+        CliArgs::try_parse_from(["harmony", "--config", path.to_str().unwrap(), "contribute"])
+            .unwrap();
     let cfg_env = Config::from_cli_with_worker_toml(args_env).unwrap();
     assert_eq!(cfg_env.hf_model.as_deref(), Some("Qwen/EnvModel"));
     assert_eq!(cfg_env.contribute_vram_gb, Some(6.0));

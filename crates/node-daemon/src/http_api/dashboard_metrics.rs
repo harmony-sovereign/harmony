@@ -619,13 +619,19 @@ pub(super) async fn status(
         "peers": peer_details,
     });
     if let Some(obj) = payload.as_object_mut() {
-        obj.insert("gateway_boot_id".to_string(), json!(coord_snap.gateway_boot_id));
+        obj.insert(
+            "gateway_boot_id".to_string(),
+            json!(coord_snap.gateway_boot_id),
+        );
         obj.insert("plan_epoch".to_string(), json!(coord_snap.plan_epoch));
         obj.insert(
             "planner_state".to_string(),
             json!(coord_snap.planner_state.as_str()),
         );
-        obj.insert("layer_overlaps".to_string(), json!(coord_snap.layer_overlaps));
+        obj.insert(
+            "layer_overlaps".to_string(),
+            json!(coord_snap.layer_overlaps),
+        );
         obj.insert("layer_gaps".to_string(), json!(coord_snap.layer_gaps));
     }
     if let Some(obj) = payload.as_object_mut() {

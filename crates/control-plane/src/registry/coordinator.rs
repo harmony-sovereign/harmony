@@ -366,8 +366,8 @@ impl ClusterPlanCoordinator {
             self.debounce_deadline = Some((now + debounce).min(cap));
         }
 
-        let debounce_expired = self.expected_peers.is_none()
-            && self.debounce_deadline.is_some_and(|d| now >= d);
+        let debounce_expired =
+            self.expected_peers.is_none() && self.debounce_deadline.is_some_and(|d| now >= d);
         let should_finalize = is_manual
             || self.expected_peers.is_some_and(|n| self.peers.len() >= n)
             || self.plan_debounce_ms == 0

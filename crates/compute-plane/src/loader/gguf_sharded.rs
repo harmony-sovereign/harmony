@@ -360,7 +360,9 @@ impl GgufShardedWeights {
                 .ok_or_else(|| CandleError::Weights("expert byte size overflow".into()))?;
             let expected_total = (num_experts as u64)
                 .checked_mul(expert_bytes as u64)
-                .ok_or_else(|| CandleError::Weights("stacked expert total bytes overflow".into()))?;
+                .ok_or_else(|| {
+                    CandleError::Weights("stacked expert total bytes overflow".into())
+                })?;
             if info.byte_len != expected_total {
                 return Err(CandleError::Weights(format!(
                     "stacked expert tensor '{stacked_name}' byte_len {} != num_experts({num_experts}) * expert_bytes({expert_bytes})",
@@ -377,14 +379,12 @@ impl GgufShardedWeights {
                 .and_then(|v| v.checked_add(expert_offset))
                 .ok_or_else(|| CandleError::Weights("expert absolute offset overflow".into()))?;
             let bytes = read_shard_bytes(shard, abs_start, expert_bytes)?;
-            return Ok(Some(
-                crate::candle_backend::weights::RawQuantizedExpert {
-                    ggml_dtype: info.ggml_dtype,
-                    rows: out_dim,
-                    cols: in_dim,
-                    bytes,
-                },
-            ));
+            return Ok(Some(crate::candle_backend::weights::RawQuantizedExpert {
+                ggml_dtype: info.ggml_dtype,
+                rows: out_dim,
+                cols: in_dim,
+                bytes,
+            }));
         }
 
         if self.contains(split_name) {
@@ -396,22 +396,21 @@ impl GgufShardedWeights {
                 )));
             }
             let (out_dim, in_dim) = (info.dims[0], info.dims[1]);
-            let byte_len = usize::try_from(info.byte_len)
-                .map_err(|_| CandleError::Weights("split expert byte_len overflows usize".into()))?;
+            let byte_len = usize::try_from(info.byte_len).map_err(|_| {
+                CandleError::Weights("split expert byte_len overflows usize".into())
+            })?;
             let abs_start = shard
                 .header
                 .data_start
                 .checked_add(info.offset)
                 .ok_or_else(|| CandleError::Weights("split expert offset overflow".into()))?;
             let bytes = read_shard_bytes(shard, abs_start, byte_len)?;
-            return Ok(Some(
-                crate::candle_backend::weights::RawQuantizedExpert {
-                    ggml_dtype: info.ggml_dtype,
-                    rows: out_dim,
-                    cols: in_dim,
-                    bytes,
-                },
-            ));
+            return Ok(Some(crate::candle_backend::weights::RawQuantizedExpert {
+                ggml_dtype: info.ggml_dtype,
+                rows: out_dim,
+                cols: in_dim,
+                bytes,
+            }));
         }
 
         Ok(None)

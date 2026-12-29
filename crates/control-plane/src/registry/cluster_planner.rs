@@ -272,10 +272,7 @@ fn evaluate_peer_spillover(
     ))
 }
 
-fn partition_gap_proportionally(
-    gap: LayerRange,
-    weights: &[u64],
-) -> Vec<(usize, LayerRange)> {
+fn partition_gap_proportionally(gap: LayerRange, weights: &[u64]) -> Vec<(usize, LayerRange)> {
     let total_gap = usize::from(gap.end.saturating_sub(gap.start));
     if total_gap == 0 || weights.is_empty() {
         return Vec::new();
@@ -544,7 +541,8 @@ pub fn compute_cluster_plan(
         .enumerate()
         .map(|(idx, p)| {
             let mut w = if is_cuda_worker(&p.hardware) {
-                let vram = u64::from(p.hardware.vram_usable_mb).saturating_sub(options.gpu_headroom_mb);
+                let vram =
+                    u64::from(p.hardware.vram_usable_mb).saturating_sub(options.gpu_headroom_mb);
                 if fast_gpu_fits {
                     vram
                 } else {

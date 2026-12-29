@@ -59,9 +59,8 @@ pub fn redact_swarm_uri(uri: &str) -> String {
 
 /// Return `true` when `rev` is a 40-character lowercase hexadecimal commit SHA.
 pub fn is_pinned_hf_revision(rev: Option<&str>) -> bool {
-    rev.map(str::trim).is_some_and(|s| {
-        s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    })
+    rev.map(str::trim)
+        .is_some_and(|s| s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
 /// Format `--layers` showing both half-open CLI syntax (`0-13`) and inclusive
@@ -256,4 +255,3 @@ pub fn format_effective_config(config: &Config) -> String {
 #[cfg(test)]
 #[path = "print_config_tests.rs"]
 mod tests;
-

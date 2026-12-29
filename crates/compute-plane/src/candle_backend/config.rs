@@ -457,8 +457,7 @@ impl CandleConfig {
             decoder_sparse_step: None,
             rope_scaling: Self::parse_gguf_rope_scaling(content, &arch)?,
         };
-        if arch == "qwen3moe"
-            && (!cfg.is_moe() || cfg.moe_intermediate_size.is_none_or(|s| s == 0))
+        if arch == "qwen3moe" && (!cfg.is_moe() || cfg.moe_intermediate_size.is_none_or(|s| s == 0))
         {
             return Err(CandleError::Config(
                 "qwen3moe GGUF requires positive expert_count, expert_used_count, and expert_feed_forward_length"

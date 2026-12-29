@@ -255,12 +255,10 @@ impl ModelMemorySpec {
         let mut expert_bytes = 0u64;
         for idx in start..end {
             let i = usize::from(idx);
-            pinned_bytes = pinned_bytes.saturating_add(
-                self.per_layer_pinned_bytes.get(i).copied().unwrap_or(0),
-            );
-            expert_bytes = expert_bytes.saturating_add(
-                self.per_layer_expert_bytes.get(i).copied().unwrap_or(0),
-            );
+            pinned_bytes = pinned_bytes
+                .saturating_add(self.per_layer_pinned_bytes.get(i).copied().unwrap_or(0));
+            expert_bytes = expert_bytes
+                .saturating_add(self.per_layer_expert_bytes.get(i).copied().unwrap_or(0));
         }
         let stage0_embed_bytes = if start == 0 { self.embed_bytes } else { 0 };
         let tail_head_bytes = if end >= self.total_layers && self.total_layers > 0 {
@@ -272,7 +270,8 @@ impl ModelMemorySpec {
         } else {
             0
         };
-        let kv_bytes = self.kv_reserve_bytes(end.saturating_sub(start), target_ctx, kv_quant, is_cpu);
+        let kv_bytes =
+            self.kv_reserve_bytes(end.saturating_sub(start), target_ctx, kv_quant, is_cpu);
         let total_bytes = pinned_bytes
             .saturating_add(expert_bytes)
             .saturating_add(stage0_embed_bytes)
@@ -363,4 +362,3 @@ impl ModelMemorySpec {
 #[cfg(test)]
 #[path = "sizing_tests.rs"]
 mod tests;
-

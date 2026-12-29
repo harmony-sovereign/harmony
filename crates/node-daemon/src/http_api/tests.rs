@@ -2785,4 +2785,3 @@ async fn test_swarm_status_exposes_build_sha_and_compiled_backends_additively() 
 
     state.net.shutdown().await;
 }
-

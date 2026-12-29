@@ -244,6 +244,54 @@ pub struct ExpertLayerStats {
     pub expert_frequencies: Vec<f32>,
 }
 
+/// Non-breaking MoE runtime telemetry snapshot emitted by `compute-plane` and surfaced by `node-daemon`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MoeTelemetrySnapshot {
+    pub moe_is_active: bool,
+    pub moe_dense_pinned_bytes: u64,
+    pub moe_cpu_branch_experts: u64,
+    pub moe_gpu_branch_experts: u64,
+    pub moe_remote_expert_hops: u64,
+    pub moe_replicated_hits: u64,
+    pub moe_branch_imbalance_ms: f64,
+    pub moe_migration_bytes: u64,
+    pub moe_thrash_fallbacks: u64,
+}
+
+impl MoeTelemetrySnapshot {
+    /// Merge another stage's MoE telemetry into `self` across pipeline hops.
+    pub fn merge_stage(&mut self, other: &Self) {
+        if !other.moe_is_active {
+            return;
+        }
+        self.moe_is_active = true;
+        self.moe_dense_pinned_bytes = self
+            .moe_dense_pinned_bytes
+            .saturating_add(other.moe_dense_pinned_bytes);
+        self.moe_cpu_branch_experts = self
+            .moe_cpu_branch_experts
+            .saturating_add(other.moe_cpu_branch_experts);
+        self.moe_gpu_branch_experts = self
+            .moe_gpu_branch_experts
+            .saturating_add(other.moe_gpu_branch_experts);
+        self.moe_remote_expert_hops = self
+            .moe_remote_expert_hops
+            .saturating_add(other.moe_remote_expert_hops);
+        self.moe_replicated_hits = self
+            .moe_replicated_hits
+            .saturating_add(other.moe_replicated_hits);
+        if other.moe_branch_imbalance_ms > self.moe_branch_imbalance_ms {
+            self.moe_branch_imbalance_ms = other.moe_branch_imbalance_ms;
+        }
+        self.moe_migration_bytes = self
+            .moe_migration_bytes
+            .saturating_add(other.moe_migration_bytes);
+        self.moe_thrash_fallbacks = self
+            .moe_thrash_fallbacks
+            .saturating_add(other.moe_thrash_fallbacks);
+    }
+}
+
 #[cfg(test)]
 #[path = "moe_tests.rs"]
 mod moe_tests;

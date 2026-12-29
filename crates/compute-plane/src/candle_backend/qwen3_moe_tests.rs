@@ -49,8 +49,14 @@ fn qwen3_moe_config_parsing_hf_and_gguf_and_validation() {
     let cfg = CandleConfig::from_hf_json(hf_json).expect("valid qwen3_moe HF config");
     assert_eq!(cfg.head_dim, 128);
     assert_ne!(cfg.head_dim, cfg.hidden_size / cfg.n_heads);
-    assert!(!cfg.attn_bias, "qwen3_moe must default attention_bias to false");
-    assert!(cfg.norm_topk_prob, "qwen3_moe must default norm_topk_prob to true");
+    assert!(
+        !cfg.attn_bias,
+        "qwen3_moe must default attention_bias to false"
+    );
+    assert!(
+        cfg.norm_topk_prob,
+        "qwen3_moe must default norm_topk_prob to true"
+    );
     assert_eq!(cfg.num_experts, 128);
     assert_eq!(cfg.num_experts_per_tok, 8);
     assert_eq!(cfg.moe_intermediate_size, Some(768));
@@ -77,7 +83,10 @@ fn qwen3_moe_config_parsing_hf_and_gguf_and_validation() {
     let emb_t = Tensor::zeros((260, 64), candle_core::DType::F32, &Device::Cpu).unwrap();
     let emb_q = QTensor::quantize(&emb_t, GgmlDType::F32).unwrap();
     let md = vec![
-        ("general.architecture", gguf_file::Value::String("qwen3moe".into())),
+        (
+            "general.architecture",
+            gguf_file::Value::String("qwen3moe".into()),
+        ),
         ("qwen3moe.embedding_length", gguf_file::Value::U32(64)),
         ("qwen3moe.feed_forward_length", gguf_file::Value::U32(128)),
         ("qwen3moe.block_count", gguf_file::Value::U32(2)),
@@ -86,11 +95,19 @@ fn qwen3_moe_config_parsing_hf_and_gguf_and_validation() {
         ("qwen3moe.attention.key_length", gguf_file::Value::U32(32)),
         ("qwen3moe.expert_count", gguf_file::Value::U32(8)),
         ("qwen3moe.expert_used_count", gguf_file::Value::U32(2)),
-        ("qwen3moe.expert_feed_forward_length", gguf_file::Value::U32(64)),
+        (
+            "qwen3moe.expert_feed_forward_length",
+            gguf_file::Value::U32(64),
+        ),
     ];
     let md_refs: Vec<(&str, &gguf_file::Value)> = md.iter().map(|(k, v)| (*k, v)).collect();
     let tensor_refs = vec![("token_embd.weight", &emb_q)];
-    gguf_file::write(&mut File::create(&gguf_path).unwrap(), &md_refs, &tensor_refs).unwrap();
+    gguf_file::write(
+        &mut File::create(&gguf_path).unwrap(),
+        &md_refs,
+        &tensor_refs,
+    )
+    .unwrap();
 
     let (_, gguf_cfg) = GgufWeights::open(&gguf_path).expect("valid qwen3moe GGUF");
     assert_eq!(gguf_cfg.head_dim, 32);
@@ -115,7 +132,9 @@ async fn qk_norm_applied_before_rope_matches_fp32_reference_and_changes_logits()
     )
     .unwrap();
     let w = Tensor::from_vec(
-        (0..head_dim).map(|i| 0.8 + i as f32 * 0.05).collect::<Vec<_>>(),
+        (0..head_dim)
+            .map(|i| 0.8 + i as f32 * 0.05)
+            .collect::<Vec<_>>(),
         head_dim,
         &Device::Cpu,
     )
@@ -226,16 +245,31 @@ fn gguf_3d_expert_slicing_matches_2d_and_rejects_malformed_bytes() {
 
         let gguf_path = tmp.join(format!("experts_{tag}.gguf"));
         let md = vec![
-            ("general.architecture", gguf_file::Value::String("qwen3moe".into())),
-            ("qwen3moe.embedding_length", gguf_file::Value::U32(in_dim as u32)),
-            ("qwen3moe.feed_forward_length", gguf_file::Value::U32(out_dim as u32)),
+            (
+                "general.architecture",
+                gguf_file::Value::String("qwen3moe".into()),
+            ),
+            (
+                "qwen3moe.embedding_length",
+                gguf_file::Value::U32(in_dim as u32),
+            ),
+            (
+                "qwen3moe.feed_forward_length",
+                gguf_file::Value::U32(out_dim as u32),
+            ),
             ("qwen3moe.block_count", gguf_file::Value::U32(1)),
             ("qwen3moe.attention.head_count", gguf_file::Value::U32(4)),
             ("qwen3moe.attention.head_count_kv", gguf_file::Value::U32(2)),
             ("qwen3moe.attention.key_length", gguf_file::Value::U32(64)),
-            ("qwen3moe.expert_count", gguf_file::Value::U32(num_experts as u32)),
+            (
+                "qwen3moe.expert_count",
+                gguf_file::Value::U32(num_experts as u32),
+            ),
             ("qwen3moe.expert_used_count", gguf_file::Value::U32(2)),
-            ("qwen3moe.expert_feed_forward_length", gguf_file::Value::U32(out_dim as u32)),
+            (
+                "qwen3moe.expert_feed_forward_length",
+                gguf_file::Value::U32(out_dim as u32),
+            ),
         ];
         let md_refs: Vec<(&str, &gguf_file::Value)> = md.iter().map(|(k, v)| (*k, v)).collect();
         let mut tensor_refs: Vec<(String, &QTensor)> = vec![
@@ -245,12 +279,15 @@ fn gguf_3d_expert_slicing_matches_2d_and_rejects_malformed_bytes() {
         for (e, qt) in experts_2d.iter().enumerate() {
             tensor_refs.push((format!("blk.0.ffn_gate.{e}.weight"), qt));
         }
-        let refs: Vec<(&str, &QTensor)> = tensor_refs.iter().map(|(n, t)| (n.as_str(), *t)).collect();
+        let refs: Vec<(&str, &QTensor)> =
+            tensor_refs.iter().map(|(n, t)| (n.as_str(), *t)).collect();
         gguf_file::write(&mut File::create(&gguf_path).unwrap(), &md_refs, &refs).unwrap();
 
         let (weights, _) = GgufWeights::open(&gguf_path).unwrap();
         let probe = Tensor::from_vec(
-            (0..in_dim).map(|i| (i % 11) as f32 * 0.1).collect::<Vec<_>>(),
+            (0..in_dim)
+                .map(|i| (i % 11) as f32 * 0.1)
+                .collect::<Vec<_>>(),
             (1, in_dim),
             &Device::Cpu,
         )
@@ -283,11 +320,19 @@ fn gguf_3d_expert_slicing_matches_2d_and_rejects_malformed_bytes() {
                 .unwrap()
                 .to_vec1::<f32>()
                 .unwrap();
-            assert_eq!(sliced_out, ref_out, "3D slice mismatch for {tag} expert {e}");
+            assert_eq!(
+                sliced_out, ref_out,
+                "3D slice mismatch for {tag} expert {e}"
+            );
         }
 
         assert!(weights
-            .load_expert_raw("blk.0.ffn_gate_exps.weight", "nonexistent", 0, num_experts + 1)
+            .load_expert_raw(
+                "blk.0.ffn_gate_exps.weight",
+                "nonexistent",
+                0,
+                num_experts + 1
+            )
             .is_err());
         assert!(weights
             .load_expert_raw(
@@ -317,7 +362,10 @@ fn gguf_unsupported_dtype_fails_fast_with_tensor_and_id() {
     gguf_file::write(&mut File::create(&gguf_path).unwrap(), &[], &tensor_refs).unwrap();
 
     let mut raw = Vec::new();
-    File::open(&gguf_path).unwrap().read_to_end(&mut raw).unwrap();
+    File::open(&gguf_path)
+        .unwrap()
+        .read_to_end(&mut raw)
+        .unwrap();
     // In GGUF v3 with 0 metadata KVs and 1 tensor:
     // header = 24 bytes, then u64 name_len, name bytes, u32 n_dims (2), u64 d0, u64 d1, u32 ggml_type (0).
     let name = b"blk.0.ffn_gate_exps.weight";
@@ -403,7 +451,10 @@ async fn qwen3_moe_multistage_half_open_slicing_matches_unsplit_logits() {
         .forward_activations(TensorPayload::from_token_ids(&prompt), SessionId(2))
         .await
         .unwrap();
-    assert_eq!(hidden.shape, vec![1, prompt.len() as u32, cfg.hidden_size as u32]);
+    assert_eq!(
+        hidden.shape,
+        vec![1, prompt.len() as u32, cfg.hidden_size as u32]
+    );
 
     let mut s1 = CandleSliceBackend::from_tiny_config(cfg.clone(), 101).unwrap();
     s1.load_layer_slice(2, 4).await.unwrap();
@@ -478,9 +529,8 @@ fn moe_expert_cache_respects_linear_device_and_reloads_on_mismatch() {
 
     // Seed expert 0 with linear weights whose `linear_device` is `None` (simulating a
     // different/unknown device) and wrong shape, so reusing it would fail.
-    let bad_w = LinearWeight::Dense(
-        Tensor::zeros((1, 1), candle_core::DType::F32, &Device::Cpu).unwrap(),
-    );
+    let bad_w =
+        LinearWeight::Dense(Tensor::zeros((1, 1), candle_core::DType::F32, &Device::Cpu).unwrap());
     {
         let mut cache = super::lock(&moe.expert_cache);
         cache.insert(
@@ -553,5 +603,3 @@ async fn moe_cpu_ram_offload_and_role_aware_split_survive_prefill_and_decode() {
     assert_eq!(decode.len(), cfg.vocab_size);
     assert!(decode.iter().all(|v| v.is_finite()));
 }
-
-

@@ -472,7 +472,8 @@ impl CandleSliceBackend {
 
     /// Configure the per-layer hot-expert replica slot cap (`1..=16`).
     pub fn with_moe_expert_replicas(self, replicas: u16) -> Self {
-        lock(&self.inner).moe_expert_replicas = replicas.clamp(1, crate::moe::plan::MAX_EXPERT_REPLICA_SLOTS);
+        lock(&self.inner).moe_expert_replicas =
+            replicas.clamp(1, crate::moe::plan::MAX_EXPERT_REPLICA_SLOTS);
         self
     }
 
@@ -796,6 +797,11 @@ impl InferenceEngine for CandleSliceBackend {
     fn offload_telemetry_snapshot(&self) -> (u16, f32) {
         let t = lock(&self.inner).offload_telemetry;
         (t.ram_offloaded_layers, t.last_step_h2d_ms)
+    }
+
+    fn moe_telemetry_snapshot(&self) -> Option<protocol::moe::MoeTelemetrySnapshot> {
+        let t = self.moe_telemetry();
+        t.moe_is_active.then_some(t)
     }
 
     fn prefers_lan_fp16(&self) -> bool {

@@ -180,177 +180,76 @@ impl Orchestrator {
         let assigned = claim.as_ref().map(|c| c.range);
 
         if let Some(layers) = assigned {
-          if self.loaded_range == Some(layers) {
-            info!(
-                start = layers.start,
-                end = layers.end,
-                "assigned slice matches already-loaded weights; skipping reload"
-            );
-          } else {
-            let early_exit_enabled = self.config.early_exit_threshold < 1.0;
-            if let Some(repo_id) = &self.config.hf_model {
-                let cache_dir = hf_fetch::fetch_slice_artifacts_with_options(
-                    repo_id,
-                    self.config.hf_cache_dir.as_deref(),
-                    layers,
-                    self.total_layers,
-                    early_exit_enabled,
-                    self.config.p2p_weights.then_some(self.net.as_ref()),
-                    hf_fetch::HfFetchOptions {
-                        revision: self.config.hf_revision.as_deref(),
-                        allow_symlinks: self.config.allow_model_symlinks,
-                        require_checksums: self.config.require_model_checksums,
-                        air_gapped: self.config.air_gapped,
-                        gguf_file: self.config.hf_gguf_file.as_deref(),
-                    },
-                )
-                .await
-                .with_context(|| {
-                    format!(
-                        "fetching Hugging Face slice artifacts for layers {}..{}",
-                        layers.start, layers.end
-                    )
-                })?;
-                let path = cache_dir.clone();
-                let preference = candle_device_preference(&self.pledge, &self.config);
-                let has_sha256sums = compute_plane::SHA256SUMS_FILENAMES
-                    .iter()
-                    .any(|name| path.join(name).is_file());
-                let security = compute_plane::ModelLoadSecurity {
-                    allow_symlinks: self.config.allow_model_symlinks,
-                    containment_root: Some(
-                        self.config
-                            .hf_cache_dir
-                            .clone()
-                            .unwrap_or_else(|| path.clone()),
-                    ),
-                    require_checksums: self.config.require_model_checksums
-                        && (self.config.air_gapped || has_sha256sums),
-                    gguf_storage_mode: if self.config.no_mmap {
-                        compute_plane::GgufStorageMode::PureSafeReader
-                    } else {
-                        compute_plane::GgufStorageMode::AuditedMmap
-                    },
-                };
-                let kv_quant = self.config.kv_quant;
-                let lora_cache_mb = self.config.lora_cache_mb;
-                let cpu_auto_tq =
-                    self.pledge.vram_mb == 0 && self.config.vram_budget_mb.unwrap_or(0) == 0;
-                let usable_vram_mb =
-                    super::builders::effective_usable_vram_mb(&self.pledge, &self.config);
-                let usable_vram_bytes = u64::from(usable_vram_mb).saturating_mul(1024 * 1024);
-                let ram_offload_bytes =
-                    u64::from(self.config.ram_offload_mb).saturating_mul(1024 * 1024);
-                let configure_vram_budget =
-                    self.config.vram_budget_mb.is_some() || self.config.ram_offload_mb > 0;
-                let pledge_clone = self.pledge;
-                let config_clone = self.config.clone();
-                let tok_ref = self.tokenizer.clone();
-                let wire_dtype = self.config.effective_wire_dtype();
-                let candle = tokio::task::spawn_blocking(move || {
-                    CandleSliceBackend::from_file_with_security(&path, preference, &security).map(
-                        |b| {
-                            let profile = b.memory_profile();
-                            let est_weights = u64::from(layers.layer_count())
-                                .saturating_mul(profile.per_layer_weight_bytes);
-                            let staging_ring =
-                                if ram_offload_bytes > 0 && est_weights > usable_vram_bytes {
-                                    2u64.saturating_mul(profile.per_layer_weight_bytes)
-                                } else {
-                                    0
-                                };
-                            let max_kv_bytes =
-                                super::builders::derive_max_kv_cache_bytes_with_budget(
-                                    &pledge_clone,
-                                    &config_clone,
-                                    est_weights.min(usable_vram_bytes),
-                                    compute_plane::offload::DEFAULT_WORKSPACE_RESERVE_BYTES,
-                                    staging_ring,
-                                )
-                                .max(1);
-                            let mut b = b
-                                .with_kv_quant_mode(kv_quant)
-                                .with_ram_constrained_auto(cpu_auto_tq)
-                                .with_lora_cache_mb(lora_cache_mb)
-                                .with_max_kv_cache_bytes(max_kv_bytes)
-                                .with_ram_offload_bytes(ram_offload_bytes)
-                                .with_offload_mode(config_clone.offload_mode)
-                                .with_offload_ring_slots(config_clone.offload_ring_slots)
-                                .with_moe_split_mode(config_clone.moe.split_mode)
-                                .with_moe_cpu_repack(config_clone.moe.cpu_repack)
-                                .with_moe_expert_replicas(config_clone.moe.expert_replicas)
-                                .with_moe_activation_decay(config_clone.moe.activation_decay)
-                                .with_moe_max_migration_bytes(
-                                    config_clone
-                                        .moe
-                                        .max_migration_bytes()
-                                        .unwrap_or(512 * 1024 * 1024),
-                                )
-                                .with_early_exit_enabled(early_exit_enabled)
-                                .with_wire_dtype(wire_dtype)
-                                .with_tokenizer(tok_ref.as_ref());
-                            if let Some(max_staging_mb) = config_clone.offload_max_staging_mb {
-                                b = b.with_offload_max_staging_mb(max_staging_mb);
-                            }
-                            if let Some(pcie_gbps) = config_clone.pcie_h2d_gbps {
-                                b = b.with_pcie_h2d_gbps(pcie_gbps);
-                            }
-                            if configure_vram_budget {
-                                b = b.with_usable_vram_bytes(usable_vram_bytes);
-                            }
-                            b
+            if self.loaded_range == Some(layers) {
+                info!(
+                    start = layers.start,
+                    end = layers.end,
+                    "assigned slice matches already-loaded weights; skipping reload"
+                );
+            } else {
+                let early_exit_enabled = self.config.early_exit_threshold < 1.0;
+                if let Some(repo_id) = &self.config.hf_model {
+                    let cache_dir = hf_fetch::fetch_slice_artifacts_with_options(
+                        repo_id,
+                        self.config.hf_cache_dir.as_deref(),
+                        layers,
+                        self.total_layers,
+                        early_exit_enabled,
+                        self.config.p2p_weights.then_some(self.net.as_ref()),
+                        hf_fetch::HfFetchOptions {
+                            revision: self.config.hf_revision.as_deref(),
+                            allow_symlinks: self.config.allow_model_symlinks,
+                            require_checksums: self.config.require_model_checksums,
+                            air_gapped: self.config.air_gapped,
+                            gguf_file: self.config.hf_gguf_file.as_deref(),
                         },
                     )
-                })
-                .await
-                .context("candle backend init task panicked")?
-                .with_context(|| {
-                    format!(
-                        "opening cached Hugging Face weights from {}",
-                        cache_dir.display()
-                    )
-                })?;
-                self.handler.set_max_context_len(
-                    u32::try_from(candle.max_context_len()).unwrap_or(protocol::MAX_WIRE_SEQ_LEN),
-                );
-                self.handler
-                    .set_supports_native_wire_dtypes(candle.supports_native_wire_dtypes());
-                *engine.lock().await = Box::new(candle);
-            } else if self.config.p2p_weights {
-                if let Some(model_path) = self.config.candle_model.clone() {
-                    if model_path.is_dir() {
-                        crate::rebalance_handler::ensure_candle_shards_p2p(
-                            &self.net,
-                            &model_path,
-                            layers,
-                            self.total_layers,
-                            early_exit_enabled,
-                            claim.as_ref().and_then(|c| c.split_donor_peer.as_deref()),
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "fetching Hugging Face slice artifacts for layers {}..{}",
+                            layers.start, layers.end
                         )
-                        .await?;
-                        let path = model_path.clone();
-                        let preference = candle_device_preference(&self.pledge, &self.config);
-                        let security = super::builders::model_load_security(&self.config);
-                        let kv_quant = self.config.kv_quant;
-                        let lora_cache_mb = self.config.lora_cache_mb;
-                        let cpu_auto_tq = self.pledge.vram_mb == 0
-                            && self.config.vram_budget_mb.unwrap_or(0) == 0;
-                        let usable_vram_mb =
-                            super::builders::effective_usable_vram_mb(&self.pledge, &self.config);
-                        let usable_vram_bytes =
-                            u64::from(usable_vram_mb).saturating_mul(1024 * 1024);
-                        let ram_offload_bytes =
-                            u64::from(self.config.ram_offload_mb).saturating_mul(1024 * 1024);
-                        let configure_vram_budget =
-                            self.config.vram_budget_mb.is_some() || self.config.ram_offload_mb > 0;
-                        let pledge_clone = self.pledge;
-                        let config_clone = self.config.clone();
-                        let tok_ref = self.tokenizer.clone();
-                        let wire_dtype = self.config.effective_wire_dtype();
-                        let candle = tokio::task::spawn_blocking(move || {
-                            CandleSliceBackend::from_file_with_security(
-                                &path, preference, &security,
-                            )
+                    })?;
+                    let path = cache_dir.clone();
+                    let preference = candle_device_preference(&self.pledge, &self.config);
+                    let has_sha256sums = compute_plane::SHA256SUMS_FILENAMES
+                        .iter()
+                        .any(|name| path.join(name).is_file());
+                    let security = compute_plane::ModelLoadSecurity {
+                        allow_symlinks: self.config.allow_model_symlinks,
+                        containment_root: Some(
+                            self.config
+                                .hf_cache_dir
+                                .clone()
+                                .unwrap_or_else(|| path.clone()),
+                        ),
+                        require_checksums: self.config.require_model_checksums
+                            && (self.config.air_gapped || has_sha256sums),
+                        gguf_storage_mode: if self.config.no_mmap {
+                            compute_plane::GgufStorageMode::PureSafeReader
+                        } else {
+                            compute_plane::GgufStorageMode::AuditedMmap
+                        },
+                    };
+                    let kv_quant = self.config.kv_quant;
+                    let lora_cache_mb = self.config.lora_cache_mb;
+                    let cpu_auto_tq =
+                        self.pledge.vram_mb == 0 && self.config.vram_budget_mb.unwrap_or(0) == 0;
+                    let usable_vram_mb =
+                        super::builders::effective_usable_vram_mb(&self.pledge, &self.config);
+                    let usable_vram_bytes = u64::from(usable_vram_mb).saturating_mul(1024 * 1024);
+                    let ram_offload_bytes =
+                        u64::from(self.config.ram_offload_mb).saturating_mul(1024 * 1024);
+                    let configure_vram_budget = self.config.vram_budget_mb.is_some()
+                        || self.config.ram_offload_mb > 0
+                        || usable_vram_bytes > 0;
+                    let pledge_clone = self.pledge;
+                    let config_clone = self.config.clone();
+                    let tok_ref = self.tokenizer.clone();
+                    let wire_dtype = self.config.effective_wire_dtype();
+                    let candle = tokio::task::spawn_blocking(move || {
+                        CandleSliceBackend::from_file_with_security(&path, preference, &security)
                             .map(|b| {
                                 let profile = b.memory_profile();
                                 let est_weights = u64::from(layers.layer_count())
@@ -402,66 +301,177 @@ impl Orchestrator {
                                 }
                                 b
                             })
-                        })
-                        .await
-                        .context("candle p2p backend init task panicked")?
-                        .with_context(|| {
-                            format!("opening candle model directory {}", model_path.display())
-                        })?;
-                        self.handler.set_max_context_len(
-                            u32::try_from(candle.max_context_len())
-                                .unwrap_or(protocol::MAX_WIRE_SEQ_LEN),
-                        );
-                        self.handler
-                            .set_supports_native_wire_dtypes(candle.supports_native_wire_dtypes());
-                        *engine.lock().await = Box::new(candle);
-                    }
-                    let model_id = model_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("swarm-auto")
-                        .to_string();
-                    let catalog = self.net.shard_catalog().clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = catalog.register_dir(&model_id, &model_path);
-                        if model_id != "swarm-auto" {
-                            let _ = catalog.register_dir("swarm-auto", &model_path);
-                        }
                     })
-                    .await;
-                }
-            }
-            engine
-                .lock()
-                .await
-                .set_vocab_fingerprint_hint(self.tokenizer.vocab_fingerprint());
-            engine
-                .lock()
-                .await
-                .load_layer_slice(layers.start, layers.end)
-                .await
-                .with_context(|| format!("loading layers {}..{}", layers.start, layers.end))?;
-            for desc in self.handler.adapter_store().descriptors() {
-                if let Some((desc, raw)) = self.handler.adapter_store().get(&desc.adapter_id) {
-                    if let Err(err) = engine
-                        .lock()
-                        .await
-                        .register_lora_adapter_bytes(desc.clone(), &raw)
-                    {
-                        warn!(
-                            adapter = %desc.adapter_id,
-                            error = %err,
-                            "skipping local LoRA registration on engine"
-                        );
+                    .await
+                    .context("candle backend init task panicked")?
+                    .with_context(|| {
+                        format!(
+                            "opening cached Hugging Face weights from {}",
+                            cache_dir.display()
+                        )
+                    })?;
+                    self.handler.set_max_context_len(
+                        u32::try_from(candle.max_context_len())
+                            .unwrap_or(protocol::MAX_WIRE_SEQ_LEN),
+                    );
+                    self.handler
+                        .set_supports_native_wire_dtypes(candle.supports_native_wire_dtypes());
+                    *engine.lock().await = Box::new(candle);
+                } else if self.config.p2p_weights {
+                    if let Some(model_path) = self.config.candle_model.clone() {
+                        if model_path.is_dir() {
+                            crate::rebalance_handler::ensure_candle_shards_p2p(
+                                &self.net,
+                                &model_path,
+                                layers,
+                                self.total_layers,
+                                early_exit_enabled,
+                                claim.as_ref().and_then(|c| c.split_donor_peer.as_deref()),
+                            )
+                            .await?;
+                            let path = model_path.clone();
+                            let preference = candle_device_preference(&self.pledge, &self.config);
+                            let security = super::builders::model_load_security(&self.config);
+                            let kv_quant = self.config.kv_quant;
+                            let lora_cache_mb = self.config.lora_cache_mb;
+                            let cpu_auto_tq = self.pledge.vram_mb == 0
+                                && self.config.vram_budget_mb.unwrap_or(0) == 0;
+                            let usable_vram_mb = super::builders::effective_usable_vram_mb(
+                                &self.pledge,
+                                &self.config,
+                            );
+                            let usable_vram_bytes =
+                                u64::from(usable_vram_mb).saturating_mul(1024 * 1024);
+                            let ram_offload_bytes =
+                                u64::from(self.config.ram_offload_mb).saturating_mul(1024 * 1024);
+                            let configure_vram_budget = self.config.vram_budget_mb.is_some()
+                                || self.config.ram_offload_mb > 0
+                                || usable_vram_bytes > 0;
+                            let pledge_clone = self.pledge;
+                            let config_clone = self.config.clone();
+                            let tok_ref = self.tokenizer.clone();
+                            let wire_dtype = self.config.effective_wire_dtype();
+                            let candle = tokio::task::spawn_blocking(move || {
+                                CandleSliceBackend::from_file_with_security(
+                                    &path, preference, &security,
+                                )
+                                .map(|b| {
+                                    let profile = b.memory_profile();
+                                    let est_weights = u64::from(layers.layer_count())
+                                        .saturating_mul(profile.per_layer_weight_bytes);
+                                    let staging_ring = if ram_offload_bytes > 0
+                                        && est_weights > usable_vram_bytes
+                                    {
+                                        2u64.saturating_mul(profile.per_layer_weight_bytes)
+                                    } else {
+                                        0
+                                    };
+                                    let max_kv_bytes =
+                                        super::builders::derive_max_kv_cache_bytes_with_budget(
+                                            &pledge_clone,
+                                            &config_clone,
+                                            est_weights.min(usable_vram_bytes),
+                                            compute_plane::offload::DEFAULT_WORKSPACE_RESERVE_BYTES,
+                                            staging_ring,
+                                        )
+                                        .max(1);
+                                    let mut b = b
+                                        .with_kv_quant_mode(kv_quant)
+                                        .with_ram_constrained_auto(cpu_auto_tq)
+                                        .with_lora_cache_mb(lora_cache_mb)
+                                        .with_max_kv_cache_bytes(max_kv_bytes)
+                                        .with_ram_offload_bytes(ram_offload_bytes)
+                                        .with_offload_mode(config_clone.offload_mode)
+                                        .with_offload_ring_slots(config_clone.offload_ring_slots)
+                                        .with_moe_split_mode(config_clone.moe.split_mode)
+                                        .with_moe_cpu_repack(config_clone.moe.cpu_repack)
+                                        .with_moe_expert_replicas(config_clone.moe.expert_replicas)
+                                        .with_moe_activation_decay(
+                                            config_clone.moe.activation_decay,
+                                        )
+                                        .with_moe_max_migration_bytes(
+                                            config_clone
+                                                .moe
+                                                .max_migration_bytes()
+                                                .unwrap_or(512 * 1024 * 1024),
+                                        )
+                                        .with_early_exit_enabled(early_exit_enabled)
+                                        .with_wire_dtype(wire_dtype)
+                                        .with_tokenizer(tok_ref.as_ref());
+                                    if let Some(max_staging_mb) =
+                                        config_clone.offload_max_staging_mb
+                                    {
+                                        b = b.with_offload_max_staging_mb(max_staging_mb);
+                                    }
+                                    if let Some(pcie_gbps) = config_clone.pcie_h2d_gbps {
+                                        b = b.with_pcie_h2d_gbps(pcie_gbps);
+                                    }
+                                    if configure_vram_budget {
+                                        b = b.with_usable_vram_bytes(usable_vram_bytes);
+                                    }
+                                    b
+                                })
+                            })
+                            .await
+                            .context("candle p2p backend init task panicked")?
+                            .with_context(|| {
+                                format!("opening candle model directory {}", model_path.display())
+                            })?;
+                            self.handler.set_max_context_len(
+                                u32::try_from(candle.max_context_len())
+                                    .unwrap_or(protocol::MAX_WIRE_SEQ_LEN),
+                            );
+                            self.handler.set_supports_native_wire_dtypes(
+                                candle.supports_native_wire_dtypes(),
+                            );
+                            *engine.lock().await = Box::new(candle);
+                        }
+                        let model_id = model_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("swarm-auto")
+                            .to_string();
+                        let catalog = self.net.shard_catalog().clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = catalog.register_dir(&model_id, &model_path);
+                            if model_id != "swarm-auto" {
+                                let _ = catalog.register_dir("swarm-auto", &model_path);
+                            }
+                        })
+                        .await;
                     }
                 }
+                engine
+                    .lock()
+                    .await
+                    .set_vocab_fingerprint_hint(self.tokenizer.vocab_fingerprint());
+                engine
+                    .lock()
+                    .await
+                    .load_layer_slice(layers.start, layers.end)
+                    .await
+                    .with_context(|| format!("loading layers {}..{}", layers.start, layers.end))?;
+                for desc in self.handler.adapter_store().descriptors() {
+                    if let Some((desc, raw)) = self.handler.adapter_store().get(&desc.adapter_id) {
+                        if let Err(err) = engine
+                            .lock()
+                            .await
+                            .register_lora_adapter_bytes(desc.clone(), &raw)
+                        {
+                            warn!(
+                                adapter = %desc.adapter_id,
+                                error = %err,
+                                "skipping local LoRA registration on engine"
+                            );
+                        }
+                    }
+                }
+                if let Ok(mut slot) = self.range.write() {
+                    *slot = Some(layers);
+                }
+                self.loaded_range = Some(layers);
+                info!(start = layers.start, end = layers.end, mode = ?self.kind.execution_mode(), "hosting layers");
             }
-            if let Ok(mut slot) = self.range.write() {
-                *slot = Some(layers);
-            }
-            self.loaded_range = Some(layers);
-            info!(start = layers.start, end = layers.end, mode = ?self.kind.execution_mode(), "hosting layers");
-          }
         }
 
         let capability = PeerCapability {
@@ -1082,9 +1092,7 @@ pub(crate) fn check_and_warn_peer_build_shas(
         match seen.get(&peer.peer_id) {
             None => {
                 if let Some(peer_sha) = peer.build_sha.as_deref() {
-                    if peer_sha != gateway_sha
-                        && peer_sha != "unknown"
-                        && gateway_sha != "unknown"
+                    if peer_sha != gateway_sha && peer_sha != "unknown" && gateway_sha != "unknown"
                     {
                         let msg = format!(
                             "peer {} ({host_ip}) registered with build_sha={peer_sha} != gateway_sha={gateway_sha}",
