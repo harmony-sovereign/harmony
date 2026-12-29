@@ -1,6 +1,7 @@
 //! Coordinator state machine for join debouncing, `gateway_boot_id` /
 //! `plan_epoch` fencing, rebalance guarding, and worker-loss recovery.
 
+use super::allocation::AllocationObjective;
 use super::cluster_planner::{
     compute_cluster_plan, ClusterPlan, ClusterPlanOptions, PlannerPeerInput,
 };
@@ -33,7 +34,9 @@ pub struct CoordinatorStatusSnapshot {
     pub gateway_boot_id: String,
     pub plan_epoch: u64,
     pub planner_state: PlannerState,
+    pub objective: AllocationObjective,
     pub layer_overlaps: Vec<protocol::LayerOverlap>,
+    pub overlapping_layer_count: u16,
     pub layer_gaps: Vec<LayerRange>,
     pub assignments: BTreeMap<PeerId, PeerLayerAssignment>,
     pub hardware: BTreeMap<PeerId, protocol::WorkerHardwareTelemetry>,
@@ -98,6 +101,10 @@ impl ClusterPlanCoordinator {
         self.model_spec = spec;
     }
 
+    pub fn set_objective(&mut self, objective: AllocationObjective) {
+        self.options.objective = objective;
+    }
+
     pub fn configure(
         &mut self,
         expected_peers: Option<usize>,
@@ -132,11 +139,21 @@ impl ClusterPlanCoordinator {
             gateway_boot_id: self.gateway_boot_id.clone(),
             plan_epoch: self.plan_epoch,
             planner_state: self.planner_state,
+            objective: self
+                .last_plan
+                .as_ref()
+                .map(|p| p.objective)
+                .unwrap_or(self.options.objective),
             layer_overlaps: self
                 .last_plan
                 .as_ref()
                 .map(|p| p.layer_overlaps.clone())
                 .unwrap_or_default(),
+            overlapping_layer_count: self
+                .last_plan
+                .as_ref()
+                .map(|p| p.overlapping_layer_count)
+                .unwrap_or(0),
             layer_gaps: self
                 .last_plan
                 .as_ref()
@@ -476,9 +493,11 @@ fn log_cluster_plan_table(
     tracing::info!(
         boot_id = %&boot_id[..boot_id.len().min(8)],
         plan_epoch = epoch,
+        objective = %plan.objective.as_str(),
         planner_state = %plan.planner_state.as_str(),
         total_layers = model.total_layers,
         overlaps = plan.layer_overlaps.len(),
+        overlapping_layers = plan.overlapping_layer_count,
         gaps = plan.layer_gaps.len(),
         "Cluster Plan Table:\n{}",
         rows.join("\n")

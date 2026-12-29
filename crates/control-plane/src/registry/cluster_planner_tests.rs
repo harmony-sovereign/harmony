@@ -189,12 +189,33 @@ fn qwen3_30b_moe_splits_48_layers_with_gpus_carrying_majority_and_ram_cap() {
     let gtx1070 = cuda_peer("win-1070", "192.168.0.179", 6144, 10240, 0.4);
     let optiplex = cpu_peer("optiplex-cpu", "192.168.0.235", 8192, 8, 0.9);
 
-    let plan = compute_cluster_plan(
+    // Under Latency objective, GPUs + pledged RAM offload cover all 48 layers so CPU is parked.
+    let latency_plan = compute_cluster_plan(
         &spec,
-        &[optiplex, gtx1660, gtx1070],
+        &[optiplex.clone(), gtx1660.clone(), gtx1070.clone()],
         &ClusterPlanOptions::default(),
     );
+    assert_eq!(latency_plan.planner_state, PlannerState::Converged);
+    assert_eq!(latency_plan.objective, AllocationObjective::Latency);
+    assert_eq!(latency_plan.overlapping_layer_count, 0);
+    assert!(latency_plan.layer_gaps.is_empty());
+    let lat_cpu = latency_plan
+        .assignments
+        .iter()
+        .find(|a| a.peer_id == "optiplex-cpu")
+        .unwrap();
+    assert_eq!(lat_cpu.mode, AssignmentMode::Standby);
+    assert_eq!(lat_cpu.range, None);
+
+    // Under Capacity objective, GPU + CPU pool memory with CPU placed on a disjoint interior slice.
+    let cap_opts = ClusterPlanOptions {
+        objective: AllocationObjective::Capacity,
+        ..ClusterPlanOptions::default()
+    };
+    let plan = compute_cluster_plan(&spec, &[optiplex, gtx1660, gtx1070], &cap_opts);
     assert_eq!(plan.planner_state, PlannerState::Converged);
+    assert_eq!(plan.objective, AllocationObjective::Capacity);
+    assert_eq!(plan.overlapping_layer_count, 0);
     assert!(plan.layer_gaps.is_empty());
     assert!(plan.layer_overlaps.is_empty());
 
@@ -223,11 +244,7 @@ fn qwen3_30b_moe_splits_48_layers_with_gpus_carrying_majority_and_ram_cap() {
         48
     );
     assert!(r_1070.layer_count() + r_1660.layer_count() > r_cpu.layer_count());
-    // Windows GPUs must be adjacent (no GPU -> CPU -> GPU bounce).
-    assert_eq!(r_1070.start, 0);
-    assert_eq!(r_1070.end, r_1660.start);
-    assert_eq!(r_1660.end, r_cpu.start);
-    assert_eq!(r_cpu.end, 48);
+    assert!(r_cpu.start > 0 && r_cpu.end < 48);
 
     for a in &plan.assignments {
         if a.peer_id == "win-1660" {
@@ -236,6 +253,100 @@ fn qwen3_30b_moe_splits_48_layers_with_gpus_carrying_majority_and_ram_cap() {
             assert!(a.recommended_ram_offload_mb <= 10240);
         }
     }
+}
+
+#[test]
+fn duplicate_manual_0_to_28_reports_overlapping_layer_count_28_and_parks_auto() {
+    let spec = qwen25_1_5b_spec();
+    let mut p1 = cuda_peer("9b9b336f", "192.168.0.179", 8041, 16384, 4.0);
+    p1.allocation_request = AllocationRequest::Manual { start: 0, end: 28 };
+    let mut p2 = cpu_peer("7e2501be", "192.168.0.235", 16384, 8, 0.9);
+    p2.allocation_request = AllocationRequest::Manual { start: 0, end: 28 };
+    let p3 = cuda_peer("auto-gpu", "192.168.0.179", 4438, 16384, 0.5);
+
+    let plan = compute_cluster_plan(&spec, &[p1, p2, p3], &ClusterPlanOptions::default());
+    assert_eq!(plan.planner_state, PlannerState::Conflict);
+    assert_eq!(plan.overlapping_layer_count, 28);
+    assert_eq!(plan.layer_overlaps.len(), 1);
+    assert_eq!(plan.layer_overlaps[0].start, 0);
+    assert_eq!(plan.layer_overlaps[0].end, 28);
+    let a3 = plan
+        .assignments
+        .iter()
+        .find(|a| a.peer_id == "auto-gpu")
+        .unwrap();
+    assert_eq!(a3.mode, AssignmentMode::Standby);
+    assert_eq!(a3.range, None);
+}
+
+#[test]
+fn zero_layer_model_returns_degraded_without_panicking() {
+    let mut spec = qwen25_1_5b_spec();
+    spec.total_layers = 0;
+    let p1 = cuda_peer("p1", "192.168.0.179", 8041, 16384, 0.5);
+    let plan = compute_cluster_plan(&spec, &[p1], &ClusterPlanOptions::default());
+    assert_eq!(plan.planner_state, PlannerState::Degraded);
+    assert!(plan.assignments.is_empty());
+    assert_eq!(plan.overlapping_layer_count, 0);
+}
+
+#[test]
+fn throughput_objective_and_forced_gpu_only_cpu_auto_are_handled() {
+    let spec = qwen3_30b_moe_spec();
+    let gtx1660 = cuda_peer("win-1660", "192.168.0.179", 4096, 8192, 0.4);
+    let mut optiplex = cpu_peer("optiplex-cpu", "192.168.0.235", 8192, 8, 0.9);
+    optiplex.hardware.spillover_override = Some(SpilloverPolicy::GpuOnly);
+
+    let opts = ClusterPlanOptions {
+        objective: AllocationObjective::Throughput,
+        ..ClusterPlanOptions::default()
+    };
+    let plan = compute_cluster_plan(&spec, &[gtx1660, optiplex], &opts);
+    assert_eq!(plan.objective, AllocationObjective::Throughput);
+    assert_ne!(plan.planner_state, PlannerState::Converged);
+    assert!(plan
+        .rejected_peers
+        .iter()
+        .any(|(id, msg)| id == "optiplex-cpu" && msg.contains("gpu-only")));
+}
+
+#[test]
+fn manual_spillover_error_paths_are_rejected_without_panicking() {
+    let spec = qwen25_1_5b_spec();
+
+    // 1. CPU Manual with forced GpuOnly
+    let mut cpu_gpu_only = cpu_peer("cpu-1", "10.0.0.1", 16384, 8, 1.0);
+    cpu_gpu_only.allocation_request = AllocationRequest::Manual { start: 0, end: 14 };
+    cpu_gpu_only.hardware.spillover_override = Some(SpilloverPolicy::GpuOnly);
+
+    // 2. CPU Manual exceeding ram_usable_mb
+    let mut cpu_oom = cpu_peer("cpu-2", "10.0.0.2", 100, 8, 1.0);
+    cpu_oom.allocation_request = AllocationRequest::Manual { start: 14, end: 28 };
+
+    let p1 = compute_cluster_plan(
+        &spec,
+        &[cpu_gpu_only, cpu_oom],
+        &ClusterPlanOptions::default(),
+    );
+    assert_eq!(p1.planner_state, PlannerState::Degraded);
+    assert_eq!(p1.rejected_peers.len(), 2);
+
+    // 3. CUDA Manual exceeding VRAM under GpuOnly
+    let mut cuda_gpu_only = cuda_peer("gpu-1", "10.0.0.3", 512, 16384, 0.5);
+    cuda_gpu_only.allocation_request = AllocationRequest::Manual { start: 0, end: 14 };
+    cuda_gpu_only.hardware.spillover_override = Some(SpilloverPolicy::GpuOnly);
+
+    // 4. CUDA Manual exceeding VRAM + RAM
+    let mut cuda_oom = cuda_peer("gpu-2", "10.0.0.4", 512, 100, 0.5);
+    cuda_oom.allocation_request = AllocationRequest::Manual { start: 14, end: 28 };
+
+    let p2 = compute_cluster_plan(
+        &spec,
+        &[cuda_gpu_only, cuda_oom],
+        &ClusterPlanOptions::default(),
+    );
+    assert_eq!(p2.planner_state, PlannerState::Degraded);
+    assert_eq!(p2.rejected_peers.len(), 2);
 }
 
 #[test]

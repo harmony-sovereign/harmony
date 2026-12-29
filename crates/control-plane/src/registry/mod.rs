@@ -7,6 +7,7 @@
 //! over its authenticated connection) are routable; gossip is never inserted
 //! directly.
 
+pub mod allocation;
 pub mod cluster_planner;
 pub mod coordinator;
 mod planner;
@@ -192,6 +193,16 @@ pub struct PeerRegistry {
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+fn host_ip_from_listen_addr(addr: &str) -> String {
+    if let Ok(sock) = addr.parse::<std::net::SocketAddr>() {
+        return sock.ip().to_string();
+    }
+    addr.rsplit_once(':')
+        .map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']'))
+        .unwrap_or(addr)
+        .to_string()
+}
 impl PeerRegistry {
     pub fn new(plan: LayerPlan) -> Self {
         Self {
@@ -212,6 +223,23 @@ impl PeerRegistry {
 
     pub fn set_coordinator_model_spec(&self, spec: ClusterModelSpec) {
         lock(&self.coordinator).set_model_spec(spec);
+    }
+
+    pub fn set_coordinator_objective(&self, objective: allocation::AllocationObjective) {
+        lock(&self.coordinator).set_objective(objective);
+    }
+
+    pub fn sync_coordinator_host_ip(&self, peer_id: &str, host_ip: String) {
+        if host_ip.is_empty() {
+            return;
+        }
+        lock(&self.coordinator).upsert_peer_telemetry(
+            peer_id,
+            host_ip,
+            protocol::AllocationRequest::Auto,
+            None,
+            None,
+        );
     }
 
     pub fn configure_coordinator(
@@ -918,6 +946,35 @@ impl PeerRegistry {
             ));
         }
 
+        let allow_layer_overlap = lock(&self.coordinator).options.allow_layer_overlap;
+        if !allow_layer_overlap
+            && reg.capability.execution_mode == ExecutionMode::TensorSlice
+            && range.start < range.end
+        {
+            let peers = lock(&self.peers);
+            for (existing_id, entry) in peers.iter() {
+                if existing_id == peer_id
+                    || entry.provisional
+                    || !entry.is_healthy()
+                    || entry.capability.execution_mode != ExecutionMode::TensorSlice
+                {
+                    continue;
+                }
+                let er = entry.capability.layer_range;
+                if er.start < er.end && er.start < range.end && range.start < er.end {
+                    return Err(format!(
+                        "layer range [{}..{}) overlaps active peer {} [{}..{}) while allow_layer_overlap=false",
+                        range.start, range.end, existing_id, er.start, er.end
+                    ));
+                }
+            }
+        }
+
+        let host_ip = host_ip_from_listen_addr(&reg.capability.listen_addr);
+        let reg_allocation_request = reg.allocation_request;
+        let reg_hardware = reg.hardware.clone();
+        let reg_link_rtt_ms = reg.link_rtt_ms;
+
         let (verified_tokens, gateway_forward_steps) = lock(&self.peers)
             .get(peer_id)
             .map(|entry| (entry.verified_tokens, entry.gateway_forward_steps))
@@ -940,6 +997,13 @@ impl PeerRegistry {
                 kv_prefix_bloom,
                 kv_block_tokens,
             },
+        );
+        lock(&self.coordinator).upsert_peer_telemetry(
+            peer_id,
+            host_ip,
+            reg_allocation_request,
+            reg_hardware,
+            reg_link_rtt_ms,
         );
         Ok(())
     }

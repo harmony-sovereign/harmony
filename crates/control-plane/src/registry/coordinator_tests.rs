@@ -1,5 +1,5 @@
 use super::*;
-use protocol::{LayerRange, WorkerHardwareTelemetry};
+use protocol::WorkerHardwareTelemetry;
 
 fn test_model(total_layers: u16) -> ClusterModelSpec {
     ClusterModelSpec {
@@ -232,4 +232,125 @@ fn fourth_auto_peer_enters_standby_when_rebalance_on_join_is_false_and_recovers_
                 .unwrap_or(0),
         28
     );
+}
+
+#[test]
+fn set_objective_and_28_layer_overlap_surface_in_snapshot() {
+    let mut coord = ClusterPlanCoordinator::new(
+        test_model(28),
+        ClusterPlanOptions::default(),
+        None,
+        0,
+        false,
+    );
+    coord.set_objective(AllocationObjective::Throughput);
+    let t0 = Instant::now();
+
+    let mut m1 = auto_req("9b9b336f", 8041);
+    m1.allocation_request = AllocationRequest::Manual { start: 0, end: 28 };
+    let r1 = coord.handle_assignment_request(m1, "192.168.0.179".into(), t0);
+    assert_eq!(r1.planner_state, PlannerState::Converged);
+
+    let mut m2 = auto_req("7e2501be", 0);
+    m2.allocation_request = AllocationRequest::Manual { start: 0, end: 28 };
+    let r2 = coord.handle_assignment_request(m2, "192.168.0.235".into(), t0);
+    assert_eq!(r2.planner_state, PlannerState::Conflict);
+
+    let snap = coord.snapshot();
+    assert_eq!(snap.objective, AllocationObjective::Throughput);
+    assert_eq!(snap.overlapping_layer_count, 28);
+    assert_eq!(snap.layer_overlaps.len(), 1);
+}
+
+#[test]
+fn out_of_bounds_manual_and_unknown_total_layers_return_clean_responses() {
+    let mut coord = ClusterPlanCoordinator::default();
+    let t0 = Instant::now();
+    let mut unknown_req = auto_req("p1", 8000);
+    unknown_req.total_layers_hint = None;
+    let r0 = coord.handle_assignment_request(unknown_req, "10.0.0.1".into(), t0);
+    assert_eq!(r0.total_layers, 0);
+    assert_eq!(r0.retry_after_ms, 500);
+
+    coord.set_model_spec(test_model(28));
+    let mut oob = auto_req("p1", 8000);
+    oob.allocation_request = AllocationRequest::Manual { start: 10, end: 40 };
+    let r1 = coord.handle_assignment_request(oob, "10.0.0.1".into(), t0);
+    assert!(r1.assignment.is_none());
+    assert!(r1.reason.contains("out of bounds"));
+
+    // Removing unknown peer is a no-op; upserting new peer with hardware works.
+    coord.on_peer_removed("nonexistent");
+    coord.upsert_peer_telemetry(
+        "p2",
+        "10.0.0.2".into(),
+        AllocationRequest::Auto,
+        Some(auto_req("p2", 8000).hardware),
+        Some(1.5),
+    );
+    // Updating existing peer telemetry overwrites host_ip, hardware, and rtt.
+    coord.upsert_peer_telemetry(
+        "p2",
+        "10.0.0.99".into(),
+        AllocationRequest::Auto,
+        Some(auto_req("p2", 12000).hardware),
+        Some(2.5),
+    );
+    assert_eq!(coord.snapshot().hardware["p2"].vram_usable_mb, 12000);
+    assert_eq!(coord.snapshot().rtt_ms.get("p2").copied(), Some(2.5));
+}
+
+#[test]
+fn total_layers_hint_bootstraps_model_and_peer_loss_without_standby_marks_degraded() {
+    let mut coord = ClusterPlanCoordinator::new(
+        ClusterModelSpec::default(),
+        ClusterPlanOptions::default(),
+        Some(2),
+        0,
+        false,
+    );
+    let t0 = Instant::now();
+    // First peer provides total_layers_hint = 28 -> bootstraps model_spec (debounce=0 converges immediately).
+    let r1 = coord.handle_assignment_request(auto_req("g1", 16000), "10.0.0.1".into(), t0);
+    assert_eq!(r1.planner_state, PlannerState::Converged);
+    assert_eq!(r1.total_layers, 28);
+
+    // Second peer is CPU with small RAM that gets parked in Standby by Latency objective
+    // (Wait: g1 covers all 28 layers, so CPU c1 is parked in Standby(HurtsSerialLatency)).
+    let r2 = coord.handle_assignment_request(auto_req("c1", 0), "10.0.0.2".into(), t0);
+    assert_eq!(r2.planner_state, PlannerState::Converged);
+
+    // Re-polling g1 when already Converged returns cached assignment.
+    let r1_again = coord.handle_assignment_request(auto_req("g1", 16000), "10.0.0.1".into(), t0);
+    assert_eq!(r1_again.planner_state, PlannerState::Converged);
+    assert!(r1_again.assignment.is_some());
+
+    // Remove g1 -> c1 is CPU with 16GB RAM, wait: if we remove c1 first? No, remove g1:
+    // if c1 has 0 RAM, or if we remove both: let's test removing the only active peer when no standby remains.
+    coord.on_peer_removed("c1");
+    coord.on_peer_removed("g1");
+    assert_eq!(coord.snapshot().planner_state, PlannerState::Degraded);
+
+    // Manual overlap with allow_layer_overlap=true in coordinator.
+    coord.configure(None, 0, false, true);
+    let mut m1 = auto_req("m1", 8000);
+    m1.allocation_request = AllocationRequest::Manual { start: 0, end: 28 };
+    let _ = coord.handle_assignment_request(m1, "10.0.0.3".into(), t0);
+    assert_eq!(coord.snapshot().planner_state, PlannerState::Converged);
+
+    // Peer with forced GpuOnly on CPU gets rejected; removing active peer leaves Degraded.
+    let mut coord2 = ClusterPlanCoordinator::new(
+        test_model(28),
+        ClusterPlanOptions::default(),
+        Some(2),
+        0,
+        true,
+    );
+    let _ = coord2.handle_assignment_request(auto_req("gpu1", 16000), "10.0.0.1".into(), t0);
+    let mut cpu_gpu_only = auto_req("cpu-bad", 0);
+    cpu_gpu_only.hardware.spillover_override = Some(SpilloverPolicy::GpuOnly);
+    let r_bad = coord2.handle_assignment_request(cpu_gpu_only, "10.0.0.2".into(), t0);
+    assert_eq!(r_bad.planner_state, PlannerState::Degraded);
+    coord2.on_peer_removed("gpu1");
+    assert_eq!(coord2.snapshot().planner_state, PlannerState::Degraded);
 }

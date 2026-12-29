@@ -267,6 +267,7 @@ fn whole_model_selection_balances_by_sessions_then_rtt() {
 #[test]
 fn resolve_pipeline_route_prefers_lower_rtt_for_same_slice() {
     let reg = PeerRegistry::new(LayerPlan::default());
+    reg.configure_coordinator(None, 5000, false, true);
     let mut fast = register_msg("fast", 0, 8);
     fast.load.active_sessions = 3;
     reg.register("fast", fast).unwrap();
@@ -288,6 +289,7 @@ fn resolve_pipeline_route_prefers_lower_rtt_for_same_slice() {
 #[test]
 fn resolve_pipeline_route_falls_back_when_fast_peer_is_unhealthy() {
     let reg = PeerRegistry::new(LayerPlan::default());
+    reg.configure_coordinator(None, 5000, false, true);
     reg.register("fast", register_msg("fast", 0, 8)).unwrap();
     reg.register("slow", register_msg("slow", 0, 8)).unwrap();
     reg.register("tail", register_msg("tail", 8, 32)).unwrap();
@@ -575,6 +577,7 @@ fn test_stage_health_snapshot_tracks_forward_steps_and_health_states() {
         max_slice_layers: 14,
         ..LayerPlan::default()
     });
+    reg.configure_coordinator(None, 5000, false, true);
 
     let mut r0 = register_msg_total("worker-0", 0, 14, 28);
     r0.capability.listen_addr = "192.168.1.10:7777".into();
@@ -625,6 +628,7 @@ fn test_healthy_pipeline_replicas_counts_full_and_degraded_pipelines() {
         max_slice_layers: 14,
         ..LayerPlan::default()
     });
+    reg.configure_coordinator(None, 5000, false, true);
     assert_eq!(reg.healthy_pipeline_replicas(28), 0);
 
     reg.register("w0-a", register_msg_total("w0-a", 0, 14, 28))
@@ -803,4 +807,73 @@ fn hardware_policy_and_rebalance_enforce_gpu_preferred_and_standby_rules() {
     };
     reg.set_hardware_policy(custom_policy);
     assert_eq!(reg.hardware_policy(), custom_policy);
+}
+
+#[test]
+fn register_rejects_overlapping_tensor_slice_when_allow_layer_overlap_false() {
+    let reg = PeerRegistry::new(LayerPlan {
+        total_layers: 28,
+        layer_mem_mb: 512,
+        max_slice_layers: 28,
+        ..LayerPlan::default()
+    });
+    // Default coordinator has allow_layer_overlap = false.
+    let p1 = register_msg_total("9b9b336f", 0, 28, 28);
+    reg.register("9b9b336f", p1).unwrap();
+
+    // Overlapping TensorSlice peer must be rejected!
+    let p2 = register_msg_total("7e2501be", 0, 28, 28);
+    let err = reg.register("7e2501be", p2).unwrap_err();
+    assert!(err.contains("overlaps active peer 9b9b336f"));
+    assert!(err.contains("allow_layer_overlap=false"));
+    assert!(!reg.contains("7e2501be"));
+
+    // Re-registering the same peer_id is allowed.
+    reg.register("9b9b336f", register_msg_total("9b9b336f", 0, 28, 28))
+        .unwrap();
+
+    // Standby / client-only (0..0) peer is allowed without overlap.
+    reg.register("standby-1", register_msg_total("standby-1", 0, 0, 28))
+        .unwrap();
+    assert!(reg.contains("standby-1"));
+}
+
+#[test]
+fn register_syncs_peer_telemetry_into_coordinator_snapshot() {
+    let reg = PeerRegistry::new(LayerPlan::default());
+    reg.set_coordinator_objective(crate::registry::allocation::AllocationObjective::Capacity);
+
+    let mut msg = register_msg_total("gpu-worker", 0, 14, 32);
+    msg.capability.listen_addr = "192.168.0.179:9001".into();
+    msg.allocation_request = protocol::AllocationRequest::Manual { start: 0, end: 14 };
+    msg.hardware = Some(protocol::WorkerHardwareTelemetry {
+        backend: "cuda".into(),
+        gpu_name: Some("GTX 1070".into()),
+        gpu_ordinal: Some(0),
+        gpu_count: 1,
+        vram_total_mb: 8192,
+        vram_free_mb: 8041,
+        vram_usable_mb: 8041,
+        ram_total_mb: 16384,
+        ram_free_mb: 16384,
+        ram_usable_mb: 16384,
+        cpu_cores: 8,
+        pcie_h2d_gbps: 6.5,
+        spillover_override: None,
+        ram_offload_override_mb: None,
+    });
+    msg.link_rtt_ms = Some(3.8);
+    reg.register("gpu-worker", msg).unwrap();
+
+    let snap = reg.coordinator_snapshot();
+    assert_eq!(
+        snap.objective,
+        crate::registry::allocation::AllocationObjective::Capacity
+    );
+    assert!(snap.hardware.contains_key("gpu-worker"));
+    assert_eq!(snap.hardware["gpu-worker"].vram_usable_mb, 8041);
+    assert_eq!(snap.rtt_ms.get("gpu-worker").copied(), Some(3.8));
+
+    reg.sync_coordinator_host_ip("gpu-worker", "10.0.0.5".into());
+    reg.sync_coordinator_host_ip("gpu-worker", String::new());
 }

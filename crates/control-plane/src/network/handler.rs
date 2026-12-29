@@ -226,6 +226,10 @@ impl RequestHandler for ControlHandler {
                     normalize_listen_addr(&reg.capability.listen_addr, observed);
                 match self.registry.register(from, reg) {
                     Ok(()) => {
+                        if let Some(addr) = observed {
+                            self.registry
+                                .sync_coordinator_host_ip(from, addr.ip().to_string());
+                        }
                         let ack_reason = if let Some(net) = &net {
                             net.mark_peer_admitted(from);
                             let reason = net.admission_ack_reason(

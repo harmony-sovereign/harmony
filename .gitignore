@@ -65,6 +65,7 @@ examples/**/dist/
 .github/copilot-instructions.md
 AGENTS.md
 plan.md
+PLAN.md
 
 # --- Machine-specific Kubernetes local overlay ---
 deploy/k8s-local/
