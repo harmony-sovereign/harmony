@@ -79,7 +79,8 @@ fn debounce_batches_three_auto_nodes_into_single_epoch_and_expected_peers_finali
     assert_eq!(f1.plan_epoch, 1);
     assert!(f1.assignment.unwrap().range.is_some());
 
-    // Now test --expected-peers 3 finalizes immediately without waiting.
+    // Now test --expected-peers 3 waits past 1x debounce when fewer than 3 peers joined,
+    // and finalizes immediately once the 3rd peer joins before the 3x cap.
     let mut fast = ClusterPlanCoordinator::new(
         test_model(28),
         ClusterPlanOptions::default(),
@@ -87,19 +88,55 @@ fn debounce_batches_three_auto_nodes_into_single_epoch_and_expected_peers_finali
         5000,
         false,
     );
-    assert_eq!(
-        fast.handle_assignment_request(auto_req("a1", 8000), "10.0.0.1".into(), t0)
-            .planner_state,
-        PlannerState::Debouncing
-    );
-    assert_eq!(
-        fast.handle_assignment_request(auto_req("a2", 8000), "10.0.0.2".into(), t0)
-            .planner_state,
-        PlannerState::Debouncing
-    );
-    let third = fast.handle_assignment_request(auto_req("a3", 8000), "10.0.0.3".into(), t0);
+    let a1 = fast.handle_assignment_request(auto_req("a1", 8000), "10.0.0.1".into(), t0);
+    assert_eq!(a1.planner_state, PlannerState::Debouncing);
+    assert!(a1.reason.contains("1/3"));
+
+    // Past 1x debounce (6.5s > 5s), still only 2 peers -> must remain Debouncing,
+    // and retry_after_ms must be computed against the 3x cap (clamped to 500ms, not 50ms).
+    let past_1x = t0 + Duration::from_millis(6500);
+    let a2 = fast.handle_assignment_request(auto_req("a2", 8000), "10.0.0.2".into(), past_1x);
+    assert_eq!(a2.planner_state, PlannerState::Debouncing);
+    assert_eq!(a2.retry_after_ms, 500);
+    assert!(a2.reason.contains("2/3"));
+    assert_eq!(fast.plan_epoch, 0);
+
+    // 3rd peer joins before 3x cap (15s) -> finalizes immediately.
+    let before_cap = t0 + Duration::from_millis(7000);
+    let third = fast.handle_assignment_request(auto_req("a3", 8000), "10.0.0.3".into(), before_cap);
     assert_eq!(third.planner_state, PlannerState::Converged);
     assert_eq!(third.plan_epoch, 1);
+}
+
+#[test]
+fn expected_peers_finalizes_after_3x_debounce_cap_even_if_fewer_peers_joined() {
+    let mut coord = ClusterPlanCoordinator::new(
+        test_model(28),
+        ClusterPlanOptions::default(),
+        Some(3),
+        5000,
+        false,
+    );
+    let t0 = Instant::now();
+    let r1 = coord.handle_assignment_request(auto_req("p1", 8000), "10.0.0.1".into(), t0);
+    assert_eq!(r1.planner_state, PlannerState::Debouncing);
+
+    // Repeated poll past 1x debounce stays Debouncing.
+    let r1_poll = coord.handle_assignment_request(
+        auto_req("p1", 8000),
+        "10.0.0.1".into(),
+        t0 + Duration::from_millis(6000),
+    );
+    assert_eq!(r1_poll.planner_state, PlannerState::Debouncing);
+    assert_eq!(r1_poll.retry_after_ms, 500);
+
+    // Advancing past 3x cap (15000ms) finalizes even with only 1 peer.
+    let past_cap = t0 + Duration::from_millis(15_001);
+    let finalized =
+        coord.handle_assignment_request(auto_req("p1", 8000), "10.0.0.1".into(), past_cap);
+    assert_eq!(finalized.planner_state, PlannerState::Converged);
+    assert_eq!(finalized.plan_epoch, 1);
+    assert!(finalized.assignment.unwrap().range.is_some());
 }
 
 #[test]

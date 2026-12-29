@@ -775,7 +775,27 @@ impl Orchestrator {
         let wait_timeout = Duration::from_secs(self.config.plan_wait_timeout_secs.max(1));
         let deadline = Instant::now() + wait_timeout;
         let mut last_reason = String::from("no coordinator answered");
+        let mut reconnect_needed = false;
         loop {
+            if reconnect_needed {
+                reconnect_needed = false;
+                for spec in &self.config.bootstrap_peers {
+                    match self.net.connect_bootstrap(spec).await {
+                        Ok(peer) => {
+                            info!(bootstrap = %spec, peer = %short(&peer), "reconnected to bootstrap peer");
+                        }
+                        Err(e) => {
+                            warn!(bootstrap = %spec, error = %e, "could not reach bootstrap peer on reconnect");
+                        }
+                    }
+                }
+                if !self.config.dns_seed.is_empty() {
+                    let dns_connected = self.net.bootstrap_dns_seeds().await;
+                    if dns_connected > 0 {
+                        info!(dns_connected, "reconnected to peers via --dns-seed");
+                    }
+                }
+            }
             let mut peers = self.net.bootstrap_peers();
             if peers.is_empty() && !self.config.dns_seed.is_empty() {
                 let _ = self.net.bootstrap_dns_seeds().await;
@@ -856,6 +876,8 @@ impl Orchestrator {
                                 "Join rejected: cluster key mismatch. Copy the Join URI or HARMONY_CLUSTER_SECRET from your seed node. ({msg})"
                             );
                         }
+                        warn!(peer = %short(peer), error = %msg, "cluster assignment RPC failed; will re-dial bootstrap peers");
+                        reconnect_needed = true;
                         last_reason = msg;
                     }
                 }

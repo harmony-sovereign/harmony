@@ -162,19 +162,38 @@ fn select_cuda_or_metal(
     }
 
     #[cfg(feature = "cuda")]
-    if let Ok(device) = Device::new_cuda(cuda_ordinal) {
-        info!(
-            cuda_ordinal,
-            estimated_slice_mb, "using CUDA device for candle slice"
-        );
-        return device;
+    match Device::new_cuda(cuda_ordinal) {
+        Ok(device) => {
+            info!(
+                cuda_ordinal,
+                estimated_slice_mb, "using CUDA device for candle slice"
+            );
+            return device;
+        }
+        Err(err) => {
+            warn!(
+                cuda_ordinal,
+                estimated_slice_mb,
+                error = %err,
+                "Device::new_cuda failed; falling back"
+            );
+        }
     }
 
     #[cfg(feature = "metal")]
     if allow_metal {
-        if let Ok(device) = Device::new_metal(0) {
-            info!(estimated_slice_mb, "using Metal device for candle slice");
-            return device;
+        match Device::new_metal(0) {
+            Ok(device) => {
+                info!(estimated_slice_mb, "using Metal device for candle slice");
+                return device;
+            }
+            Err(err) => {
+                warn!(
+                    estimated_slice_mb,
+                    error = %err,
+                    "Device::new_metal failed; falling back"
+                );
+            }
         }
     }
 

@@ -335,19 +335,35 @@ impl ClusterPlanCoordinator {
             self.debounce_deadline = Some((now + debounce).min(cap));
         }
 
+        let debounce_expired = self.expected_peers.is_none()
+            && self.debounce_deadline.is_some_and(|d| now >= d);
         let should_finalize = is_manual
             || self.expected_peers.is_some_and(|n| self.peers.len() >= n)
             || self.plan_debounce_ms == 0
-            || self.debounce_deadline.is_some_and(|d| now >= d)
+            || debounce_expired
             || self.debounce_cap_deadline.is_some_and(|c| now >= c);
 
         if !should_finalize {
             self.planner_state = PlannerState::Debouncing;
-            let retry_ms = self
-                .debounce_deadline
+            let target_deadline = if self.expected_peers.is_some() {
+                self.debounce_cap_deadline
+            } else {
+                self.debounce_deadline
+            };
+            let retry_ms = target_deadline
                 .map(|d| d.saturating_duration_since(now).as_millis() as u64)
                 .unwrap_or(250)
                 .clamp(50, 500);
+            let reason = match self.expected_peers {
+                Some(n) => format!(
+                    "debouncing peer joins ({}/{n} peer(s) registered)",
+                    self.peers.len()
+                ),
+                None => format!(
+                    "debouncing peer joins ({} peer(s) registered)",
+                    self.peers.len()
+                ),
+            };
             return ClusterAssignmentResponse {
                 gateway_boot_id: self.gateway_boot_id.clone(),
                 plan_epoch: self.plan_epoch,
@@ -355,7 +371,7 @@ impl ClusterPlanCoordinator {
                 total_layers: self.model_spec.total_layers,
                 model_hash: self.model_spec.model_hash.clone(),
                 assignment: None,
-                reason: format!("debouncing peer joins ({} peer(s) registered)", self.peers.len()),
+                reason,
                 retry_after_ms: retry_ms,
                 layer_overlaps: Vec::new(),
             };
