@@ -633,7 +633,10 @@ async fn moe_profiling_microbenchmark() {
     let prefill_tokens: Vec<u32> = (1..=16).map(|i| i % cfg.vocab_size as u32).collect();
     let prefill_t0 = std::time::Instant::now();
     let _ = backend
-        .forward_activations(TensorPayload::from_token_ids(&prefill_tokens), SessionId(99))
+        .forward_activations(
+            TensorPayload::from_token_ids(&prefill_tokens),
+            SessionId(99),
+        )
         .await
         .unwrap();
     let prefill_ms = prefill_t0.elapsed().as_secs_f64() * 1000.0;
