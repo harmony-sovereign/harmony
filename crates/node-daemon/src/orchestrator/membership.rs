@@ -898,45 +898,6 @@ struct ClaimedLayers {
     split_donor_retained: Option<LayerRange>,
 }
 
-/// Maximum trailing uncovered layers absorbed automatically by `--layers auto`
-/// when the joining node's pledged memory budget covers `[start..total_layers)`.
-pub const AUTO_TAIL_ABSORB_MAX_LAYERS: u16 = 6;
-
-/// Extend a claimed `[start..end)` slice to `total_layers` when a small trailing
-/// uncovered gap `[end..total_layers)` (`<= 6` layers) remains and `effective_budget_mb`
-/// can host `[start..total_layers)` without overflowing `total_layers`.
-pub fn extend_tail_slice_if_fits(
-    claimed: LayerRange,
-    remaining_uncovered: &[LayerRange],
-    total_layers: u16,
-    layer_mem_mb: u32,
-    effective_budget_mb: u32,
-) -> LayerRange {
-    if total_layers == 0 || layer_mem_mb == 0 || claimed.end >= total_layers {
-        return claimed;
-    }
-    let tail_remaining = total_layers - claimed.end;
-    if tail_remaining == 0 || tail_remaining > AUTO_TAIL_ABSORB_MAX_LAYERS {
-        return claimed;
-    }
-    let tail_is_uncovered = remaining_uncovered
-        .iter()
-        .any(|gap| gap.start <= claimed.end && gap.end >= total_layers);
-    if !tail_is_uncovered {
-        return claimed;
-    }
-    let needed_layers = u32::from(total_layers.saturating_sub(claimed.start));
-    let needed_mb = needed_layers.saturating_mul(layer_mem_mb);
-    if effective_budget_mb >= needed_mb {
-        LayerRange {
-            start: claimed.start,
-            end: total_layers,
-        }
-    } else {
-        claimed
-    }
-}
-
 /// Actionable coverage diagnostic when `--layers auto` claims only part of the uncovered gap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoLayerGapDiagnostic {

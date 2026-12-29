@@ -56,8 +56,6 @@ fn test_auto_layers_absorbs_small_tail_for_full_28_layer_coverage_when_budget_fi
 
     // 8.6 GB = 8806 MB raw RAM (even without TurboQuant multiplier, 8806 / 512 = 17 layers >= 10).
     let pledged_ram_mb: u32 = (8.6 * 1024.0) as u32;
-    let effective_mb =
-        ((pledged_ram_mb as f32) * KvQuantMode::Auto.capacity_multiplier(false)).round() as u32;
 
     let claim =
         reg.claim_layers_with_rebalance("node-2", pledged_ram_mb, ExecutionMode::TensorSlice, true);
@@ -67,16 +65,6 @@ fn test_auto_layers_absorbs_small_tail_for_full_28_layer_coverage_when_budget_fi
         "expected Node 2 to absorb trailing 2 layers for 28/28 full coverage"
     );
     assert!(claim.remaining_uncovered.is_empty());
-
-    // Also verify the node-daemon tail extension helper directly for legacy/short replies.
-    let extended = extend_tail_slice_if_fits(
-        LayerRange { start: 18, end: 26 },
-        &[LayerRange { start: 26, end: 28 }],
-        28,
-        512,
-        effective_mb,
-    );
-    assert_eq!(extended, LayerRange { start: 18, end: 28 });
 }
 
 #[test]
@@ -139,15 +127,6 @@ fn test_auto_layers_does_not_extend_tail_when_memory_budget_exceeded() {
         claim.remaining_uncovered,
         vec![LayerRange { start: 26, end: 28 }]
     );
-
-    let not_extended = extend_tail_slice_if_fits(
-        LayerRange { start: 18, end: 26 },
-        &[LayerRange { start: 26, end: 28 }],
-        28,
-        512,
-        tight_budget_mb,
-    );
-    assert_eq!(not_extended, LayerRange { start: 18, end: 26 });
 }
 
 #[test]
