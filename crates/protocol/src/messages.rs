@@ -306,6 +306,9 @@ pub struct ForwardResponse {
     /// Per-stage compute, network transit, and wire quantization attribution along this forward.
     #[serde(default)]
     pub stage_telemetry: Vec<StageHopTelemetry>,
+    /// Aggregated Hybrid MoE runtime telemetry across traversed stages (if MoE is active).
+    #[serde(default)]
+    pub moe_telemetry: Option<crate::moe::MoeTelemetrySnapshot>,
 }
 
 impl ForwardResponse {
@@ -328,6 +331,7 @@ impl ForwardResponse {
             stage_kv_stored_bytes: 0,
             stage_kv_fp16_bytes: 0,
             stage_telemetry: Vec::new(),
+            moe_telemetry: None,
         }
     }
 }

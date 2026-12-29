@@ -543,6 +543,7 @@ async fn prefill_failure_with_zero_committed_tokens_allocates_fresh_session_with
                         stage_kv_stored_bytes: 0,
                         stage_kv_fp16_bytes: 0,
                         stage_telemetry: Vec::new(),
+                        moe_telemetry: None,
                     })
                 }
                 _ => Message::error(RpcErrorCode::Unsupported, "unsupported"),

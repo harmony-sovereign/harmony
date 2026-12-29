@@ -124,6 +124,8 @@ pub(super) struct PipelineOut {
     pub(super) direct_hops: usize,
     /// Stage-to-stage hops relayed through the client/gateway.
     pub(super) relayed_hops: usize,
+    /// Aggregated Hybrid MoE runtime telemetry across traversed stages (if MoE is active).
+    pub(super) moe_telemetry: Option<protocol::moe::MoeTelemetrySnapshot>,
 }
 
 /// A failure being recovered from; completed once the new route is primed.
@@ -265,6 +267,7 @@ impl SwarmClient {
         let mut verification = None;
         let mut collected_telemetry = Vec::with_capacity(route.len());
         let mut total_client_net_micros = 0u64;
+        let mut merged_moe: Option<protocol::moe::MoeTelemetrySnapshot> = None;
         for (i, stage) in route.iter().enumerate() {
             let (stage_offset, stage_input) = if let Some(sync) = early_exit_sync {
                 let (off, prepared) = sync.prepare_stage_input(i, activations)?;
@@ -409,6 +412,7 @@ impl SwarmClient {
                     client_net_micros: total_client_net_micros,
                     direct_hops: 0,
                     relayed_hops: i,
+                    moe_telemetry: resp.moe_telemetry,
                 });
             }
             if verify_here.is_some() && resp.verification.is_none() {
@@ -431,6 +435,12 @@ impl SwarmClient {
             }
             verification = resp.verification;
             activations = resp.activations;
+            if let Some(stage_moe) = resp.moe_telemetry {
+                match merged_moe {
+                    Some(ref mut acc) => acc.merge_stage(&stage_moe),
+                    None => merged_moe = Some(stage_moe),
+                }
+            }
         }
         Ok(PipelineOut {
             activations,
@@ -441,6 +451,7 @@ impl SwarmClient {
             client_net_micros: total_client_net_micros,
             direct_hops: 0,
             relayed_hops: route.len().saturating_sub(1),
+            moe_telemetry: merged_moe,
         })
     }
 
@@ -568,6 +579,7 @@ impl SwarmClient {
                 client_net_micros,
                 direct_hops: exited_stage.unwrap_or_else(|| route.len().saturating_sub(1)),
                 relayed_hops: 0,
+                moe_telemetry: resp.moe_telemetry,
             });
         }
         if verify.is_some() && resp.verification.is_none() {
@@ -582,6 +594,7 @@ impl SwarmClient {
             client_net_micros,
             direct_hops: route.len().saturating_sub(1),
             relayed_hops: 0,
+            moe_telemetry: resp.moe_telemetry,
         })
     }
 
@@ -1389,6 +1402,9 @@ impl SwarmClient {
             .record(&st.route, &out.stage_telemetry, out.client_net_micros);
         st.run.report.direct_hops += out.direct_hops;
         st.run.report.relayed_hops += out.relayed_hops;
+        if let Some(moe) = out.moe_telemetry {
+            st.run.report.moe_telemetry = moe;
+        }
         if let Some(decision) = out.early_exit {
             let exited_stage = out.exited_stage.unwrap_or(0);
             let new_stage_offset = p.saturating_add(1);

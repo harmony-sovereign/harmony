@@ -1248,10 +1248,21 @@ pub(crate) fn should_run_worker_reregister(
     !bootstrap_specs.is_empty() || !dns_seeds.is_empty()
 }
 
+pub(super) struct StandbyPollContext {
+    pub(super) hardware: protocol::WorkerHardwareTelemetry,
+    pub(super) total_layers_hint: Option<u16>,
+    pub(super) model_hash: Option<String>,
+    pub(super) last_gateway_boot_id: Option<String>,
+    pub(super) last_plan_epoch: u64,
+    pub(super) promote_tx: tokio::sync::mpsc::UnboundedSender<LayerRange>,
+}
+
 /// Background supervisor that:
 /// 1. Watches for peer build SHA mismatches / changes on the gateway registry.
 /// 2. Detects gateway restarts or transport drops and drives exponential-backoff
 ///    auto-re-registration for `contribute` / worker nodes.
+/// 3. Polls the coordinator when in `Standby` so `plan_epoch` advances promote
+///    the worker cleanly without requiring a manual restart.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_membership_supervisor(
     net: Arc<ControlPlaneNetwork>,
@@ -1262,6 +1273,7 @@ pub(super) fn spawn_membership_supervisor(
     has_knowledge: bool,
     rag_private: bool,
     probe_interval: Duration,
+    mut standby_ctx: Option<StandbyPollContext>,
     mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -1270,6 +1282,7 @@ pub(super) fn spawn_membership_supervisor(
         let mut seen_shas: HashMap<String, Option<String>> = HashMap::new();
         let mut consecutive_failures: u32 = 0;
         let mut backoff = ReconnectBackoff::new();
+        let mut standby_ticks: u32 = 0;
 
         loop {
             tokio::select! {
@@ -1321,6 +1334,47 @@ pub(super) fn spawn_membership_supervisor(
             }
 
             if !needs_reregister {
+                if range.read().ok().and_then(|g| *g).is_none() {
+                    if let Some(ctx) = standby_ctx.as_mut() {
+                        standby_ticks = standby_ticks.saturating_add(1);
+                        if standby_ticks >= 3 {
+                            standby_ticks = 0;
+                            if let Some(peer) = current_bootstrap.first() {
+                                let req = protocol::GetClusterAssignmentRequest {
+                                    peer_id: net.local_peer_id().clone(),
+                                    allocation_request: protocol::AllocationRequest::Auto,
+                                    hardware: ctx.hardware.clone(),
+                                    link_rtt_ms: None,
+                                    total_layers_hint: ctx.total_layers_hint,
+                                    model_hash: ctx.model_hash.clone(),
+                                    currently_loaded_range: None,
+                                };
+                                if let Ok(resp) = net.request_cluster_assignment(peer, req).await {
+                                    if accept_assignment_epoch(
+                                        &mut ctx.last_gateway_boot_id,
+                                        &mut ctx.last_plan_epoch,
+                                        &resp.gateway_boot_id,
+                                        resp.plan_epoch,
+                                    ) {
+                                        if let Some(assign) = resp.assignment {
+                                            if assign.mode != protocol::AssignmentMode::Standby {
+                                                if let Some(new_range) = assign.range {
+                                                    info!(
+                                                        plan_epoch = resp.plan_epoch,
+                                                        start = new_range.start,
+                                                        end = new_range.end,
+                                                        "Standby peer promoted on plan_epoch advance"
+                                                    );
+                                                    let _ = ctx.promote_tx.send(new_range);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 continue;
             }
 

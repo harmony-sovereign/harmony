@@ -267,6 +267,8 @@ pub struct GenerationReport {
     pub draft_steps: u64,
     /// Steps where PLD drafting was bypassed (auto-throttled or no n-gram match).
     pub draft_bypassed_steps: u64,
+    /// Aggregated Hybrid MoE runtime telemetry across traversed stages.
+    pub moe_telemetry: protocol::moe::MoeTelemetrySnapshot,
 }
 
 /// Aggregated per-stage compute, network RTT, and wire quantization metrics for a [`GenerationReport`].

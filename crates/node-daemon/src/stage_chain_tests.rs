@@ -214,6 +214,7 @@ impl RequestHandler for ChainingEchoHandler {
                             offload_h2d_ms: 0.0,
                             ram_offloaded_layers: 0,
                         }],
+                        moe_telemetry: None,
                     });
                 }
                 let mut reply = StageChainTransport::forward_next_hop(

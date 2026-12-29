@@ -506,7 +506,6 @@ fn linear_weight_device_inspection_and_context_error_reporting() {
 #[test]
 fn moe_expert_cache_respects_linear_device_and_reloads_on_mismatch() {
     use super::model::{CachedExpertWeights, LinearWeight, MoeLayer};
-    use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
     let cfg = tiny_qwen3_moe_cfg(1);
@@ -524,7 +523,9 @@ fn moe_expert_cache_respects_linear_device_and_reloads_on_mismatch() {
         layer_idx: 0,
         router,
         router_bias: None,
-        expert_cache: Arc::new(Mutex::new(HashMap::new())),
+        expert_cache: Arc::new(Mutex::new(super::model::ExpertLruCache::with_capacity(
+            super::model::DEFAULT_EXPERT_CACHE_CAP,
+        ))),
     };
 
     // Seed expert 0 with linear weights whose `linear_device` is `None` (simulating a
@@ -533,7 +534,7 @@ fn moe_expert_cache_respects_linear_device_and_reloads_on_mismatch() {
         LinearWeight::Dense(Tensor::zeros((1, 1), candle_core::DType::F32, &Device::Cpu).unwrap());
     {
         let mut cache = super::lock(&moe.expert_cache);
-        cache.insert(
+        cache.upsert(
             0,
             CachedExpertWeights {
                 linear_device: None,
@@ -558,7 +559,11 @@ fn moe_expert_cache_respects_linear_device_and_reloads_on_mismatch() {
     assert!(out.iter().all(|v| v.is_finite()));
 
     let cache = super::lock(&moe.expert_cache);
-    let entry = cache.get(&0).expect("expert 0 cached");
+    let entry = cache
+        .entries
+        .get(&0)
+        .map(|(_, e)| e)
+        .expect("expert 0 cached");
     assert!(
         entry
             .linear_device
@@ -602,4 +607,60 @@ async fn moe_cpu_ram_offload_and_role_aware_split_survive_prefill_and_decode() {
         .unwrap();
     assert_eq!(decode.len(), cfg.vocab_size);
     assert!(decode.iter().all(|v| v.is_finite()));
+}
+
+#[tokio::test]
+#[ignore = "opt-in MoE profiling microbenchmark: cargo test -p compute-plane moe_profiling_microbenchmark -- --ignored --nocapture"]
+async fn moe_profiling_microbenchmark() {
+    let mut cfg = tiny_qwen3_moe_cfg(4);
+    cfg.num_experts = 32;
+    cfg.num_experts_per_tok = 4;
+    cfg.hidden_size = 256;
+    cfg.intermediate_size = 512;
+    cfg.moe_intermediate_size = Some(256);
+
+    let mut backend = CandleSliceBackend::from_tiny_config(cfg.clone(), 42)
+        .unwrap()
+        .with_moe_split_mode(MoeSplitMode::RoleAware)
+        .with_moe_cpu_repack(CpuRepackMode::Auto)
+        .with_moe_expert_replicas(2)
+        .with_ram_offload_bytes(256 * 1024 * 1024)
+        .with_usable_vram_bytes(0);
+    let load_t0 = std::time::Instant::now();
+    backend.load_layer_slice(0, 4).await.unwrap();
+    let load_ms = load_t0.elapsed().as_secs_f64() * 1000.0;
+
+    let prefill_tokens: Vec<u32> = (1..=16).map(|i| i % cfg.vocab_size as u32).collect();
+    let prefill_t0 = std::time::Instant::now();
+    let _ = backend
+        .forward_activations(TensorPayload::from_token_ids(&prefill_tokens), SessionId(99))
+        .await
+        .unwrap();
+    let prefill_ms = prefill_t0.elapsed().as_secs_f64() * 1000.0;
+
+    let decode_t0 = std::time::Instant::now();
+    for step in 0..16u32 {
+        let tok = (step + 3) % cfg.vocab_size as u32;
+        let _ = backend
+            .forward_activations(
+                TensorPayload::from_token_ids(&[tok]).with_sequence_offset(16 + step),
+                SessionId(99),
+            )
+            .await
+            .unwrap();
+    }
+    let decode_ms = decode_t0.elapsed().as_secs_f64() * 1000.0;
+
+    let tel = backend.moe_telemetry();
+    let (hits, misses, evictions) = backend.expert_cache_stats();
+    let hit_rate = if hits + misses > 0 {
+        (hits as f64 / (hits + misses) as f64) * 100.0
+    } else {
+        0.0
+    };
+    eprintln!(
+        "MoE microbenchmark: load={load_ms:.2}ms prefill(16tok)={prefill_ms:.2}ms decode(16tok)={decode_ms:.2}ms ({:.2} tok/s) | cache hits={hits} misses={misses} evictions={evictions} hit_rate={hit_rate:.1}% | tel={tel:?}",
+        16000.0 / decode_ms.max(0.001)
+    );
+    assert!(tel.moe_is_active);
 }

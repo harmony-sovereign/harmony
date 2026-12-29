@@ -109,13 +109,12 @@ pub fn default_gpu_vram_pledge_gb_for_indices(
     if !gpu_backend_compiled {
         return None;
     }
-    let free_vram_mb: u64 = match gpu_indices {
+    let free_vram_mb: u32 = match gpu_indices {
         Some(indices) if !indices.is_empty() => indices
             .iter()
             .filter_map(|&idx| profile.gpus.get(idx))
             .filter(|g| !g.unified_memory)
-            .map(|g| g.vram_free_mb)
-            .sum(),
+            .fold(0u32, |acc, g| acc.saturating_add(g.vram_free_mb)),
         _ if profile.gpus.len() > 1 => profile
             .gpus
             .iter()

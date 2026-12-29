@@ -167,6 +167,16 @@ pub(super) struct Inner {
     pub(super) moe_geometries: Vec<protocol::moe::MoeLayerGeometry>,
 }
 impl Inner {
+    #[cfg(test)]
+    pub(super) fn expert_cache_stats(&self) -> (u64, u64, u64) {
+        self.slice.as_ref().map_or((0, 0, 0), |s| {
+            s.layers.iter().fold((0u64, 0u64, 0u64), |acc, l| {
+                let (h, m, e) = l.expert_cache_stats();
+                (acc.0 + h, acc.1 + m, acc.2 + e)
+            })
+        })
+    }
+
     pub(super) fn new(
         cfg: CandleConfig,
         source: Arc<dyn WeightSource>,

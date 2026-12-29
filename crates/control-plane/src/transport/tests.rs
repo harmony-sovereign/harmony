@@ -449,6 +449,7 @@ async fn test_binary_activation_scatter_gather_round_trips_over_pooled_quic_stre
                     stage_kv_stored_bytes: 0,
                     stage_kv_fp16_bytes: 0,
                     stage_telemetry: Vec::new(),
+                    moe_telemetry: None,
                 }),
                 other => other,
             }
@@ -812,6 +813,7 @@ async fn test_aswt_wire_telemetry_counters() {
                     stage_kv_stored_bytes: 0,
                     stage_kv_fp16_bytes: 0,
                     stage_telemetry: Vec::new(),
+                    moe_telemetry: None,
                 }),
                 _ => Message::Ack(Ack),
             }
@@ -1199,6 +1201,7 @@ async fn wifi_impairment_10pct_loss_25ms_jitter_1280_mtu_preserves_control_and_a
                     stage_kv_stored_bytes: 0,
                     stage_kv_fp16_bytes: 0,
                     stage_telemetry: Vec::new(),
+                    moe_telemetry: None,
                 }),
                 other => other,
             }

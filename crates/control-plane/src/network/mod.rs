@@ -707,6 +707,11 @@ impl ControlPlaneNetwork {
         }
     }
 
+    /// Return a snapshot of this node's currently advertised capability.
+    pub fn local_capability(&self) -> Option<PeerCapability> {
+        self.local.read().ok().and_then(|g| g.capability.clone())
+    }
+
     /// Update the capability advertised in registrations and heartbeats.
     /// An empty `listen_addr` is filled with this node's bound address.
     pub fn set_local_capability(&self, mut capability: PeerCapability) {

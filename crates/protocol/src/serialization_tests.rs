@@ -245,6 +245,7 @@ fn all_messages() -> Vec<Message> {
             stage_kv_stored_bytes: 1024,
             stage_kv_fp16_bytes: 4915,
             stage_telemetry: Vec::new(),
+            moe_telemetry: None,
         }),
         Message::ForwardResponse(ForwardResponse::early_exit(
             SessionId(1),
@@ -280,6 +281,7 @@ fn all_messages() -> Vec<Message> {
             stage_kv_stored_bytes: 0,
             stage_kv_fp16_bytes: 0,
             stage_telemetry: Vec::new(),
+            moe_telemetry: None,
         }),
         Message::VerifyBatchRequest(VerifyBatchRequest {
             batch: SpeculativeBatch {
@@ -765,6 +767,7 @@ fn binary_activation_frames_51_to_53_round_trip_and_zero_copy_decode() {
         stage_kv_stored_bytes: 512,
         stage_kv_fp16_bytes: 2048,
         stage_telemetry: Vec::new(),
+        moe_telemetry: None,
     });
     let resp_chunks = encode_frame_chunks(&fwd_resp).unwrap();
     assert_eq!(resp_chunks[0][5], 52);
@@ -890,6 +893,7 @@ fn forward_response_bin_decodes_both_extended_stage_telemetry_and_legacy_v0_1_3_
         stage_kv_stored_bytes: 256,
         stage_kv_fp16_bytes: 1024,
         stage_telemetry: vec![hop0.clone(), hop1.clone()],
+        moe_telemetry: None,
     });
     let ext_chunks = encode_frame_chunks(&extended).unwrap();
     let mut ext_body = bytes::BytesMut::from(&ext_chunks[0][LEN_PREFIX_BYTES..]);
@@ -1273,6 +1277,7 @@ fn aswt_int8_and_fp16_prefill_23_tokens_and_single_token_decode_round_trip() {
                     offload_h2d_ms: 1.75,
                     ram_offloaded_layers: 4,
                 }],
+                moe_telemetry: None,
             });
             let resp_chunks = encode_frame_chunks(&fwd_resp).unwrap();
             assert_eq!(

@@ -843,6 +843,73 @@ impl Orchestrator {
             ping,
             shutdown_rx,
         ));
+        let is_standby = node.config.mode.hosts_layers()
+            && node.range.read().ok().and_then(|g| *g).is_none()
+            && !node.config.bootstrap_peers.is_empty();
+        let standby_ctx = if is_standby {
+            let (promote_tx, mut promote_rx) =
+                tokio::sync::mpsc::unbounded_channel::<protocol::LayerRange>();
+            let eng = engine.clone();
+            let net = node.net.clone();
+            let range_arc = node.range.clone();
+            let handler = node.handler.clone();
+            let total_layers = node.total_layers;
+            let is_candle = node.kind == EngineKind::Candle;
+            let mut sd_rx = node.shutdown_tx.subscribe();
+            node.tasks.push(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        Some(new_range) = promote_rx.recv() => {
+                            if range_arc.read().ok().and_then(|g| *g).is_some() {
+                                continue;
+                            }
+                            let load_res = {
+                                let mut guard = eng.lock().await;
+                                guard.load_layer_slice(new_range.start, new_range.end).await
+                            };
+                            match load_res {
+                                Ok(()) => {
+                                    if let Ok(mut slot) = range_arc.write() {
+                                        *slot = Some(new_range);
+                                    }
+                                    if total_layers > 0 {
+                                        handler.set_total_layers(total_layers);
+                                    }
+                                    if let Some(mut cap) = net.local_capability() {
+                                        cap.layer_range = new_range;
+                                        cap.token_input = is_candle && new_range.start == 0;
+                                        if total_layers > 0 {
+                                            cap.total_layers = Some(total_layers);
+                                        }
+                                        net.set_local_capability(cap);
+                                    }
+                                    let _ = net.register_with_bootstrap().await;
+                                    info!(start = new_range.start, end = new_range.end, "Standby peer loaded promoted layer slice");
+                                }
+                                Err(err) => {
+                                    warn!(error = %err, start = new_range.start, end = new_range.end, "failed to load promoted Standby layer slice");
+                                }
+                            }
+                        }
+                        _ = sd_rx.changed() => return,
+                    }
+                }
+            }));
+            Some(membership::StandbyPollContext {
+                hardware: builders::build_worker_hardware_telemetry(
+                    &node.profile,
+                    &node.pledge,
+                    &node.config,
+                ),
+                total_layers_hint: (node.total_layers > 0).then_some(node.total_layers),
+                model_hash: node.config.hf_model.clone(),
+                last_gateway_boot_id: node.last_gateway_boot_id.clone(),
+                last_plan_epoch: node.last_plan_epoch,
+                promote_tx,
+            })
+        } else {
+            None
+        };
         node.tasks.push(spawn_membership_supervisor(
             node.net.clone(),
             node.config.serve_http && node.config.bootstrap_peers.is_empty(),
@@ -852,6 +919,7 @@ impl Orchestrator {
             node.knowledge.as_ref().is_some_and(|k| !k.is_empty()),
             node.config.rag_private,
             ping,
+            standby_ctx,
             node.shutdown_tx.subscribe(),
         ));
         if node.config.session_ttl_secs > 0 {

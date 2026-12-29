@@ -458,6 +458,12 @@ impl CandleSliceBackend {
             .map_or_else(MoeStepTelemetry::default, MoeCandleExtension::telemetry)
     }
 
+    /// Return aggregated `(hits, misses, evictions)` across all `MoeLayer::expert_cache` instances.
+    #[cfg(test)]
+    pub(super) fn expert_cache_stats(&self) -> (u64, u64, u64) {
+        lock(&self.inner).expert_cache_stats()
+    }
+
     /// Configure the MoE tensor partitioning mode (`auto`, `layer`, `role-aware`).
     pub fn with_moe_split_mode(self, mode: protocol::moe::MoeSplitMode) -> Self {
         lock(&self.inner).moe_split_mode = mode;

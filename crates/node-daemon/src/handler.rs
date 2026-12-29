@@ -855,11 +855,12 @@ impl NodeHandler {
             }
             _ => None,
         };
-        let (local_kv, (ram_offloaded_layers, offload_h2d_ms)) = {
+        let (local_kv, (ram_offloaded_layers, offload_h2d_ms), local_moe) = {
             let engine = state.engine.lock().await;
             (
                 engine.kv_memory_stats(),
                 engine.offload_telemetry_snapshot(),
+                engine.moe_telemetry_snapshot(),
             )
         };
         drop(state);
@@ -923,6 +924,7 @@ impl NodeHandler {
                 stage_kv_stored_bytes: local_kv.stored_bytes,
                 stage_kv_fp16_bytes: local_kv.fp16_equivalent_bytes,
                 stage_telemetry: vec![stage_hop],
+                moe_telemetry: local_moe,
             });
             if let Some(id) = draft_id {
                 self.dedup
@@ -1003,6 +1005,7 @@ impl NodeHandler {
                 stage_kv_stored_bytes: local_kv.stored_bytes,
                 stage_kv_fp16_bytes: local_kv.fp16_equivalent_bytes,
                 stage_telemetry: vec![stage_hop],
+                moe_telemetry: local_moe,
             });
             if let Some(id) = draft_id {
                 self.dedup
@@ -1066,6 +1069,16 @@ impl NodeHandler {
             merged.append(&mut resp.stage_telemetry);
             resp.stage_telemetry = merged;
             resp.compute_micros = resp.compute_micros.saturating_add(compute_micros);
+            if let Some(local) = local_moe {
+                match resp.moe_telemetry {
+                    Some(ref mut downstream) => {
+                        let mut combined = local;
+                        combined.merge_stage(downstream);
+                        *downstream = combined;
+                    }
+                    None => resp.moe_telemetry = Some(local),
+                }
+            }
         }
         if let (Some(id), Message::ForwardResponse(_)) = (draft_id, &reply) {
             self.dedup

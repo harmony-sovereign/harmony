@@ -655,11 +655,12 @@ impl MoeLayer {
                 let has_raw =
                     entry.gate_raw.is_some() && entry.up_raw.is_some() && entry.down_raw.is_some();
                 if (!need_raw && has_linear) || (need_raw && (has_raw || has_linear)) {
+                    let cloned = entry.clone();
                     cache.hits = cache.hits.saturating_add(1);
                     if let Some(p) = profile {
                         p.expert_cache_hits = p.expert_cache_hits.saturating_add(1);
                     }
-                    return Ok(entry.clone());
+                    return Ok(cloned);
                 }
             }
             cache.misses = cache.misses.saturating_add(1);
@@ -817,7 +818,7 @@ impl MoeLayer {
         maybe_repack(&mut cached.down_repacked, d_raw, d_dt, ext)?;
         {
             let mut cache = lock(&self.expert_cache);
-            if let Some(entry) = cache.get_mut(&expert_id) {
+            if let Some(entry) = cache.get_mut(expert_id) {
                 entry.gate_repacked = cached.gate_repacked.clone();
                 entry.up_repacked = cached.up_repacked.clone();
                 entry.down_repacked = cached.down_repacked.clone();
@@ -1207,6 +1208,17 @@ impl Layer {
                 .expand((1, cfg.n_kv_heads, len, cfg.head_dim))?
                 .contiguous()?,
         ))
+    }
+
+    /// Return aggregated `(hits, misses, evictions)` across `MoeLayer::expert_cache` (0 for dense).
+    #[cfg(test)]
+    pub(super) fn expert_cache_stats(&self) -> (u64, u64, u64) {
+        if let Ffn::Moe(ref m) = self.ffn {
+            let c = lock(&m.expert_cache);
+            (c.hits, c.misses, c.evictions)
+        } else {
+            (0, 0, 0)
+        }
     }
 
     /// One decoder layer. Returns `(x, k_all, v_all, k_nobias_new, v_nobias_new)`
