@@ -4,8 +4,9 @@
 //! fast-GPU preference, topology-aware ordering, and heterogeneous VRAM/RAM spillover.
 
 use super::allocation::{
-    AllocationError, AllocationObjective, DisjointValidator, HeterogeneousPlanner,
-    ModelLayerProfile, NodeCapacityProfile, NodeDecision, NodeRoleClass, OverlapReport,
+    derive_calibrated_node_metrics, AllocationError, AllocationObjective, DisjointValidator,
+    HeterogeneousPlanner, ModelLayerProfile, NodeCapacityProfile, NodeDecision, NodeRoleClass,
+    OverlapReport, SkewRebalancer,
 };
 use protocol::{
     AllocationRequest, AssignmentMode, ClusterModelSpec, KvQuantMode, LayerOverlap, LayerRange,
@@ -158,6 +159,25 @@ pub fn compute_cluster_plan(
     peers: &[PlannerPeerInput],
     options: &ClusterPlanOptions,
 ) -> ClusterPlan {
+    compute_cluster_plan_internal(model, peers, options, None)
+}
+
+/// Compute [`ClusterPlan`] using calibrated hardware metrics and an active [`SkewRebalancer`].
+pub fn compute_cluster_plan_with_rebalancer(
+    model: &ClusterModelSpec,
+    peers: &[PlannerPeerInput],
+    options: &ClusterPlanOptions,
+    rebalancer: &SkewRebalancer,
+) -> ClusterPlan {
+    compute_cluster_plan_internal(model, peers, options, Some(rebalancer))
+}
+
+fn compute_cluster_plan_internal(
+    model: &ClusterModelSpec,
+    peers: &[PlannerPeerInput],
+    options: &ClusterPlanOptions,
+    rebalancer: Option<&SkewRebalancer>,
+) -> ClusterPlan {
     if model.total_layers == 0 {
         return ClusterPlan {
             objective: options.objective,
@@ -222,7 +242,8 @@ pub fn compute_cluster_plan(
             AllocationRequest::Auto => None,
         };
 
-        nodes.push(NodeCapacityProfile {
+        let calibrated = derive_calibrated_node_metrics(&peer.hardware, is_cuda);
+        let mut node = NodeCapacityProfile {
             peer_id: peer.peer_id.clone(),
             host_ip: peer.host_ip.clone(),
             role,
@@ -230,13 +251,17 @@ pub fn compute_cluster_plan(
             vram_usable_mb: u64::from(peer.hardware.vram_usable_mb),
             ram_usable_mb: u64::from(peer.hardware.ram_usable_mb),
             link_rtt_ms: peer.link_rtt_ms,
-            measured_tok_s: None,
-            est_bw_gbps: if is_cuda { 100.0 } else { 20.0 },
-            pcie_h2d_gbps: peer.hardware.pcie_h2d_gbps,
+            measured_tok_s: calibrated.measured_tok_s,
+            est_bw_gbps: calibrated.est_bw_gbps,
+            pcie_h2d_gbps: calibrated.pcie_h2d_gbps,
             manual_range,
             healthy: true,
             kv_quant: options.kv_quant,
-        });
+        };
+        if let Some(reb) = rebalancer {
+            reb.apply_to_node_profile(&mut node);
+        }
+        nodes.push(node);
     }
 
     let mut planner = HeterogeneousPlanner::default();

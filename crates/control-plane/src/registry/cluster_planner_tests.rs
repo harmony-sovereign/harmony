@@ -364,3 +364,125 @@ fn forced_gpu_only_when_model_exceeds_vram_fails_loudly() {
     assert!(!plan.rejected_peers.is_empty());
     assert!(plan.rejected_peers[0].1.contains("gpu-only"));
 }
+
+#[test]
+fn identical_calibrated_gpus_converge_to_balanced_50_50_split() {
+    let spec = qwen25_1_5b_spec(); // 28 layers
+    let mut g1 = cuda_peer("gpu-a", "192.168.0.10", 8000, 16384, 0.5);
+    g1.hardware.calibrated_mem_bw_gbps = Some(250.0);
+    g1.hardware.calibrated_tok_s = Some(20.0);
+    let mut g2 = cuda_peer("gpu-b", "192.168.0.11", 8000, 16384, 0.5);
+    g2.hardware.calibrated_mem_bw_gbps = Some(250.0);
+    g2.hardware.calibrated_tok_s = Some(20.0);
+
+    let plan = compute_cluster_plan(&spec, &[g1, g2], &ClusterPlanOptions::default());
+    assert_eq!(plan.planner_state, PlannerState::Converged);
+    let r1 = plan.assignments[0].range.unwrap();
+    let r2 = plan.assignments[1].range.unwrap();
+    assert_eq!(r1.end - r1.start, 14);
+    assert_eq!(r2.end - r2.start, 14);
+}
+
+#[test]
+fn heterogeneous_calibrated_gpus_receive_asymmetric_split_and_manual_overrides_hold() {
+    let spec = qwen3_30b_moe_spec(); // 48 layers
+    let mut gtx1070 = cuda_peer("win-1070", "192.168.0.179", 7680, 16384, 0.4);
+    gtx1070.hardware.calibrated_mem_bw_gbps = Some(256.0);
+    gtx1070.hardware.calibrated_tok_s = Some(22.0);
+    let mut gtx1660 = cuda_peer("win-1660", "192.168.0.179", 5120, 16384, 0.4);
+    gtx1660.hardware.calibrated_mem_bw_gbps = Some(140.0);
+    gtx1660.hardware.calibrated_tok_s = Some(10.0);
+
+    let plan = compute_cluster_plan(
+        &spec,
+        &[gtx1070.clone(), gtx1660.clone()],
+        &ClusterPlanOptions::default(),
+    );
+    assert_eq!(plan.planner_state, PlannerState::Converged);
+    let r1070 = plan
+        .assignments
+        .iter()
+        .find(|a| a.peer_id == "win-1070")
+        .unwrap()
+        .range
+        .unwrap();
+    let r1660 = plan
+        .assignments
+        .iter()
+        .find(|a| a.peer_id == "win-1660")
+        .unwrap()
+        .range
+        .unwrap();
+    assert!(
+        (r1070.end - r1070.start) > (r1660.end - r1660.start),
+        "faster/larger GTX 1070 ({r1070:?}) should get more layers than GTX 1660 ({r1660:?})"
+    );
+
+    // Manual --layers 0-28 overrides auto-weighting verbatim
+    let mut gtx1660_manual = gtx1660;
+    gtx1660_manual.allocation_request = AllocationRequest::Manual { start: 0, end: 28 };
+    let manual_plan = compute_cluster_plan(
+        &spec,
+        &[gtx1070, gtx1660_manual],
+        &ClusterPlanOptions::default(),
+    );
+    assert_eq!(manual_plan.planner_state, PlannerState::Converged);
+    let a1660 = manual_plan
+        .assignments
+        .iter()
+        .find(|a| a.peer_id == "win-1660")
+        .unwrap();
+    assert_eq!(a1660.mode, AssignmentMode::Manual);
+    assert_eq!(a1660.range, Some(LayerRange { start: 0, end: 28 }));
+}
+
+#[test]
+fn skew_rebalancer_shifts_layers_away_from_sustained_p8_peer() {
+    use crate::registry::allocation::{PeerHealthSignal, SkewRebalancer};
+
+    let spec = qwen25_1_5b_spec(); // 28 layers
+    let mut g1 = cuda_peer("gpu-a", "192.168.0.10", 8000, 16384, 0.5);
+    g1.hardware.calibrated_mem_bw_gbps = Some(250.0);
+    g1.hardware.calibrated_tok_s = Some(20.0);
+    let mut g2 = cuda_peer("gpu-b", "192.168.0.11", 8000, 16384, 0.5);
+    g2.hardware.calibrated_mem_bw_gbps = Some(250.0);
+    g2.hardware.calibrated_tok_s = Some(20.0);
+
+    let mut rebalancer = SkewRebalancer::default();
+    let p8 = PeerHealthSignal {
+        p_state_tag: Some("P8".into()),
+        oom_events: 0,
+        unaccounted_ms: 1.0,
+        step_total_ms: 20.0,
+    };
+    let peer_b: PeerId = "gpu-b".into();
+    rebalancer.observe_sample(&peer_b, &p8, 1_000);
+    rebalancer.observe_sample(&peer_b, &p8, 2_000);
+    rebalancer.observe_sample(&peer_b, &p8, 3_000);
+
+    let plan = compute_cluster_plan_with_rebalancer(
+        &spec,
+        &[g1, g2],
+        &ClusterPlanOptions::default(),
+        &rebalancer,
+    );
+    assert_eq!(plan.planner_state, PlannerState::Converged);
+    let ra = plan
+        .assignments
+        .iter()
+        .find(|a| a.peer_id == "gpu-a")
+        .unwrap()
+        .range
+        .unwrap();
+    let rb = plan
+        .assignments
+        .iter()
+        .find(|a| a.peer_id == "gpu-b")
+        .unwrap()
+        .range
+        .unwrap();
+    assert!(
+        (ra.end - ra.start) > (rb.end - rb.start),
+        "healthy gpu-a ({ra:?}) should take more layers than P8-degraded gpu-b ({rb:?})"
+    );
+}

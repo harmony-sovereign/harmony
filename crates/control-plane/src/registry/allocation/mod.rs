@@ -4,10 +4,12 @@
 //! uses checked or saturating operations with explicit NaN/zero/inf guards and
 //! deterministic `peer_id` tie-breaking.
 
+pub mod calibration_weights;
 pub mod cost_model;
 pub mod feedback;
 pub mod overlap;
 pub mod planner;
+pub mod skew_rebalancer;
 pub mod strategy;
 pub mod types;
 
@@ -24,6 +26,10 @@ mod strategy_tests;
 #[cfg(test)]
 mod types_tests;
 
+pub use calibration_weights::{
+    compute_weighted_layer_score, derive_calibrated_node_metrics, CalibratedNodeMetrics,
+    DEFAULT_CPU_BW_GBPS, DEFAULT_CUDA_BW_GBPS, DEFAULT_CUDA_PCIE_GBPS,
+};
 pub use cost_model::{
     DenseLayerCostEstimator, LayerCostEstimator, MoeLayerCostEstimator, NodeWeight,
     DEFAULT_GPU_HEADROOM_MB,
@@ -31,6 +37,9 @@ pub use cost_model::{
 pub use feedback::{FeedbackConfig, PerformanceTracker};
 pub use overlap::{DisjointValidator, OverlapDetector};
 pub use planner::{HeterogeneousPlanner, PlannerHysteresisConfig};
+pub use skew_rebalancer::{
+    PeerHealthSignal, RebalanceDecision, SkewReason, SkewRebalancer, SkewRebalancerConfig,
+};
 pub use strategy::{AllocationStrategy, CapacityStrategy, LatencyStrategy, ThroughputStrategy};
 pub use types::{
     AllocationError, AllocationObjective, AllocationPlan, LayerAssignment, ModelLayerProfile,
