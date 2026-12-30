@@ -3632,6 +3632,7 @@ dependencies = [
  "ed25519-dalek",
  "half",
  "serde",
+ "serde_json",
  "thiserror 1.0.69",
 ]
 
