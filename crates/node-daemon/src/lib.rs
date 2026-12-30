@@ -18,6 +18,7 @@ pub mod orchestrator;
 pub mod profiler;
 pub mod rag;
 pub mod rebalance_handler;
+pub mod resource_ledger;
 pub mod rlm_dispatch;
 pub mod rlm_planner;
 pub mod stage_chain;
