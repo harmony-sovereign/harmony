@@ -51,6 +51,8 @@ const ALLOWED_KEYS: &[&str] = &[
     "data_dir",
     "p2p_weights",
     "air_gapped",
+    "inference_receipts",
+    "eu_ai_act_provenance",
 ];
 
 fn as_str(v: &toml::Value, key: &str) -> Result<String> {
@@ -426,6 +428,16 @@ pub fn apply_worker_toml_table(
     if let Some(v) = table.get("air_gapped") {
         if !args.air_gapped && !env_flag_is_true("HARMONY_AIR_GAPPED") {
             cfg.air_gapped = as_bool(v, "air_gapped")?;
+        }
+    }
+    if let Some(v) = table.get("inference_receipts") {
+        if !args.inference_receipts && !env_set("HARMONY_INFERENCE_RECEIPTS") {
+            cfg.inference_receipts = as_bool(v, "inference_receipts")?;
+        }
+    }
+    if let Some(v) = table.get("eu_ai_act_provenance") {
+        if !args.eu_ai_act_provenance && !env_set("HARMONY_EU_AI_ACT_PROVENANCE") {
+            cfg.eu_ai_act_provenance = as_bool(v, "eu_ai_act_provenance")?;
         }
     }
     Ok(())

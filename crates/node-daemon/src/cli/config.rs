@@ -171,6 +171,10 @@ pub struct Config {
     pub allow_remote_credential_reveal: bool,
     /// Require Bearer auth + rate limiting on `GET /.well-known/agent.json`.
     pub require_auth_agent_card: bool,
+    /// Opt-in cryptographic `InferenceReceipt` (`H-03`) attachment on HTTP endpoints.
+    pub inference_receipts: bool,
+    /// Opt-in EU AI Act Article 50 provenance metadata inside `InferenceReceipt`.
+    pub eu_ai_act_provenance: bool,
     /// Auto-open the web dashboard in the default browser once `/healthz` is ready.
     pub open_dashboard: bool,
     /// Probe GPUs and localhost runtimes at startup. Always true from the
@@ -433,6 +437,8 @@ impl Default for Config {
             http_tls_key: None,
             allow_remote_credential_reveal: false,
             require_auth_agent_card: false,
+            inference_receipts: false,
+            eu_ai_act_provenance: false,
             open_dashboard: false,
             probe_environment: true,
             gpu_index: None,
@@ -1057,6 +1063,10 @@ impl From<CliArgs> for Config {
             allow_remote_credential_reveal: a.allow_remote_credential_reveal,
             require_auth_agent_card: a.require_auth_agent_card
                 || env_flag_is_true("HARMONY_REQUIRE_AUTH_AGENT_CARD"),
+            inference_receipts: a.inference_receipts
+                || env_flag_is_true("HARMONY_INFERENCE_RECEIPTS"),
+            eu_ai_act_provenance: a.eu_ai_act_provenance
+                || env_flag_is_true("HARMONY_EU_AI_ACT_PROVENANCE"),
             open_dashboard: a.open,
             probe_environment: true,
             gpu_index: if !a.gpu_index.is_empty() {

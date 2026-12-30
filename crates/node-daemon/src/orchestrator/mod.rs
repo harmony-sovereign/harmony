@@ -1312,6 +1312,11 @@ impl Orchestrator {
             self.config.allow_remote_credential_reveal,
         )
         .with_require_auth_agent_card(self.config.require_auth_agent_card)
+        .with_inference_receipts(
+            self.config.inference_receipts,
+            self.config.eu_ai_act_provenance,
+        )
+        .with_model_provenance(self.config.hf_revision.clone(), None)
         .with_trusted_proxies(
             crate::http_api::parse_trusted_proxies(&self.config.trusted_proxies)
                 .unwrap_or_default(),

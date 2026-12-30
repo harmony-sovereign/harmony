@@ -207,7 +207,7 @@ cargo llvm-cov -p protocol -p control-plane -p node-daemon --ignore-filename-reg
   - [x] Persistent `<identity_dir>/receipt-signing.key` produces stable `kid` and verifiable JWS across restarts.
 
 ### `R-03` — `H-03` Gateway: Opt-In Receipt Config & Completion / RAG / Research Attachment
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends On:** `R-02`
 - **Target Files:** `crates/node-daemon/src/cli/{config.rs,worker_toml.rs,print_config.rs}`, `crates/node-daemon/src/http_api/{receipts.rs,cache.rs,rag_research.rs}` (+ `receipts_tests.rs`)
 - **Contract/Behavior:** Add opt-in `--inference-receipts` (`HARMONY_INFERENCE_RECEIPTS`, `worker.toml` `inference_receipts`, default `false`) and `--eu-ai-act-provenance` (`HARMONY_EU_AI_ACT_PROVENANCE`, `worker.toml` `eu_ai_act_provenance`, default `false`), plus `--print-config` display. When enabled (or `X-Harmony-Include-Receipt: true`), attach `"inference_receipt"` to `/v1/chat/completions` (JSON body + final SSE summary chunk), `/v1/rag/query`, and `/v1/research/deep` (JSON + SSE `final_answer`), hashing retrieved RAG chunks to 64-hex BLAKE3 digests only and propagating `X-Harmony-Tenant` / `X-Harmony-Parent-Task-Id`. Pin exact `output_bytes` rules: assistant `content` UTF-8 with no trailing newline; JCS(`tool_calls`) when `content` is empty/null, or JCS(`{"content":..., "tool_calls":...}`) when both exist; RAG/research `answer` UTF-8.
@@ -218,8 +218,8 @@ cargo llvm-cov -p protocol -p control-plane -p node-daemon --ignore-filename-reg
   - `CLI > env > worker.toml > defaults` precedence and `--print-config` output verified.
 - **Coverage Gate:** ≥95.0% line coverage on `http_api/receipts.rs` and ≥95.0% changed-line coverage on modified files.
 - **Acceptance Criteria:**
-  - [ ] Zero raw RAG text or prompt leakage inside receipts.
-  - [ ] Cached (`Exact`/`Semantic`) and live completions produce valid receipts bound to pinned `output_bytes`.
+  - [x] Zero raw RAG text or prompt leakage inside receipts.
+  - [x] Cached (`Exact`/`Semantic`) and live completions produce valid receipts bound to pinned `output_bytes`.
 
 ### `R-04` — `H-03` CLI: Offline `harmony verify-receipt` Subcommand & Golden Vectors
 - **Status:** `TODO`
@@ -297,7 +297,7 @@ cargo llvm-cov -p protocol -p control-plane -p node-daemon --ignore-filename-reg
 | --- | --- | --- | --- | --- | --- |
 | `R-01` | `DONE` | 2026-12-30 | `jcs.rs` 95.68% / `jws.rs` 98.21% / `mod.rs` 100.00% | `97/0` (`13/0` new) | Updated for optional `typ`, `DetachedJws.header`, & duplicate-key rejection; `sha2`/`blake3`/`subtle` deferred to `R-02` |
 | `R-02` | `DONE` | 2026-12-30 | `receipt.rs` 95.56% / `jws_identity.rs` 98.67% / `mod.rs` 100.00% | `103/0` + `217/0` (`10/0` new) | `sha2`/`blake3`/`subtle` wired in `protocol`; constant-time `output_sha256` & 64-hex `rag_chunk_blake3` enforced |
-| `R-03` | `TODO` | — | — | — | — |
+| `R-03` | `DONE` | 2026-12-30 | `receipts.rs` 96.62% | `425/0` (`7/0` new) | Opt-in `--inference-receipts` / `--eu-ai-act-provenance` + `X-Harmony-Include-Receipt` attached to chat/RAG/research |
 | `R-04` | `TODO` | — | — | — | — |
 | `R-05` | `TODO` | — | — | — | — |
 | `R-06` | `TODO` | — | — | — | — |
@@ -316,4 +316,9 @@ cargo llvm-cov -p protocol -p control-plane -p node-daemon --ignore-filename-reg
   - Tests: Red `0/6` + `1/2` -> Green `6/0` (`103/0` total in `protocol`) + `4/0` (`214/0` unit + `3/0` integration in `control-plane`); `fmt`, `clippy -D warnings`, and `cargo test -p protocol -p control-plane --all-targets` all pass.
   - Coverage (`cargo llvm-cov`): `signing/receipt.rs` 95.56% line (92.39% region, 91.67% fn); `network/jws_identity.rs` 98.67% line (98.36% region, 100.00% fn); `signing/mod.rs` 100.00% line (93.64% region, 100.00% fn).
   - Deviations / Next (`R-03`): Added `compute_output_sha256_hex` and `hash_rag_chunk_blake3` helpers in `signing/receipt.rs` for `R-03` reuse; `SigningError::RevokedKey` is used for revoked peers (matching `R-01`). Next unblocked task: `R-03`.
+- **`R-03` (`DONE`, 2026-12-30):**
+  - Files: `crates/node-daemon/src/cli/{mod.rs,config.rs,worker_toml.rs,print_config.rs,tests.rs}`, `crates/node-daemon/src/http_api/{mod.rs,receipts.rs,receipts_tests.rs,cache.rs,chat.rs,rag_research.rs}`, `crates/node-daemon/src/orchestrator/mod.rs`.
+  - Tests: Red `0/7` (compile-gated) -> Green `7/0` (`425/0` total in `node-daemon --lib`); `fmt --check`, `clippy -p node-daemon --all-targets -- -D warnings`, and `cargo test -p node-daemon --lib` all pass.
+  - Coverage (`cargo llvm-cov`): `http_api/receipts.rs` 96.62% line (93.70% region, 95.83% fn).
+  - Deviations / Next (`R-04`): `output_bytes` rules pinned in `http_api/receipts.rs` (`canonical_chat_output_bytes` and `canonical_answer_output_bytes`); pre-existing `orchestrator::tests::test_standalone_seed_auto_layers_claims_local_slice_without_bootstrap_peers` timed out once under full parallel load and passed on re-run (`--test-threads=8`). Next unblocked task: `R-04`.
 

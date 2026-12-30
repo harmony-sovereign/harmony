@@ -304,6 +304,7 @@ pub(super) async fn chat_completions(
 
     let id = completion_id();
     let created = unix_now();
+    let receipt_ctx = super::receipts::extract_receipt_context(&state, &headers);
     let bypass_cache = should_bypass_response_cache(&headers);
     let bypass_singleflight = should_bypass_singleflight(&headers);
     let store_in_cache = !has_no_store_directive(&headers);
@@ -315,8 +316,23 @@ pub(super) async fn chat_completions(
             state.record_cache_hit(CacheHitKind::Exact);
             state.record_active_adapter(cached.active_adapter.as_deref());
             log_completion_telemetry(&cached, CacheHitKind::Exact);
+            let receipt = super::receipts::build_completion_receipt(
+                &state,
+                &receipt_ctx,
+                &model,
+                &id,
+                &cached,
+            );
             return if stream {
-                cached_sse_response(model, id, created, cached, CacheHitKind::Exact, queue_tier)
+                cached_sse_response(
+                    model,
+                    id,
+                    created,
+                    cached,
+                    CacheHitKind::Exact,
+                    queue_tier,
+                    receipt,
+                )
             } else {
                 json_completion_response(
                     &model,
@@ -325,6 +341,7 @@ pub(super) async fn chat_completions(
                     &cached,
                     CacheHitKind::Exact,
                     queue_tier,
+                    receipt,
                 )
             };
         }
@@ -343,6 +360,13 @@ pub(super) async fn chat_completions(
                         state.record_cache_hit(CacheHitKind::Semantic);
                         state.record_active_adapter(cached.active_adapter.as_deref());
                         log_completion_telemetry(&cached, CacheHitKind::Semantic);
+                        let receipt = super::receipts::build_completion_receipt(
+                            &state,
+                            &receipt_ctx,
+                            &model,
+                            &id,
+                            &cached,
+                        );
                         return if stream {
                             cached_sse_response(
                                 model,
@@ -351,6 +375,7 @@ pub(super) async fn chat_completions(
                                 cached,
                                 CacheHitKind::Semantic,
                                 queue_tier,
+                                receipt,
                             )
                         } else {
                             json_completion_response(
@@ -360,6 +385,7 @@ pub(super) async fn chat_completions(
                                 &cached,
                                 CacheHitKind::Semantic,
                                 queue_tier,
+                                receipt,
                             )
                         };
                     }
@@ -414,6 +440,9 @@ pub(super) async fn chat_completions(
             id,
             created,
             queue_tier,
+            receipt_builder: receipt_ctx
+                .include_receipt
+                .then(|| (state.clone(), receipt_ctx.clone())),
         };
         let task = spawn_sse_follower(call, chunk_ctx, tx);
         let guarded = CancelOnDropStream {
@@ -459,7 +488,19 @@ pub(super) async fn chat_completions(
     let outcome = await_call_result(&call).await;
     drop(waiter);
     match outcome {
-        Ok(c) => json_completion_response(&model, &id, created, &c, CacheHitKind::None, queue_tier),
+        Ok(c) => {
+            let receipt =
+                super::receipts::build_completion_receipt(&state, &receipt_ctx, &model, &id, &c);
+            json_completion_response(
+                &model,
+                &id,
+                created,
+                &c,
+                CacheHitKind::None,
+                queue_tier,
+                receipt,
+            )
+        }
         Err(e) if e.unavailable => target_unavailable_response(&state.client(), anyhow!(e.message)),
         Err(e) => error_response(StatusCode::BAD_GATEWAY, e.message),
     }

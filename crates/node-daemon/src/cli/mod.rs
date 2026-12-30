@@ -740,6 +740,14 @@ pub struct CliArgs {
     #[arg(long, action = ArgAction::SetTrue, global = true)]
     pub require_auth_agent_card: bool,
 
+    /// Attach cryptographically signed `InferenceReceipt` (`H-03`) to HTTP completion, RAG, and research responses.
+    #[arg(long, action = ArgAction::SetTrue, global = true)]
+    pub inference_receipts: bool,
+
+    /// Attach EU AI Act Article 50 provenance metadata to generated `InferenceReceipt` payloads.
+    #[arg(long, action = ArgAction::SetTrue, global = true)]
+    pub eu_ai_act_provenance: bool,
+
     /// Print the active Dashboard API token from `<data-dir>/node-profile.json` (generating one if absent) and exit.
     #[arg(long, action = ArgAction::SetTrue, global = true)]
     pub print_token: bool,

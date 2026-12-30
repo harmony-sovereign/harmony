@@ -277,6 +277,16 @@ pub fn format_effective_config(config: &Config) -> String {
             );
         }
     }
+    let _ = writeln!(
+        out,
+        "  inference_receipts:    {}",
+        config.inference_receipts
+    );
+    let _ = writeln!(
+        out,
+        "  eu_ai_act_provenance:  {}",
+        config.eu_ai_act_provenance
+    );
 
     out
 }

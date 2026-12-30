@@ -529,6 +529,8 @@ pub(super) struct StreamChunkContext {
     pub(super) id: String,
     pub(super) created: u64,
     pub(super) queue_tier: QueueTier,
+    pub(super) receipt_builder:
+        Option<(super::HttpApiState, super::receipts::ReceiptRequestContext)>,
 }
 
 pub(super) fn attach_harmony_headers(
@@ -631,6 +633,7 @@ pub(super) fn json_completion_response(
     c: &CachedCompletion,
     cache_hit: CacheHitKind,
     queue_tier: QueueTier,
+    receipt: Option<protocol::signing::receipt::SignedInferenceReceipt>,
 ) -> Response {
     let (message, finish_reason) = if let Some(calls) = &c.tool_calls {
         (
@@ -650,7 +653,7 @@ pub(super) fn json_completion_response(
             "stop",
         )
     };
-    let mut resp = Json(json!({
+    let mut payload = json!({
         "id": id,
         "object": "chat.completion",
         "created": created,
@@ -662,8 +665,9 @@ pub(super) fn json_completion_response(
             "total_tokens": c.prompt_tokens + c.tokens_generated,
         },
         "swarm_telemetry": telemetry_json(c, cache_hit, queue_tier),
-    }))
-    .into_response();
+    });
+    super::receipts::attach_receipt_field(&mut payload, receipt);
+    let mut resp = Json(payload).into_response();
     attach_harmony_headers(
         &mut resp,
         cache_hit,
@@ -740,6 +744,7 @@ pub(super) fn cached_sse_response(
     c: CachedCompletion,
     cache_hit: CacheHitKind,
     queue_tier: QueueTier,
+    receipt: Option<protocol::signing::receipt::SignedInferenceReceipt>,
 ) -> Response {
     let mut events: Vec<std::result::Result<Event, Infallible>> = Vec::with_capacity(4);
     let finish_reason = if let Some(calls) = &c.tool_calls {
@@ -760,22 +765,21 @@ pub(super) fn cached_sse_response(
         }
         "stop"
     };
-    events.push(Ok(Event::default().data(
-        json!({
-            "id": id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": model,
-            "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-            "usage": {
-                "prompt_tokens": c.prompt_tokens,
-                "completion_tokens": c.tokens_generated,
-                "total_tokens": c.prompt_tokens + c.tokens_generated,
-            },
-            "swarm_telemetry": telemetry_json(&c, cache_hit, queue_tier),
-        })
-        .to_string(),
-    )));
+    let mut summary_payload = json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+        "usage": {
+            "prompt_tokens": c.prompt_tokens,
+            "completion_tokens": c.tokens_generated,
+            "total_tokens": c.prompt_tokens + c.tokens_generated,
+        },
+        "swarm_telemetry": telemetry_json(&c, cache_hit, queue_tier),
+    });
+    super::receipts::attach_receipt_field(&mut summary_payload, receipt);
+    events.push(Ok(Event::default().data(summary_payload.to_string())));
     events.push(Ok(Event::default().data("[DONE]")));
     let mut resp = Sse::new(tokio_stream::iter(events))
         .keep_alive(
@@ -898,22 +902,24 @@ pub(super) fn spawn_sse_follower(
                 } else {
                     "stop"
                 };
-                let _ = tx.send(Ok(Event::default().data(
-                    json!({
-                        "id": ctx.id,
-                        "object": "chat.completion.chunk",
-                        "created": ctx.created,
-                        "model": ctx.model,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
-                        "usage": {
-                            "prompt_tokens": c.prompt_tokens,
-                            "completion_tokens": c.tokens_generated,
-                            "total_tokens": c.prompt_tokens + c.tokens_generated,
-                        },
-                        "swarm_telemetry": telemetry_json(&c, CacheHitKind::None, ctx.queue_tier),
-                    })
-                    .to_string(),
-                )));
+                let receipt = ctx.receipt_builder.as_ref().and_then(|(state, rctx)| {
+                    super::receipts::build_completion_receipt(state, rctx, &ctx.model, &ctx.id, &c)
+                });
+                let mut summary_payload = json!({
+                    "id": ctx.id,
+                    "object": "chat.completion.chunk",
+                    "created": ctx.created,
+                    "model": ctx.model,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
+                    "usage": {
+                        "prompt_tokens": c.prompt_tokens,
+                        "completion_tokens": c.tokens_generated,
+                        "total_tokens": c.prompt_tokens + c.tokens_generated,
+                    },
+                    "swarm_telemetry": telemetry_json(&c, CacheHitKind::None, ctx.queue_tier),
+                });
+                super::receipts::attach_receipt_field(&mut summary_payload, receipt);
+                let _ = tx.send(Ok(Event::default().data(summary_payload.to_string())));
             }
             Err(e) => {
                 let _ = tx.send(Ok(Event::default().data(

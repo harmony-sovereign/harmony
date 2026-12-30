@@ -457,6 +457,7 @@ pub(super) async fn rag_query(
         return *resp;
     }
     let queue_tier = resolve_caller_queue_tier(&state, &headers);
+    let receipt_ctx = super::receipts::extract_receipt_context(&state, &headers);
     state.record_queue_tier(queue_tier);
     state.record_cache_hit(CacheHitKind::None);
     let query = req.query.trim().to_string();
@@ -487,6 +488,14 @@ pub(super) async fn rag_query(
     state.record_rag_route_peers(&rag_route_peers);
     let queried_peers = rag_route_peers.len();
     let chunk_items = chunk_json_items(state.embedder.as_ref(), query_sig, &chunks).await;
+    let rag_chunk_blake3: Vec<String> = if receipt_ctx.include_receipt {
+        chunks
+            .iter()
+            .map(|c| protocol::signing::receipt::hash_rag_chunk_blake3(c.text.as_bytes()))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let citation_aliases = knowledge_plane::CitationAliasRegistry::from_source_ids(
         chunks.iter().map(|c| c.source_id.as_str()),
     );
@@ -540,7 +549,24 @@ pub(super) async fn rag_query(
         .and_then(|o| o.active_adapter.clone())
         .or_else(|| state.client_cfg.adapter_id.clone());
     let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
-    Json(json!({
+    let resolved_answer = answer_outcome
+        .as_ref()
+        .map(|o| citation_aliases.resolve_and_deduplicate(&o.text));
+    let model_name = state
+        .model_ids
+        .first()
+        .map(String::as_str)
+        .unwrap_or("swarm-auto");
+    let receipt = super::receipts::build_rag_receipt(
+        &state,
+        &receipt_ctx,
+        model_name,
+        &format!("rag-{query_sig:016x}"),
+        resolved_answer.as_deref(),
+        rag_chunk_blake3,
+        answer_outcome.as_ref(),
+    );
+    let mut payload = json!({
         "query": query,
         "embedder_id": state.embedder.id(),
         "query_lsh_signature": format!("{query_sig:016x}"),
@@ -558,9 +584,10 @@ pub(super) async fn rag_query(
         "rag_route_peers": rag_route_peers,
         "queue_tier": queue_tier.as_str(),
         "chunks": chunk_items,
-        "answer": answer_outcome.map(|o| citation_aliases.resolve_and_deduplicate(&o.text)),
-    }))
-    .into_response()
+        "answer": resolved_answer,
+    });
+    super::receipts::attach_receipt_field(&mut payload, receipt);
+    Json(payload).into_response()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -660,6 +687,7 @@ pub(super) async fn deep_research_endpoint(
         return *resp;
     }
     let queue_tier = resolve_caller_queue_tier(&state, &headers);
+    let receipt_ctx = super::receipts::extract_receipt_context(&state, &headers);
     state.record_queue_tier(queue_tier);
     state.record_cache_hit(CacheHitKind::None);
     let query = req.query.trim().to_string();
@@ -687,6 +715,14 @@ pub(super) async fn deep_research_endpoint(
         };
     state.record_rag_route_peers(&rag_route_peers);
     let context_chars: usize = chunks.iter().map(|c| c.text.len()).sum();
+    let rag_chunk_blake3: Vec<String> = if receipt_ctx.include_receipt {
+        chunks
+            .iter()
+            .map(|c| protocol::signing::receipt::hash_rag_chunk_blake3(c.text.as_bytes()))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let coalesced = coalesce_sub_agent_sections(&query, &chunks, state.rag_max_context_tokens);
     let input = PlannerInput::new_isolated(query.clone(), coalesced);
     let options = RlmOptions {
@@ -717,6 +753,7 @@ pub(super) async fn deep_research_endpoint(
             .acquire(queue_tier == QueueTier::Contributor)
             .await;
         let kv_quant_mode = state.client_cfg.kv_quant.as_str().to_string();
+        let state_for_receipt = state.clone();
         let (sse_tx, sse_rx) = mpsc::unbounded_channel::<std::result::Result<Event, Infallible>>();
         tokio::spawn(async move {
             let _permit = permit;
@@ -752,7 +789,7 @@ pub(super) async fn deep_research_endpoint(
                     } else {
                         0.0
                     };
-                    let final_payload = json!({
+                    let mut final_payload = json!({
                         "type": "final_answer",
                         "answer": report.answer,
                         "aggregate": report.aggregate,
@@ -775,6 +812,29 @@ pub(super) async fn deep_research_endpoint(
                         "parametric_fallback": report.parametric_fallback,
                         "timeline_notice": report.timeline_notice,
                     });
+                    let model_name = state_for_receipt
+                        .model_ids
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or("swarm-auto");
+                    let peers_used: Vec<String> = report
+                        .sub_answers
+                        .iter()
+                        .map(|sa| match &sa.served_by {
+                            Served::Peer(p) => p.clone(),
+                            Served::Local => state_for_receipt.local_peer_id.clone(),
+                        })
+                        .collect();
+                    let receipt = super::receipts::build_research_receipt(
+                        &state_for_receipt,
+                        &receipt_ctx,
+                        model_name,
+                        &format!("research-{query_sig:016x}"),
+                        &report.answer,
+                        rag_chunk_blake3,
+                        &peers_used,
+                    );
+                    super::receipts::attach_receipt_field(&mut final_payload, receipt);
                     let _ = sse_tx.send(Ok(Event::default().data(final_payload.to_string())));
                 }
                 Err(e) => {
@@ -806,19 +866,44 @@ pub(super) async fn deep_research_endpoint(
     let started = Instant::now();
     let chunk_items = chunk_json_items(state.embedder.as_ref(), query_sig, &chunks).await;
     match run_deep_research_with_events(&dispatcher, script, input, options, None).await {
-        Ok(report) => Json(format_deep_research_json(
-            &query,
-            context_chars,
-            context_threshold_chars,
-            chunk_items,
-            &report,
-            started.elapsed().as_secs_f64() * 1000.0,
-            state.client_cfg.kv_quant.as_str(),
-            active_adapter.as_deref(),
-            &rag_route_peers,
-            queue_tier,
-        ))
-        .into_response(),
+        Ok(report) => {
+            let mut payload = format_deep_research_json(
+                &query,
+                context_chars,
+                context_threshold_chars,
+                chunk_items,
+                &report,
+                started.elapsed().as_secs_f64() * 1000.0,
+                state.client_cfg.kv_quant.as_str(),
+                active_adapter.as_deref(),
+                &rag_route_peers,
+                queue_tier,
+            );
+            let model_name = state
+                .model_ids
+                .first()
+                .map(String::as_str)
+                .unwrap_or("swarm-auto");
+            let peers_used: Vec<String> = report
+                .sub_answers
+                .iter()
+                .map(|sa| match &sa.served_by {
+                    Served::Peer(p) => p.clone(),
+                    Served::Local => state.local_peer_id.clone(),
+                })
+                .collect();
+            let receipt = super::receipts::build_research_receipt(
+                &state,
+                &receipt_ctx,
+                model_name,
+                &format!("research-{query_sig:016x}"),
+                &report.answer,
+                rag_chunk_blake3,
+                &peers_used,
+            );
+            super::receipts::attach_receipt_field(&mut payload, receipt);
+            Json(payload).into_response()
+        }
         Err(e) => error_response(StatusCode::BAD_GATEWAY, format!("{e:#}")),
     }
 }

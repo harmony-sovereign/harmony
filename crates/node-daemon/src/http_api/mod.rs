@@ -11,6 +11,7 @@ mod credentials;
 mod dashboard_metrics;
 mod rag_documents;
 mod rag_research;
+mod receipts;
 mod recommend;
 pub mod scheduler;
 mod tls;
@@ -135,6 +136,10 @@ pub struct HttpApiState {
     pub(super) http_tls_enabled: bool,
     pub(super) allow_remote_credential_reveal: bool,
     pub(super) require_auth_agent_card: bool,
+    pub(super) inference_receipts: bool,
+    pub(super) eu_ai_act_provenance: bool,
+    pub(super) hf_revision: Option<String>,
+    pub(super) weight_manifest_hash: Option<String>,
 }
 
 pub(super) const DEFAULT_HTTP_BODY_LIMIT_BYTES: usize = 2 * 1024 * 1024;
@@ -332,6 +337,10 @@ impl HttpApiState {
             http_tls_enabled: false,
             allow_remote_credential_reveal: false,
             require_auth_agent_card: false,
+            inference_receipts: false,
+            eu_ai_act_provenance: false,
+            hf_revision: None,
+            weight_manifest_hash: None,
         }
     }
 
@@ -385,6 +394,24 @@ impl HttpApiState {
     /// Require Bearer auth + rate limiting on `GET /.well-known/agent.json`.
     pub fn with_require_auth_agent_card(mut self, require: bool) -> Self {
         self.require_auth_agent_card = require;
+        self
+    }
+
+    /// Enable opt-in `InferenceReceipt` (`H-03`) attachment and optional EU AI Act Art. 50 provenance.
+    pub fn with_inference_receipts(mut self, enabled: bool, eu_ai_act_provenance: bool) -> Self {
+        self.inference_receipts = enabled;
+        self.eu_ai_act_provenance = eu_ai_act_provenance;
+        self
+    }
+
+    /// Attach pinned model revision and weight manifest hash metadata for `InferenceReceipt` generation.
+    pub fn with_model_provenance(
+        mut self,
+        hf_revision: Option<String>,
+        weight_manifest_hash: Option<String>,
+    ) -> Self {
+        self.hf_revision = hf_revision;
+        self.weight_manifest_hash = weight_manifest_hash;
         self
     }
 
