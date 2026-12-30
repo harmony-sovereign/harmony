@@ -54,25 +54,39 @@ pub(super) fn resolve_single_stage_timeout(
 /// Choose prefill chunk size dynamically: `64` tokens for `>= 256`-token prompts when any real stage
 /// runs on CPU (so large RAG contexts never stall a single hop), `64` tokens on Wi-Fi/VPN overlays
 /// or `aswt-int8` bursts (`>= 128`-token prompts) for MTU-friendly framing, and `128..=256` otherwise.
+#[cfg(test)]
 pub(super) fn effective_prefill_chunk(
     cfg: &ClientConfig,
     route: &[PeerCapability],
     prompt_len: usize,
 ) -> usize {
-    if cfg.prefill_chunk != 256 {
-        return cfg.prefill_chunk.max(1);
-    }
-    let has_cpu_candle_stage = route.first().is_some_and(|s| s.token_input)
-        && route.iter().any(|s| s.available_vram_mb == 0);
-    if has_cpu_candle_stage && prompt_len >= 256 {
-        return CPU_PREFILL_CHUNK_TOKENS;
-    }
-    let wifi_or_int8 = cfg.mtu_profile != control_plane::MtuProfile::Lan
-        || cfg.wire_quant_mode == protocol::WireQuantMode::Int8;
-    if wifi_or_int8 && prompt_len >= 128 {
-        return CPU_PREFILL_CHUNK_TOKENS;
-    }
-    cfg.prefill_chunk.clamp(128, 256)
+    effective_prefill_chunk_with_retries(cfg, route, prompt_len, 0)
+}
+
+pub(super) fn effective_prefill_chunk_with_retries(
+    cfg: &ClientConfig,
+    route: &[PeerCapability],
+    prompt_len: usize,
+    oom_retries: u32,
+) -> usize {
+    let base = if cfg.prefill_chunk != 256 {
+        cfg.prefill_chunk.max(1)
+    } else {
+        let has_cpu_candle_stage = route.first().is_some_and(|s| s.token_input)
+            && route.iter().any(|s| s.available_vram_mb == 0);
+        if has_cpu_candle_stage && prompt_len >= 256 {
+            CPU_PREFILL_CHUNK_TOKENS
+        } else {
+            let wifi_or_int8 = cfg.mtu_profile != control_plane::MtuProfile::Lan
+                || cfg.wire_quant_mode == protocol::WireQuantMode::Int8;
+            if wifi_or_int8 && prompt_len >= 128 {
+                CPU_PREFILL_CHUNK_TOKENS
+            } else {
+                cfg.prefill_chunk.clamp(128, 256)
+            }
+        }
+    };
+    super::session_gc::clamp_prefill_chunk_for_vram(base, route, oom_retries)
 }
 
 fn classify_anyhow_fault(err: &anyhow::Error) -> control_plane::TransportFaultClass {
@@ -158,6 +172,8 @@ pub(super) struct PipelineRun {
     /// Stage caches may hold stale state and must be emptied before replay.
     needs_reset: bool,
     recoveries: u32,
+    oom_retries: u32,
+    lease_tracker: super::session_gc::SessionLeaseTracker,
     pending: Option<PendingFailover>,
     coordinator: SpeculativeCoordinator,
     draft_ctrl: AdaptiveDraftController,
@@ -657,6 +673,7 @@ impl SwarmClient {
     /// When relaying unchained across multiple stages with multiple chunks, overlaps
     /// micro-batches in wavefront order (`Stage s` handles `B+1` while `Stage s+1`
     /// handles `B`).
+    #[allow(clippy::too_many_arguments)]
     async fn prefill(
         &self,
         route: &[PeerCapability],
@@ -664,9 +681,11 @@ impl SwarmClient {
         tokens: &[u32],
         prefix_offset: u32,
         chained: bool,
+        oom_retries: u32,
         tally: &mut Tally,
     ) -> Result<(u32, u32)> {
-        let chunk_size = effective_prefill_chunk(&self.cfg, route, tokens.len());
+        let chunk_size =
+            effective_prefill_chunk_with_retries(&self.cfg, route, tokens.len(), oom_retries);
         let stage_timeout =
             resolve_single_stage_timeout(&self.cfg, self.net.transport().request_timeout());
         let scheduler = AsyncPrefillScheduler::new(chunk_size);
@@ -1031,6 +1050,7 @@ impl SwarmClient {
                                 &prompt[..replay],
                                 0,
                                 prefill_chain,
+                                0,
                                 &mut pre_tally,
                             )
                             .await
@@ -1104,6 +1124,8 @@ impl SwarmClient {
         } else {
             None
         };
+        let mut lease_tracker = super::session_gc::SessionLeaseTracker::new();
+        lease_tracker.register_route(session, &active_route);
         let mut st = PipelineRun {
             session,
             route: active_route.clone(),
@@ -1113,6 +1135,8 @@ impl SwarmClient {
             synced: pre_synced,
             needs_reset: false,
             recoveries: 0,
+            oom_retries: 0,
+            lease_tracker,
             pending: None,
             coordinator: SpeculativeCoordinator::new(session),
             draft_ctrl: AdaptiveDraftController::new(self.cfg.draft_k.max(1)),
@@ -1144,7 +1168,18 @@ impl SwarmClient {
                 Ok(false) => {
                     transient_retries = 0;
                 }
-                Err(StepError::Fatal(e)) => return Err(e),
+                Err(StepError::Fatal(e)) => {
+                    let stale = st.lease_tracker.drain_stale();
+                    if !stale.is_empty() {
+                        let _ = super::session_gc::evict_leases_on_network(
+                            &self.net,
+                            self.local.as_ref(),
+                            stale,
+                        )
+                        .await;
+                    }
+                    return Err(e);
+                }
                 Err(StepError::Stage(e)) => match classify_anyhow_fault(&e) {
                     control_plane::TransportFaultClass::TransientTransport
                         if transient_retries < control_plane::TRANSIENT_RETRY_BACKOFFS_MS.len() =>
@@ -1172,7 +1207,18 @@ impl SwarmClient {
                     }
                     _ => {
                         transient_retries = 0;
-                        self.recover(&mut st, e).await?;
+                        if let Err(err) = self.recover(&mut st, e).await {
+                            let stale = st.lease_tracker.drain_stale();
+                            if !stale.is_empty() {
+                                let _ = super::session_gc::evict_leases_on_network(
+                                    &self.net,
+                                    self.local.as_ref(),
+                                    stale,
+                                )
+                                .await;
+                            }
+                            return Err(err);
+                        }
                     }
                 },
             }
@@ -1214,6 +1260,7 @@ impl SwarmClient {
                     &st.context[cached_prefix..replay],
                     prefix_offset,
                     st.chain,
+                    st.oom_retries,
                     &mut st.tally,
                 )
                 .await
@@ -1787,7 +1834,13 @@ impl SwarmClient {
             )));
         }
         let detected = st.pending.as_ref().map_or_else(Instant::now, |p| p.started);
-        let is_layer_mismatch = format!("{cause:#}").contains("LayerMismatch");
+        let cause_msg = format!("{cause:#}");
+        let cause_lower = cause_msg.to_ascii_lowercase();
+        if cause_lower.contains("out of memory") || cause_lower.contains("cuda_error_out_of_memory")
+        {
+            st.oom_retries = st.oom_retries.saturating_add(1);
+        }
+        let is_layer_mismatch = cause_msg.contains("LayerMismatch");
 
         let dead = self.probe_stages(&st.route).await;
         for peer in &dead {
@@ -1854,12 +1907,33 @@ impl SwarmClient {
         st.route = new_route;
         st.synced = false;
         if st.coordinator.total_verified() == 0 {
-            st.session = next_recovery_session_id(st.session);
+            let old_session = st.session;
+            st.session = next_recovery_session_id(old_session);
+            let stale = st.lease_tracker.mark_failed_over(
+                old_session,
+                st.session,
+                st.route.iter().map(|s| s.peer_id.clone()),
+            );
+            if !stale.is_empty() {
+                let evicted = super::session_gc::evict_leases_on_network(
+                    &self.net,
+                    self.local.as_ref(),
+                    stale,
+                )
+                .await;
+                debug!(
+                    old_session = old_session.0,
+                    new_session = st.session.0,
+                    evicted,
+                    "evicted stale prefill session leases before failover retry"
+                );
+            }
             st.coordinator = SpeculativeCoordinator::new(st.session);
             st.cached_prefix_tokens = 0;
             st.early_exit_sync = SkippedLayerKvBuffer::new(st.route.len(), 0);
             st.needs_reset = false;
         } else {
+            st.lease_tracker.register_route(st.session, &st.route);
             st.needs_reset = true;
         }
         Ok(())

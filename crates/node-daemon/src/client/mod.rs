@@ -41,6 +41,7 @@ pub mod early_exit_sync;
 mod pd_disagg;
 mod pipeline;
 pub mod route_pin;
+pub mod session_gc;
 mod whole_model;
 
 #[cfg(test)]

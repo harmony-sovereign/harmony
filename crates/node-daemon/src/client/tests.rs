@@ -645,7 +645,7 @@ async fn prefill_failure_with_zero_committed_tokens_allocates_fresh_session_with
         .await
         .expect("retry after zero-commit prefill failure should succeed");
     assert_eq!(report.tokens.len(), 1);
-    assert_eq!(evict_called.load(Ordering::SeqCst), 0);
+    assert_eq!(evict_called.load(Ordering::SeqCst), 1);
     let sessions = seen_sessions.lock().unwrap().clone();
     assert!(sessions.len() >= 2 && sessions[0] == 100 && sessions[1] != 100);
 

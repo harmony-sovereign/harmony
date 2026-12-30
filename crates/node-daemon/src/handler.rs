@@ -796,22 +796,24 @@ impl NodeHandler {
         }
 
         let started = Instant::now();
+        let logits_mode = crate::client::session_gc::resolve_handler_logits_mode(
+            terminal,
+            discard_output,
+            verify_draft_tokens.as_deref(),
+            seq_len,
+        );
+        let exec_options = protocol::ForwardExecOptions {
+            adapter_id: adapter_id.clone(),
+            wire_dtype: self
+                .supports_native_wire_dtypes()
+                .then_some(target_wire_dtype),
+            logits_mode,
+        };
         let output = {
             let mut engine = state.engine.lock().await;
-            if self.supports_native_wire_dtypes() {
-                engine
-                    .forward_activations_wire(
-                        input,
-                        session_id,
-                        adapter_id.as_deref(),
-                        target_wire_dtype,
-                    )
-                    .await
-            } else {
-                engine
-                    .forward_activations_with_adapter(input, session_id, adapter_id.as_deref())
-                    .await
-            }
+            engine
+                .forward_activations_with_options(input, session_id, exec_options)
+                .await
         };
         let compute_micros = started.elapsed().as_micros() as u64;
         let output = match output {
