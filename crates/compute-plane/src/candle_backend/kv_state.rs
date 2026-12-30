@@ -6,8 +6,8 @@ use super::config::CandleConfig;
 use super::model::{Layer, Slice};
 use super::weights::WeightSource;
 use super::{
-    engine_err, invalid_activation, select_device, CResult, CandleDevicePreference, MAX_LOGIT_ROWS,
-    MAX_SESSIONS,
+    engine_err, invalid_activation, lock, select_device, CResult, CandleDevicePreference,
+    MAX_LOGIT_ROWS, MAX_SESSIONS,
 };
 use crate::cache::PrefixKvCache;
 use crate::early_exit::{EarlyExitGate, SoftmaxMarginEarlyExitGate};
@@ -32,6 +32,7 @@ use protocol::{
 };
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Instant;
 
 /// Reserved session for the drafter's scratch cache.
@@ -166,9 +167,29 @@ pub(super) struct Inner {
     pub(super) moe_plan: Option<crate::moe::RoleAwareMoePlan>,
     pub(super) moe_splitter: Option<crate::moe::RooflineExpertSplitter>,
     pub(super) moe_geometries: Vec<protocol::moe::MoeLayerGeometry>,
+    pub(super) moe_vram_policy_kind: crate::moe::placement_policy::MoeVramPolicyKind,
+    pub(super) moe_vram_reserve_bytes: u64,
+    pub(super) moe_prewarm_bytes: u64,
+    pub(super) gpu_expert_pool: Option<
+        Arc<
+            Mutex<
+                crate::moe::vram_cache::BoundedGpuExpertPool<
+                    Arc<super::model::CachedExpertWeights>,
+                >,
+            >,
+        >,
+    >,
+    pub(super) moe_placement_policy:
+        Option<Box<dyn crate::moe::placement_policy::ExpertPlacementPolicy>>,
     pub(super) last_phase_metrics: Option<crate::telemetry::DecodePhaseMetrics>,
 }
 impl Inner {
+    pub(super) fn gpu_expert_pool_stats(
+        &self,
+    ) -> Option<crate::moe::vram_cache::GpuExpertCacheStats> {
+        use crate::moe::vram_cache::ExpertCacheStore;
+        self.gpu_expert_pool.as_ref().map(|p| lock(p).stats())
+    }
     #[cfg(test)]
     pub(super) fn expert_cache_stats(&self) -> (u64, u64, u64) {
         self.slice.as_ref().map_or((0, 0, 0), |s| {
@@ -243,6 +264,11 @@ impl Inner {
             moe_plan: None,
             moe_splitter: None,
             moe_geometries: Vec::new(),
+            moe_vram_policy_kind: crate::moe::placement_policy::MoeVramPolicyKind::Adaptive,
+            moe_vram_reserve_bytes: 0,
+            moe_prewarm_bytes: 0,
+            gpu_expert_pool: None,
+            moe_placement_policy: None,
             last_phase_metrics: None,
         }
     }
@@ -501,7 +527,7 @@ impl Inner {
                     kv_window,
                     self.safety_margin_bytes,
                     self.offload_ring_slots,
-                    0,
+                    self.moe_expert_replicas,
                 )
                 .ok()
             })
@@ -599,6 +625,31 @@ impl Inner {
         };
 
         self.device = select_device(self.device_preference, device_req_mb);
+        let gpu_expert_pool_budget = if has_moe_layer {
+            let usable = derived_usable_vram.unwrap_or(if self.device.is_cuda() {
+                4 * 1024 * 1024 * 1024
+            } else {
+                0
+            });
+            let pinned_trunk_bytes = precomputed_moe_plan
+                .as_ref()
+                .map_or(0, |p| p.pinned_hot_trunk_vram_bytes);
+            let kv_reserve = self.max_kv_cache_bytes.min(usable / 2);
+            let workspace_reserve = self
+                .safety_margin_bytes
+                .saturating_add(self.moe_vram_reserve_bytes);
+            crate::moe::vram_cache::compute_expert_pool_budget(
+                usable,
+                pinned_trunk_bytes,
+                kv_reserve,
+                workspace_reserve,
+            )
+        } else {
+            0
+        };
+        let gpu_expert_pool = Arc::new(Mutex::new(
+            crate::moe::vram_cache::BoundedGpuExpertPool::new(gpu_expert_pool_budget),
+        ));
         let slice = Slice::load_with_gpu_cutoff(
             &self.cfg,
             self.source.as_ref(),
@@ -608,6 +659,7 @@ impl Inner {
             &mut loaded,
             self.early_exit_enabled,
             cpu_expert_cache_cap,
+            Arc::clone(&gpu_expert_pool),
         )?;
         self.exit_head_probed = slice.head.is_some() || self.early_exit_enabled;
         self.slice = Some(slice);
@@ -632,6 +684,7 @@ impl Inner {
                     &Device::Cpu,
                     &mut tmp_loaded,
                     cpu_expert_cache_cap,
+                    Arc::clone(&gpu_expert_pool),
                 )?;
                 cpu_ram_layers.insert(l_idx, cpu_layer);
             }
@@ -674,10 +727,23 @@ impl Inner {
             ));
             self.moe_geometries = profile.moe_layers.clone();
             self.moe_plan = precomputed_moe_plan;
+            self.gpu_expert_pool = Some(gpu_expert_pool);
+            self.moe_placement_policy = Some(match self.moe_vram_policy_kind {
+                crate::moe::placement_policy::MoeVramPolicyKind::Adaptive => {
+                    Box::new(crate::moe::placement_policy::VramFirstAdaptivePolicy::new(
+                        crate::moe::placement_policy::VramFirstAdaptiveConfig::default(),
+                    ))
+                }
+                crate::moe::placement_policy::MoeVramPolicyKind::Legacy => {
+                    Box::new(crate::moe::placement_policy::LegacyStaticSplitPolicy)
+                }
+            });
         } else {
             self.moe_ext = None;
             self.moe_plan = None;
             self.moe_splitter = None;
+            self.gpu_expert_pool = None;
+            self.moe_placement_policy = None;
             self.moe_geometries.clear();
         }
         // The old slice's caches mean nothing for the new layers.
@@ -1000,6 +1066,7 @@ impl Inner {
         let mut scratch_v = std::mem::take(&mut self.scratch_v);
         let mut moe_ext = self.moe_ext.take();
         let mut moe_splitter = self.moe_splitter.take();
+        let mut moe_placement_policy = self.moe_placement_policy.take();
         let moe_plan = self.moe_plan.as_ref();
         let moe_geometries = &self.moe_geometries;
         let moe_phase = InferencePhase::classify(t, offset > 0 && t > 1);
@@ -1145,6 +1212,7 @@ impl Inner {
                     source: source_ref,
                     ext,
                     splitter,
+                    placement_policy: moe_placement_policy.as_mut(),
                     geometry,
                     layer_split,
                     offload_tel: &offload_tel_snap,
@@ -1397,6 +1465,7 @@ impl Inner {
         self.scratch_v = scratch_v;
         self.moe_ext = moe_ext;
         self.moe_splitter = moe_splitter;
+        self.moe_placement_policy = moe_placement_policy;
         loop_res?;
 
         let output = match &slice.head {
@@ -1511,6 +1580,8 @@ impl Inner {
                 ext.record_phase_metrics(&phase_metrics);
             }
             let total_req_ms = embed_t0.elapsed().as_secs_f64() * 1000.0;
+            let gpu_stats = self.gpu_expert_pool_stats().unwrap_or_default();
+            let gpu_cache_mb = gpu_stats.used_bytes as f64 / (1024.0 * 1024.0);
             if std::env::var_os("HARMONY_PROFILE_MOE").is_some() {
                 tracing::info!(
                     session,
@@ -1536,6 +1607,11 @@ impl Inner {
                     cache_hits = req_profile.expert_cache_hits,
                     cache_misses = req_profile.expert_cache_misses,
                     cache_evictions = req_profile.expert_cache_evictions,
+                    gpu_cache_hits = gpu_stats.hits,
+                    gpu_cache_misses = gpu_stats.misses,
+                    gpu_cache_evictions = gpu_stats.evictions,
+                    gpu_cache_mb,
+                    oom_recoveries = req_profile.oom_recoveries,
                     "MoE forward phase breakdown"
                 );
             } else {
@@ -1563,6 +1639,11 @@ impl Inner {
                     cache_hits = req_profile.expert_cache_hits,
                     cache_misses = req_profile.expert_cache_misses,
                     cache_evictions = req_profile.expert_cache_evictions,
+                    gpu_cache_hits = gpu_stats.hits,
+                    gpu_cache_misses = gpu_stats.misses,
+                    gpu_cache_evictions = gpu_stats.evictions,
+                    gpu_cache_mb,
+                    oom_recoveries = req_profile.oom_recoveries,
                     "MoE forward phase breakdown"
                 );
             }

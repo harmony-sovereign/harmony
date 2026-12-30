@@ -9,6 +9,7 @@ pub mod activation_map;
 pub mod coordinator;
 pub mod cpu_kernel;
 pub mod geometry;
+pub mod oom_recovery;
 pub mod placement_policy;
 pub mod plan;
 pub mod splitter;
@@ -22,6 +23,8 @@ mod coordinator_tests;
 mod cpu_kernel_tests;
 #[cfg(test)]
 mod geometry_plan_tests;
+#[cfg(test)]
+mod oom_recovery_tests;
 #[cfg(test)]
 mod placement_policy_tests;
 #[cfg(test)]

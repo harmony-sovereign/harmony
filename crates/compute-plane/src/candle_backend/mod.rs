@@ -510,6 +510,32 @@ impl CandleSliceBackend {
         self
     }
 
+    /// Configure the MoE VRAM placement policy (`adaptive` or `legacy`).
+    pub fn with_moe_vram_policy(
+        self,
+        policy: crate::moe::placement_policy::MoeVramPolicyKind,
+    ) -> Self {
+        lock(&self.inner).moe_vram_policy_kind = policy;
+        self
+    }
+
+    /// Configure an additional VRAM reserve in bytes subtracted from the GPU expert pool budget.
+    pub fn with_moe_vram_reserve_bytes(self, reserve_bytes: u64) -> Self {
+        lock(&self.inner).moe_vram_reserve_bytes = reserve_bytes;
+        self
+    }
+
+    /// Configure the opt-in GPU expert prewarm budget in bytes (`0` = disabled).
+    pub fn with_moe_prewarm_bytes(self, prewarm_bytes: u64) -> Self {
+        lock(&self.inner).moe_prewarm_bytes = prewarm_bytes;
+        self
+    }
+
+    /// Return a snapshot of the slice-shared [`BoundedGpuExpertPool`] counters, if initialized.
+    pub fn gpu_expert_pool_stats(&self) -> Option<crate::moe::vram_cache::GpuExpertCacheStats> {
+        lock(&self.inner).gpu_expert_pool_stats()
+    }
+
     /// Configure the phase-aware offload scheduling mode (`auto`, `always-cpu-ram`, `always-gpu-prefetch`).
     pub fn with_offload_mode(self, mode: crate::offload::OffloadMode) -> Self {
         lock(&self.inner).offload_mode = mode;

@@ -6,6 +6,9 @@ use super::moe_ext::MoeCandleExtension;
 use super::weights::{ExpertProj, Part, RawQuantizedExpert, WeightSource};
 use super::{engine_err, lock, CResult};
 use crate::lora::{LoraAdapterRegistry, LoraLinearDelta, LoraTarget};
+use crate::moe::oom_recovery::{execute_with_oom_recovery, recompute_evict_target};
+use crate::moe::placement_policy::{ExpertPlacementPolicy, ExpertStepContext, StepExpertBranch};
+use crate::moe::vram_cache::{BoundedGpuExpertPool, CacheInsertOutcome, ExpertCacheStore};
 use crate::moe::{
     CanonicalExpertTensor, ExpertBranchSplitter, ExpertContribution, ExpertExecBranch,
     ExpertOutputAccumulator, LayerExpertSplit, QuantWeightDType, RepackedExpertWeight,
@@ -39,6 +42,7 @@ pub(super) struct RequestPhaseProfile {
     pub(super) expert_cache_hits: u64,
     pub(super) expert_cache_misses: u64,
     pub(super) expert_cache_evictions: u64,
+    pub(super) oom_recoveries: u64,
 }
 
 #[derive(Clone)]
@@ -115,8 +119,8 @@ pub(super) struct MoeLayer {
     pub(super) layer_idx: u16,
     pub(super) router_t: Tensor,
     pub(super) router_bias: Option<Tensor>,
-    /// Pinned, un-evictable cache for CUDA-resident experts.
-    pub(super) gpu_expert_cache: Arc<Mutex<HashMap<u16, CachedExpertWeights>>>,
+    /// Slice-shared, byte-bounded LRU cache for GPU-resident experts.
+    pub(super) gpu_expert_pool: Arc<Mutex<BoundedGpuExpertPool<Arc<CachedExpertWeights>>>>,
     /// Host-RAM-budgeted LRU cache strictly for CPU-branch experts.
     pub(super) expert_cache: Arc<Mutex<ExpertLruCache>>,
 }
@@ -135,6 +139,7 @@ pub(super) struct MoeForwardCtx<'a> {
     pub(super) source: &'a dyn WeightSource,
     pub(super) ext: &'a mut MoeCandleExtension,
     pub(super) splitter: &'a mut RooflineExpertSplitter,
+    pub(super) placement_policy: Option<&'a mut Box<dyn ExpertPlacementPolicy>>,
     pub(super) geometry: MoeLayerGeometry,
     pub(super) layer_split: LayerExpertSplit,
     pub(super) offload_tel: &'a OffloadTelemetry,
@@ -378,6 +383,7 @@ impl Slice {
         device: &Device,
         loaded: &mut Vec<String>,
     ) -> CResult<Layer> {
+        let fallback_pool = Arc::new(Mutex::new(BoundedGpuExpertPool::new(0)));
         Self::load_single_layer_with_cpu_cap(
             cfg,
             source,
@@ -385,6 +391,7 @@ impl Slice {
             device,
             loaded,
             DEFAULT_EXPERT_CACHE_CAP,
+            fallback_pool,
         )
     }
 
@@ -395,6 +402,7 @@ impl Slice {
         device: &Device,
         loaded: &mut Vec<String>,
         cpu_expert_cache_cap: usize,
+        gpu_expert_pool: Arc<Mutex<BoundedGpuExpertPool<Arc<CachedExpertWeights>>>>,
     ) -> CResult<Layer> {
         let layout = source.layout();
         let mut opt = |part: Part| -> CResult<Option<Tensor>> {
@@ -438,7 +446,7 @@ impl Slice {
                 layer_idx: layer_idx_u16,
                 router_t,
                 router_bias,
-                gpu_expert_cache: Arc::new(Mutex::new(HashMap::new())),
+                gpu_expert_pool,
                 expert_cache: Arc::new(Mutex::new(ExpertLruCache::with_capacity(
                     cpu_expert_cache_cap.max(1),
                 ))),
@@ -491,6 +499,7 @@ impl Slice {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn load_with_gpu_cutoff(
         cfg: &CandleConfig,
         source: &dyn WeightSource,
@@ -500,6 +509,7 @@ impl Slice {
         loaded: &mut Vec<String>,
         load_exit_head: bool,
         cpu_expert_cache_cap: usize,
+        gpu_expert_pool: Arc<Mutex<BoundedGpuExpertPool<Arc<CachedExpertWeights>>>>,
     ) -> CResult<Self> {
         let layout = source.layout();
         let is_first = range.start == 0;
@@ -562,6 +572,7 @@ impl Slice {
                 device,
                 loaded,
                 cpu_expert_cache_cap,
+                Arc::clone(&gpu_expert_pool),
             )?);
         }
         Ok(Self {
@@ -662,6 +673,89 @@ pub(super) fn select_topk_routes(
 }
 
 impl MoeLayer {
+    #[allow(clippy::too_many_arguments)]
+    fn load_or_get_gpu_expert(
+        &self,
+        cfg: &CandleConfig,
+        source: &dyn WeightSource,
+        expert_id: u16,
+        device: &Device,
+        persist_in_pool: bool,
+        expert_bytes: u64,
+        profile: Option<&mut RequestPhaseProfile>,
+    ) -> CResult<Arc<CachedExpertWeights>> {
+        {
+            let mut gpu_pool = lock(&self.gpu_expert_pool);
+            if let Some(entry) = gpu_pool.get_gpu(self.layer_idx, expert_id) {
+                let device_matches = entry
+                    .linear_device
+                    .as_ref()
+                    .is_some_and(|d| d.same_device(device));
+                let has_linear = device_matches
+                    && entry.gate_linear.is_some()
+                    && entry.up_linear.is_some()
+                    && entry.down_linear.is_some();
+                if has_linear {
+                    let cloned = Arc::clone(entry);
+                    if let Some(p) = profile {
+                        p.expert_cache_hits = p.expert_cache_hits.saturating_add(1);
+                    }
+                    return Ok(cloned);
+                }
+            }
+        }
+        let load_t0 = std::time::Instant::now();
+        let layer_idx = self.layer_idx as usize;
+        let e = expert_id as usize;
+        let num_experts = cfg.num_experts as usize;
+        let layout = source.layout();
+        let load_linear = |proj: ExpertProj, part: Part| -> CResult<LinearWeight> {
+            let split_name = layout.layer(layer_idx, part);
+            let stacked_name = layout
+                .layer_stacked_expert(layer_idx, proj)
+                .unwrap_or_default();
+            if let Some(q) =
+                source.load_expert_qmatmul(&stacked_name, &split_name, e, num_experts, device)?
+            {
+                return Ok(LinearWeight::Quantized(q));
+            }
+            let t = source.load(&split_name, device)?;
+            prepare_weight(t)
+        };
+        let entry = Arc::new(CachedExpertWeights {
+            linear_device: Some(device.clone()),
+            gate_linear: Some(load_linear(ExpertProj::Gate, Part::ExpertGate(e))?),
+            up_linear: Some(load_linear(ExpertProj::Up, Part::ExpertUp(e))?),
+            down_linear: Some(load_linear(ExpertProj::Down, Part::ExpertDown(e))?),
+            gate_raw: None,
+            up_raw: None,
+            down_raw: None,
+            gate_repacked: None,
+            up_repacked: None,
+            down_repacked: None,
+        });
+        let mut evicted_count = 0u64;
+        if persist_in_pool {
+            let mut gpu_pool = lock(&self.gpu_expert_pool);
+            if let CacheInsertOutcome::Inserted {
+                evicted_count: ev, ..
+            } = gpu_pool.insert_gpu_within_budget(
+                self.layer_idx,
+                expert_id,
+                Arc::clone(&entry),
+                expert_bytes.max(1),
+            ) {
+                evicted_count = ev as u64;
+            }
+        }
+        if let Some(p) = profile {
+            p.expert_cache_misses = p.expert_cache_misses.saturating_add(1);
+            p.expert_cache_evictions = p.expert_cache_evictions.saturating_add(evicted_count);
+            p.gguf_load_ms += load_t0.elapsed().as_secs_f64() * 1000.0;
+        }
+        Ok(entry)
+    }
+
     fn load_or_get_expert(
         &self,
         cfg: &CandleConfig,
@@ -672,69 +766,9 @@ impl MoeLayer {
         profile: Option<&mut RequestPhaseProfile>,
     ) -> CResult<CachedExpertWeights> {
         if device.is_cuda() {
-            {
-                let gpu_cache = lock(&self.gpu_expert_cache);
-                if let Some(entry) = gpu_cache.get(&expert_id) {
-                    let device_matches = entry
-                        .linear_device
-                        .as_ref()
-                        .is_some_and(|d| d.same_device(device));
-                    let has_linear = device_matches
-                        && entry.gate_linear.is_some()
-                        && entry.up_linear.is_some()
-                        && entry.down_linear.is_some();
-                    if has_linear {
-                        let cloned = entry.clone();
-                        if let Some(p) = profile {
-                            p.expert_cache_hits = p.expert_cache_hits.saturating_add(1);
-                        }
-                        return Ok(cloned);
-                    }
-                }
-            }
-            let load_t0 = std::time::Instant::now();
-            let layer_idx = self.layer_idx as usize;
-            let e = expert_id as usize;
-            let num_experts = cfg.num_experts as usize;
-            let layout = source.layout();
-            let load_linear = |proj: ExpertProj, part: Part| -> CResult<LinearWeight> {
-                let split_name = layout.layer(layer_idx, part);
-                let stacked_name = layout
-                    .layer_stacked_expert(layer_idx, proj)
-                    .unwrap_or_default();
-                if let Some(q) = source.load_expert_qmatmul(
-                    &stacked_name,
-                    &split_name,
-                    e,
-                    num_experts,
-                    device,
-                )? {
-                    return Ok(LinearWeight::Quantized(q));
-                }
-                let t = source.load(&split_name, device)?;
-                prepare_weight(t)
-            };
-            let entry = CachedExpertWeights {
-                linear_device: Some(device.clone()),
-                gate_linear: Some(load_linear(ExpertProj::Gate, Part::ExpertGate(e))?),
-                up_linear: Some(load_linear(ExpertProj::Up, Part::ExpertUp(e))?),
-                down_linear: Some(load_linear(ExpertProj::Down, Part::ExpertDown(e))?),
-                gate_raw: None,
-                up_raw: None,
-                down_raw: None,
-                gate_repacked: None,
-                up_repacked: None,
-                down_repacked: None,
-            };
-            {
-                let mut gpu_cache = lock(&self.gpu_expert_cache);
-                gpu_cache.insert(expert_id, entry.clone());
-            }
-            if let Some(p) = profile {
-                p.expert_cache_misses = p.expert_cache_misses.saturating_add(1);
-                p.gguf_load_ms += load_t0.elapsed().as_secs_f64() * 1000.0;
-            }
-            return Ok(entry);
+            let arc_entry =
+                self.load_or_get_gpu_expert(cfg, source, expert_id, device, true, 1, profile)?;
+            return Ok((*arc_entry).clone());
         }
 
         {
@@ -1132,11 +1166,32 @@ impl MoeLayer {
             .map_err(|e| engine_err(e.to_string()))?;
         ctx.profile.moe_router_ms += router_t0.elapsed().as_secs_f64() * 1000.0;
 
+        let placement_plan = if h.device().is_cuda() {
+            ctx.placement_policy.as_mut().map(|policy| {
+                let step_ctx = ExpertStepContext {
+                    layer_idx: self.layer_idx,
+                    num_experts: cfg.num_experts,
+                    seq_len: t,
+                    routed_experts: &active_experts_all,
+                    single_expert_bytes: ctx.geometry.single_expert_bytes,
+                    legacy_resident_cutoff: ctx.layer_split.gpu_resident_experts.end,
+                };
+                let pool = lock(&self.gpu_expert_pool);
+                policy.decide_step(&step_ctx, &*pool)
+            })
+        } else {
+            None
+        };
+
         let mut acc =
             ExpertOutputAccumulator::new(&ctx.geometry, t, hidden, DEFAULT_MAX_MERGE_SCRATCH_BYTES)
                 .map_err(|e| engine_err(e.to_string()))?;
 
-        let any_cpu_branch = !h.device().is_cuda() || !decision.cpu_ram_experts.is_empty();
+        let any_cpu_branch = !h.device().is_cuda()
+            || !decision.cpu_ram_experts.is_empty()
+            || placement_plan
+                .as_ref()
+                .is_some_and(|p| !p.cpu_experts.is_empty());
         let (h_2d_cpu, h_flat_cpu) = if any_cpu_branch {
             let d2h_t0 = std::time::Instant::now();
             let cpu_t = h_2d.to_device(&Device::Cpu)?;
@@ -1149,18 +1204,37 @@ impl MoeLayer {
             (None, None)
         };
         let is_cuda_prefill_eligible = h.device().is_cuda() && t > 1;
+        let single_expert_bytes = ctx.geometry.single_expert_bytes;
 
         for (tok, routes) in token_routes.iter().enumerate() {
             let tok_tensor_dev = h_2d.narrow(0, tok, 1)?;
             let tok_tensor_cpu = h_2d_cpu.as_ref().map(|c| c.narrow(0, tok, 1)).transpose()?;
 
             for (rank, &(expert_id, weight)) in routes.iter().enumerate() {
-                let branch = if !h.device().is_cuda() {
-                    ExpertExecBranch::CpuRam
+                let (branch, persist_in_gpu_pool) = if !h.device().is_cuda() {
+                    (ExpertExecBranch::CpuRam, false)
+                } else if let Some(ref plan) = placement_plan {
+                    match plan.branch_of(expert_id) {
+                        Some(StepExpertBranch::CpuRam) => (ExpertExecBranch::CpuRam, false),
+                        Some(StepExpertBranch::GpuTransientScratch) => {
+                            (ExpertExecBranch::GpuPciePrefetch, false)
+                        }
+                        Some(StepExpertBranch::GpuResident)
+                        | Some(StepExpertBranch::GpuPromote) => {
+                            (ExpertExecBranch::ResidentGpu, true)
+                        }
+                        None => (
+                            decision
+                                .branch_of(expert_id)
+                                .unwrap_or(ExpertExecBranch::CpuRam),
+                            t < 16,
+                        ),
+                    }
                 } else {
-                    decision
+                    let b = decision
                         .branch_of(expert_id)
-                        .unwrap_or(ExpertExecBranch::CpuRam)
+                        .unwrap_or(ExpertExecBranch::CpuRam);
+                    (b, b == ExpertExecBranch::ResidentGpu)
                 };
                 let exp_t0 = std::time::Instant::now();
                 let gguf_before = ctx.profile.gguf_load_ms;
@@ -1202,14 +1276,73 @@ impl MoeLayer {
                     ctx.profile.moe_cpu_compute_exclusive_ms += (exp_ms - nested_gguf_ms).max(0.0);
                     v
                 } else {
-                    let v = self.exec_expert_linear_profiled(
-                        cfg,
-                        ctx.source,
-                        expert_id,
-                        &tok_tensor_dev,
-                        h.device(),
-                        Some(ctx.profile),
+                    let evict_target = recompute_evict_target(single_expert_bytes);
+                    let to_candle_err = |e: super::CandleError| match e {
+                        super::CandleError::Tensor(te) => te,
+                        other => candle_core::Error::Msg(other.to_string()),
+                    };
+                    let profile_cell = std::cell::Cell::new(*ctx.profile);
+                    let (v, oom_report) = execute_with_oom_recovery(
+                        &self.gpu_expert_pool,
+                        evict_target,
+                        self.layer_idx,
+                        "moe_layer_forward",
+                        || {
+                            let mut p = profile_cell.get();
+                            let cached_res = self
+                                .load_or_get_gpu_expert(
+                                    cfg,
+                                    ctx.source,
+                                    expert_id,
+                                    h.device(),
+                                    persist_in_gpu_pool,
+                                    single_expert_bytes,
+                                    Some(&mut p),
+                                )
+                                .map_err(&to_candle_err);
+                            profile_cell.set(p);
+                            let cached = cached_res?;
+                            self.exec_expert_linear_with_cached(
+                                expert_id,
+                                &cached,
+                                &tok_tensor_dev,
+                                h.device(),
+                            )
+                            .map_err(&to_candle_err)
+                        },
+                        || {
+                            let tok_cpu = tok_tensor_dev.to_device(&Device::Cpu)?;
+                            let mut p = profile_cell.get();
+                            let cached_res = self
+                                .load_or_get_expert(
+                                    cfg,
+                                    ctx.source,
+                                    expert_id,
+                                    &Device::Cpu,
+                                    false,
+                                    Some(&mut p),
+                                )
+                                .map_err(&to_candle_err);
+                            profile_cell.set(p);
+                            let cached = cached_res?;
+                            self.exec_expert_linear_with_cached(
+                                expert_id,
+                                &cached,
+                                &tok_cpu,
+                                &Device::Cpu,
+                            )
+                            .map_err(&to_candle_err)
+                        },
                     )?;
+                    *ctx.profile = profile_cell.get();
+                    ctx.profile.expert_cache_evictions = ctx
+                        .profile
+                        .expert_cache_evictions
+                        .saturating_add(oom_report.evicted_experts as u64);
+                    ctx.profile.oom_recoveries = ctx
+                        .profile
+                        .oom_recoveries
+                        .saturating_add(oom_report.oom_recoveries);
                     let exp_ms = exp_t0.elapsed().as_secs_f64() * 1000.0;
                     let nested_gguf_ms = (ctx.profile.gguf_load_ms - gguf_before).max(0.0);
                     ctx.profile.moe_gpu_expert_ms += exp_ms;

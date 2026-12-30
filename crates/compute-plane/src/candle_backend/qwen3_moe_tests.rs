@@ -523,7 +523,9 @@ fn moe_expert_cache_respects_linear_device_and_reloads_on_mismatch() {
         layer_idx: 0,
         router_t,
         router_bias: None,
-        gpu_expert_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        gpu_expert_pool: Arc::new(Mutex::new(
+            crate::moe::vram_cache::BoundedGpuExpertPool::new(0),
+        )),
         expert_cache: Arc::new(Mutex::new(super::model::ExpertLruCache::with_capacity(
             super::model::DEFAULT_EXPERT_CACHE_CAP,
         ))),
