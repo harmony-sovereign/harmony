@@ -126,6 +126,10 @@ pub struct OffloadCostProfile {
     pub activation_bounce_base_ms: f64,
     /// Minimum latency advantage (ms) required to switch away from the previous target.
     pub hysteresis_margin_ms: f64,
+    /// Observed empirical per-expert CPU execution latency in ms (from calibration or EWMA).
+    pub observed_cpu_expert_ms: Option<f64>,
+    /// Observed empirical per-expert GPU H2D + execution latency in ms (from calibration or EWMA).
+    pub observed_gpu_h2d_plus_exec_ms: Option<f64>,
 }
 
 impl Default for OffloadCostProfile {
@@ -161,6 +165,8 @@ impl OffloadCostProfile {
             activation_xfer_ms_per_token: 0.02,
             activation_bounce_base_ms: 0.05,
             hysteresis_margin_ms: 1.0,
+            observed_cpu_expert_ms: None,
+            observed_gpu_h2d_plus_exec_ms: None,
         }
     }
 
@@ -191,6 +197,18 @@ impl OffloadCostProfile {
         }
         if !self.hysteresis_margin_ms.is_finite() || self.hysteresis_margin_ms < 0.0 {
             return Err(engine_err("hysteresis_margin_ms must be finite and >= 0"));
+        }
+        if let Some(obs) = self.observed_cpu_expert_ms {
+            if !obs.is_finite() || obs <= 0.0 {
+                return Err(engine_err("observed_cpu_expert_ms must be finite and > 0"));
+            }
+        }
+        if let Some(obs) = self.observed_gpu_h2d_plus_exec_ms {
+            if !obs.is_finite() || obs <= 0.0 {
+                return Err(engine_err(
+                    "observed_gpu_h2d_plus_exec_ms must be finite and > 0",
+                ));
+            }
         }
         Ok(())
     }
@@ -242,6 +260,14 @@ impl OffloadCostProfile {
                 1000.0,
                 def.hysteresis_margin_ms,
             ),
+            observed_cpu_expert_ms: self
+                .observed_cpu_expert_ms
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v.clamp(0.001, 10_000.0)),
+            observed_gpu_h2d_plus_exec_ms: self
+                .observed_gpu_h2d_plus_exec_ms
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v.clamp(0.001, 10_000.0)),
         }
     }
 

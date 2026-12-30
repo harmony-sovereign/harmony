@@ -550,6 +550,9 @@ fn moe_expert_cache_respects_linear_device_and_reloads_on_mismatch() {
                 gate_repacked: None,
                 up_repacked: None,
                 down_repacked: None,
+                gate_repacked_matrix: None,
+                up_repacked_matrix: None,
+                down_repacked_matrix: None,
             },
         );
     }
@@ -708,4 +711,242 @@ async fn moe_profiling_microbenchmark() {
         16000.0 / decode_ms.max(0.001)
     );
     assert!(tel.moe_is_active);
+}
+
+#[tokio::test]
+async fn q4k_3d_gguf_expert_slice_repacks_when_force_and_matches_off_logits() {
+    let tmp = std::env::temp_dir().join(format!("harmony-q4k-repack-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let gguf_path = tmp.join("q4k_moe.gguf");
+
+    let vocab = 32usize;
+    let hidden = 256usize;
+    let inter = 256usize;
+    let n_experts = 2usize;
+    let n_heads = 4usize;
+    let n_kv_heads = 2usize;
+    let head_dim = 64usize;
+
+    let make_f32 = |shape: &[usize], seed: f32| -> Tensor {
+        let len: usize = shape.iter().product();
+        let data: Vec<f32> = (0..len)
+            .map(|i| (((i % 29) as f32) - 14.0) * 0.015 * seed)
+            .collect();
+        Tensor::from_vec(data, shape, &Device::Cpu).unwrap()
+    };
+
+    let emb_q = QTensor::quantize(&make_f32(&[vocab, hidden], 1.0), GgmlDType::F32).unwrap();
+    let norm_q = QTensor::quantize(
+        &Tensor::ones(hidden, candle_core::DType::F32, &Device::Cpu).unwrap(),
+        GgmlDType::F32,
+    )
+    .unwrap();
+    let q_norm_q = QTensor::quantize(
+        &Tensor::ones(head_dim, candle_core::DType::F32, &Device::Cpu).unwrap(),
+        GgmlDType::F32,
+    )
+    .unwrap();
+    let k_norm_q = QTensor::quantize(
+        &Tensor::ones(head_dim, candle_core::DType::F32, &Device::Cpu).unwrap(),
+        GgmlDType::F32,
+    )
+    .unwrap();
+    let wq_q = QTensor::quantize(
+        &make_f32(&[n_heads * head_dim, hidden], 0.8),
+        GgmlDType::F32,
+    )
+    .unwrap();
+    let wk_q = QTensor::quantize(
+        &make_f32(&[n_kv_heads * head_dim, hidden], 0.7),
+        GgmlDType::F32,
+    )
+    .unwrap();
+    let wv_q = QTensor::quantize(
+        &make_f32(&[n_kv_heads * head_dim, hidden], 0.6),
+        GgmlDType::F32,
+    )
+    .unwrap();
+    let wo_q = QTensor::quantize(
+        &make_f32(&[hidden, n_heads * head_dim], 0.9),
+        GgmlDType::F32,
+    )
+    .unwrap();
+    let gate_inp_q =
+        QTensor::quantize(&make_f32(&[n_experts, hidden], 1.1), GgmlDType::F32).unwrap();
+    let lm_head_q = QTensor::quantize(&make_f32(&[vocab, hidden], 0.5), GgmlDType::F32).unwrap();
+
+    let gate_exps_q =
+        QTensor::quantize(&make_f32(&[n_experts, inter, hidden], 1.2), GgmlDType::Q4K).unwrap();
+    let up_exps_q =
+        QTensor::quantize(&make_f32(&[n_experts, inter, hidden], 0.9), GgmlDType::Q4K).unwrap();
+    let down_exps_q =
+        QTensor::quantize(&make_f32(&[n_experts, hidden, inter], 1.1), GgmlDType::Q4K).unwrap();
+
+    let md = vec![
+        (
+            "general.architecture",
+            gguf_file::Value::String("qwen3moe".into()),
+        ),
+        (
+            "qwen3moe.embedding_length",
+            gguf_file::Value::U32(hidden as u32),
+        ),
+        (
+            "qwen3moe.feed_forward_length",
+            gguf_file::Value::U32(inter as u32),
+        ),
+        ("qwen3moe.block_count", gguf_file::Value::U32(1)),
+        (
+            "qwen3moe.attention.head_count",
+            gguf_file::Value::U32(n_heads as u32),
+        ),
+        (
+            "qwen3moe.attention.head_count_kv",
+            gguf_file::Value::U32(n_kv_heads as u32),
+        ),
+        (
+            "qwen3moe.attention.key_length",
+            gguf_file::Value::U32(head_dim as u32),
+        ),
+        (
+            "qwen3moe.expert_count",
+            gguf_file::Value::U32(n_experts as u32),
+        ),
+        ("qwen3moe.expert_used_count", gguf_file::Value::U32(2)),
+        (
+            "qwen3moe.expert_feed_forward_length",
+            gguf_file::Value::U32(inter as u32),
+        ),
+        (
+            "qwen3moe.attention.layer_norm_rms_epsilon",
+            gguf_file::Value::F32(1e-6),
+        ),
+        ("qwen3moe.rope.freq_base", gguf_file::Value::F32(10000.0)),
+    ];
+    let md_refs: Vec<(&str, &gguf_file::Value)> = md.iter().map(|(k, v)| (*k, v)).collect();
+    let tensor_refs = vec![
+        ("token_embd.weight", &emb_q),
+        ("output_norm.weight", &norm_q),
+        ("output.weight", &lm_head_q),
+        ("blk.0.attn_norm.weight", &norm_q),
+        ("blk.0.attn_q.weight", &wq_q),
+        ("blk.0.attn_k.weight", &wk_q),
+        ("blk.0.attn_v.weight", &wv_q),
+        ("blk.0.attn_q_norm.weight", &q_norm_q),
+        ("blk.0.attn_k_norm.weight", &k_norm_q),
+        ("blk.0.attn_output.weight", &wo_q),
+        ("blk.0.ffn_norm.weight", &norm_q),
+        ("blk.0.ffn_gate_inp.weight", &gate_inp_q),
+        ("blk.0.ffn_gate_exps.weight", &gate_exps_q),
+        ("blk.0.ffn_up_exps.weight", &up_exps_q),
+        ("blk.0.ffn_down_exps.weight", &down_exps_q),
+    ];
+    gguf_file::write(
+        &mut File::create(&gguf_path).unwrap(),
+        &md_refs,
+        &tensor_refs,
+    )
+    .unwrap();
+
+    let mut off_backend = CandleSliceBackend::from_file(&gguf_path)
+        .unwrap()
+        .with_moe_split_mode(MoeSplitMode::RoleAware)
+        .with_moe_cpu_repack(CpuRepackMode::Off)
+        .with_ram_offload_bytes(64 * 1024 * 1024)
+        .with_usable_vram_bytes(0);
+    off_backend.load_layer_slice(0, 1).await.unwrap();
+
+    let mut force_backend = CandleSliceBackend::from_file(&gguf_path)
+        .unwrap()
+        .with_moe_split_mode(MoeSplitMode::RoleAware)
+        .with_moe_cpu_repack(CpuRepackMode::Force)
+        .with_ram_offload_bytes(64 * 1024 * 1024)
+        .with_usable_vram_bytes(0);
+    force_backend.load_layer_slice(0, 1).await.unwrap();
+
+    let out_off = off_backend
+        .forward_activations(TensorPayload::from_token_ids(&[1, 5]), SessionId(7))
+        .await
+        .unwrap();
+    let out_force = force_backend
+        .forward_activations(TensorPayload::from_token_ids(&[1, 5]), SessionId(8))
+        .await
+        .unwrap();
+
+    assert_eq!(off_backend.repack_diagnostics().0, 0);
+    assert!(
+        force_backend.repack_diagnostics().0 > 0,
+        "Q4K experts must activate RepackedWeightMatrix under CpuRepackMode::Force"
+    );
+
+    let off_logits = out_off.to_f32().unwrap();
+    let force_logits = out_force.to_f32().unwrap();
+    assert_eq!(off_logits.len(), force_logits.len());
+    let max_diff = off_logits
+        .iter()
+        .zip(force_logits.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff < 0.06,
+        "Q4K repacked logits diverged from QMatMul baseline beyond Q8K activation quantization noise: max_diff={max_diff}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn try_repack_qtensor_diagnostics_and_unsupported_dtype_fallback() {
+    use super::model::try_repack_qtensor;
+    use super::moe_ext::MoeCandleExtension;
+    use super::weights::RawQuantizedExpert;
+    use crate::loader::ModelMemoryProfile;
+    use crate::path_safety::GgufStorageMode;
+
+    let mut cfg = tiny_qwen3_moe_cfg(1);
+    cfg.hidden_size = 256;
+    cfg.moe_intermediate_size = Some(256);
+    let profile = ModelMemoryProfile::default();
+    let mut ext = MoeCandleExtension::try_new(
+        &cfg,
+        &profile,
+        CpuRepackMode::Force,
+        GgufStorageMode::PureSafeReader,
+        64 * 1024 * 1024,
+        0.9,
+    )
+    .unwrap()
+    .unwrap();
+
+    // Unsupported quantized dtype (Q6K) increments skipped counter once-logged.
+    let q6k_raw = RawQuantizedExpert {
+        bytes: vec![0u8; 210],
+        ggml_dtype: GgmlDType::Q6K,
+        rows: 1,
+        cols: 256,
+    };
+    assert!(try_repack_qtensor(&q6k_raw, &mut ext).is_none());
+    assert!(try_repack_qtensor(&q6k_raw, &mut ext).is_none());
+    assert_eq!(ext.repack_diagnostics(), (0, 2));
+
+    // Unquantized F32 returns None without incrementing skipped counter.
+    let f32_raw = RawQuantizedExpert {
+        bytes: vec![0u8; 16],
+        ggml_dtype: GgmlDType::F32,
+        rows: 2,
+        cols: 2,
+    };
+    assert!(try_repack_qtensor(&f32_raw, &mut ext).is_none());
+    assert_eq!(ext.repack_diagnostics(), (0, 2));
+
+    // Malformed Q4K geometry returns None cleanly without panicking.
+    let bad_q4k = RawQuantizedExpert {
+        bytes: vec![0u8; 10],
+        ggml_dtype: GgmlDType::Q4K,
+        rows: 1,
+        cols: 256,
+    };
+    assert!(try_repack_qtensor(&bad_q4k, &mut ext).is_none());
+    assert_eq!(ext.repack_diagnostics(), (0, 2));
 }

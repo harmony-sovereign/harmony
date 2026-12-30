@@ -880,6 +880,24 @@ impl Inner {
         adapter_id: Option<&str>,
         target_wire_dtype: WireDType,
     ) -> CResult<TensorPayload> {
+        self.forward_with_options(
+            session,
+            payload,
+            adapter_id,
+            target_wire_dtype,
+            protocol::LogitsMode::FullChunkCapped,
+        )
+    }
+
+    /// Run the loaded slice over `payload` for `session` with explicit logits projection mode.
+    pub(super) fn forward_with_options(
+        &mut self,
+        session: u64,
+        payload: &TensorPayload,
+        adapter_id: Option<&str>,
+        target_wire_dtype: WireDType,
+        logits_mode: protocol::LogitsMode,
+    ) -> CResult<TensorPayload> {
         if let Some(aid) = adapter_id {
             if !self.lora_registry.has_adapter(aid) {
                 return Err(engine_err(format!("LoRA adapter '{aid}' is not loaded")));
@@ -1471,19 +1489,27 @@ impl Inner {
         let output = match &slice.head {
             Some(head) => {
                 let head_t0_ns = crate::telemetry::Clock::now_nanos(&phase_clock);
-                let rows = t.min(MAX_LOGIT_ROWS);
-                let tail = x.narrow(1, t - rows, rows)?.contiguous()?;
-                let normed = rms_norm(&tail, &head.norm, cfg.rms_eps as f32)?;
-                let logits = head.lm_head.forward_with_context(&normed, "op=lm_head")?;
-                let head_ns = phase_timer.span_elapsed_ns(head_t0_ns);
-                phase_timer.record_head_lm(head_ns);
-                req_profile.embed_head_ms += head_ns as f64 / 1_000_000.0;
+                match head.forward_with_mode(&x, cfg.rms_eps as f32, logits_mode, MAX_LOGIT_ROWS)? {
+                    Some((logits, rows)) => {
+                        let head_ns = phase_timer.span_elapsed_ns(head_t0_ns);
+                        phase_timer.record_head_lm(head_ns);
+                        req_profile.embed_head_ms += head_ns as f64 / 1_000_000.0;
 
-                let wire_t0_ns = crate::telemetry::Clock::now_nanos(&phase_clock);
-                let payload =
-                    tensor_to_wire_payload(&logits, WireDType::F32, (offset + t - rows) as u32)?;
-                phase_timer.record_wire_out(phase_timer.span_elapsed_ns(wire_t0_ns));
-                payload
+                        let wire_t0_ns = crate::telemetry::Clock::now_nanos(&phase_clock);
+                        let payload = tensor_to_wire_payload(
+                            &logits,
+                            WireDType::F32,
+                            (offset + t - rows) as u32,
+                        )?;
+                        phase_timer.record_wire_out(phase_timer.span_elapsed_ns(wire_t0_ns));
+                        payload
+                    }
+                    None => TensorPayload::new(
+                        vec![1, 0, 0],
+                        protocol::DataType::Fp32,
+                        bytes::Bytes::new(),
+                    ),
+                }
             }
             None => {
                 let wire_t0_ns = crate::telemetry::Clock::now_nanos(&phase_clock);

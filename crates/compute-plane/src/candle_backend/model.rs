@@ -8,6 +8,7 @@ use super::{engine_err, lock, CResult};
 use crate::lora::{LoraAdapterRegistry, LoraLinearDelta, LoraTarget};
 use crate::moe::oom_recovery::{execute_with_oom_recovery, recompute_evict_target};
 use crate::moe::placement_policy::{ExpertPlacementPolicy, ExpertStepContext, StepExpertBranch};
+use crate::moe::q4k_repack::RepackedWeightMatrix;
 use crate::moe::vram_cache::{BoundedGpuExpertPool, CacheInsertOutcome, ExpertCacheStore};
 use crate::moe::{
     CanonicalExpertTensor, ExpertBranchSplitter, ExpertContribution, ExpertExecBranch,
@@ -57,6 +58,9 @@ pub(super) struct CachedExpertWeights {
     pub(super) gate_repacked: Option<Arc<RepackedExpertWeight>>,
     pub(super) up_repacked: Option<Arc<RepackedExpertWeight>>,
     pub(super) down_repacked: Option<Arc<RepackedExpertWeight>>,
+    pub(super) gate_repacked_matrix: Option<Arc<RepackedWeightMatrix>>,
+    pub(super) up_repacked_matrix: Option<Arc<RepackedWeightMatrix>>,
+    pub(super) down_repacked_matrix: Option<Arc<RepackedWeightMatrix>>,
 }
 
 #[derive(Default)]
@@ -167,6 +171,35 @@ pub(super) struct Head {
     pub(super) norm: Tensor,
     /// `[hidden, vocab]`
     pub(super) lm_head: LinearWeight,
+}
+
+impl Head {
+    /// Project terminal hidden states `[1, seq_len, hidden]` according to `mode`,
+    /// narrowing prior to `rms_norm` and `lm_head` or skipping completely on `SkipPrefill`.
+    pub(super) fn forward_with_mode(
+        &self,
+        x: &Tensor,
+        rms_eps: f32,
+        mode: protocol::LogitsMode,
+        max_logit_rows: usize,
+    ) -> CResult<Option<(Tensor, usize)>> {
+        let t = x.dim(1)?;
+        let rows = match mode {
+            protocol::LogitsMode::SkipPrefill => return Ok(None),
+            protocol::LogitsMode::LastTokenOnly => 1usize.min(t),
+            protocol::LogitsMode::TailPositions(k) => {
+                (k as usize).clamp(1, max_logit_rows.max(1)).min(t)
+            }
+            protocol::LogitsMode::FullChunkCapped => t.min(max_logit_rows.max(1)),
+        };
+        if rows == 0 {
+            return Ok(None);
+        }
+        let tail = x.narrow(1, t - rows, rows)?.contiguous()?;
+        let normed = rms_norm(&tail, &self.norm, rms_eps)?;
+        let logits = self.lm_head.forward_with_context(&normed, "op=lm_head")?;
+        Ok(Some((logits, rows)))
+    }
 }
 
 pub(super) struct RopeTables {
@@ -643,6 +676,49 @@ fn ggml_to_cpu_kernel_dtype(dt: GgmlDType) -> Option<QuantWeightDType> {
     }
 }
 
+fn is_repackable_ggml_dtype(dt: GgmlDType) -> bool {
+    matches!(dt, GgmlDType::Q4K | GgmlDType::Q8_0 | GgmlDType::Q4_0)
+}
+
+pub(super) fn try_repack_qtensor(
+    raw: &RawQuantizedExpert,
+    ext: &mut MoeCandleExtension,
+) -> Option<Arc<RepackedWeightMatrix>> {
+    if ext.dual_layout().mode == protocol::moe::CpuRepackMode::Off {
+        return None;
+    }
+    match raw.ggml_dtype {
+        GgmlDType::Q4K | GgmlDType::Q8_0 | GgmlDType::Q4_0 => {
+            match RepackedWeightMatrix::from_raw_bytes(
+                raw.ggml_dtype,
+                &raw.bytes,
+                raw.rows,
+                raw.cols,
+            ) {
+                Ok(matrix) => {
+                    ext.record_repack_active();
+                    Some(Arc::new(matrix))
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        dtype = ?raw.ggml_dtype,
+                        rows = raw.rows,
+                        cols = raw.cols,
+                        error = %err,
+                        "CPU expert repack skipped due to geometry/validation error"
+                    );
+                    None
+                }
+            }
+        }
+        GgmlDType::F32 | GgmlDType::F16 => None,
+        other => {
+            ext.record_repack_unsupported_dtype(other);
+            None
+        }
+    }
+}
+
 /// Deterministic top-k selection with lowest-expert-index tie-breaking and optional renormalization.
 pub(super) fn select_topk_routes(
     probs: &[f32],
@@ -733,6 +809,9 @@ impl MoeLayer {
             gate_repacked: None,
             up_repacked: None,
             down_repacked: None,
+            gate_repacked_matrix: None,
+            up_repacked_matrix: None,
+            down_repacked_matrix: None,
         });
         let mut evicted_count = 0u64;
         if persist_in_pool {
@@ -836,14 +915,17 @@ impl MoeLayer {
             (None, None, None)
         };
 
+        let can_repack_raw = gate_raw
+            .as_ref()
+            .is_some_and(|r| is_repackable_ggml_dtype(r.ggml_dtype));
         let need_linear = !need_raw
             || gate_raw
                 .as_ref()
                 .and_then(|r| ggml_to_cpu_kernel_dtype(r.ggml_dtype))
                 .is_none();
 
-        if need_raw && need_linear {
-            // `Q4_K`/`Q5_K`/`Q6_K` experts fall back to `QMatMul`; drop raw byte copies
+        if need_raw && need_linear && !can_repack_raw {
+            // `Q5_K`/`Q6_K` experts fall back to `QMatMul`; drop raw byte copies
             // immediately instead of retaining duplicate buffers in private heap.
             gate_raw = None;
             up_raw = None;
@@ -876,6 +958,9 @@ impl MoeLayer {
                 gate_repacked: None,
                 up_repacked: None,
                 down_repacked: None,
+                gate_repacked_matrix: None,
+                up_repacked_matrix: None,
+                down_repacked_matrix: None,
             });
         if gate_linear.is_some() {
             entry.linear_device = Some(device.clone());
@@ -911,6 +996,50 @@ impl MoeLayer {
         else {
             return Ok(None);
         };
+
+        if ext.dual_layout().mode != protocol::moe::CpuRepackMode::Off {
+            if cached.gate_repacked_matrix.is_none() {
+                cached.gate_repacked_matrix = try_repack_qtensor(g_raw, ext);
+            }
+            if cached.up_repacked_matrix.is_none() {
+                cached.up_repacked_matrix = try_repack_qtensor(u_raw, ext);
+            }
+            if cached.down_repacked_matrix.is_none() {
+                cached.down_repacked_matrix = try_repack_qtensor(d_raw, ext);
+            }
+            if let (Some(g_mat), Some(u_mat), Some(d_mat)) = (
+                &cached.gate_repacked_matrix,
+                &cached.up_repacked_matrix,
+                &cached.down_repacked_matrix,
+            ) {
+                {
+                    let mut cache = lock(&self.expert_cache);
+                    if let Some(entry) = cache.get_mut(expert_id) {
+                        entry.gate_repacked_matrix = Some(Arc::clone(g_mat));
+                        entry.up_repacked_matrix = Some(Arc::clone(u_mat));
+                        entry.down_repacked_matrix = Some(Arc::clone(d_mat));
+                    }
+                }
+                let mut gate_out = vec![0.0f32; g_raw.rows];
+                let mut up_out = vec![0.0f32; u_raw.rows];
+                g_mat
+                    .gemv_batch(token_f32, 1, &mut gate_out)
+                    .map_err(|e| engine_err(e.to_string()))?;
+                u_mat
+                    .gemv_batch(token_f32, 1, &mut up_out)
+                    .map_err(|e| engine_err(e.to_string()))?;
+                for (g, &u) in gate_out.iter_mut().zip(up_out.iter()) {
+                    let sig = 1.0f32 / (1.0f32 + (-*g).exp());
+                    *g = (*g * sig) * u;
+                }
+                let mut down_out = vec![0.0f32; d_raw.rows];
+                d_mat
+                    .gemv_batch(&gate_out, 1, &mut down_out)
+                    .map_err(|e| engine_err(e.to_string()))?;
+                return Ok(Some(down_out));
+            }
+        }
+
         let (Some(g_dt), Some(u_dt), Some(d_dt)) = (
             ggml_to_cpu_kernel_dtype(g_raw.ggml_dtype),
             ggml_to_cpu_kernel_dtype(u_raw.ggml_dtype),
@@ -1205,6 +1334,10 @@ impl MoeLayer {
         };
         let is_cuda_prefill_eligible = h.device().is_cuda() && t > 1;
         let single_expert_bytes = ctx.geometry.single_expert_bytes;
+        let mut cpu_exec_count = 0usize;
+        let mut cpu_exec_ms_sum = 0.0f64;
+        let mut gpu_exec_count = 0usize;
+        let mut gpu_exec_ms_sum = 0.0f64;
 
         for (tok, routes) in token_routes.iter().enumerate() {
             let tok_tensor_dev = h_2d.narrow(0, tok, 1)?;
@@ -1273,7 +1406,10 @@ impl MoeLayer {
                     let exp_ms = exp_t0.elapsed().as_secs_f64() * 1000.0;
                     let nested_gguf_ms = (ctx.profile.gguf_load_ms - gguf_before).max(0.0);
                     ctx.profile.moe_cpu_expert_ms += exp_ms;
-                    ctx.profile.moe_cpu_compute_exclusive_ms += (exp_ms - nested_gguf_ms).max(0.0);
+                    let excl_ms = (exp_ms - nested_gguf_ms).max(0.0);
+                    ctx.profile.moe_cpu_compute_exclusive_ms += excl_ms;
+                    cpu_exec_count += 1;
+                    cpu_exec_ms_sum += excl_ms;
                     v
                 } else {
                     let evict_target = recompute_evict_target(single_expert_bytes);
@@ -1347,6 +1483,8 @@ impl MoeLayer {
                     let nested_gguf_ms = (ctx.profile.gguf_load_ms - gguf_before).max(0.0);
                     ctx.profile.moe_gpu_expert_ms += exp_ms;
                     ctx.profile.moe_gpu_compute_exclusive_ms += (exp_ms - nested_gguf_ms).max(0.0);
+                    gpu_exec_count += 1;
+                    gpu_exec_ms_sum += exp_ms;
                     v
                 };
 
@@ -1373,6 +1511,11 @@ impl MoeLayer {
         }
 
         ctx.ext.record_split_step(&decision, ctx.offload_tel, 0, 0);
+        if t == 1 {
+            let cpu_obs = (cpu_exec_count > 0).then(|| cpu_exec_ms_sum / cpu_exec_count as f64);
+            let gpu_obs = (gpu_exec_count > 0).then(|| gpu_exec_ms_sum / gpu_exec_count as f64);
+            ctx.splitter.observe_step_latencies(cpu_obs, gpu_obs);
+        }
 
         let h2d_t0 = std::time::Instant::now();
         let merged_t = Tensor::from_vec(merged, (1, t, hidden), h.device())?;

@@ -14,6 +14,32 @@ pub struct DraftCandidateBatch {
     pub probs: Vec<f32>,
 }
 
+/// Controls which sequence positions a terminal stage projects through `final_norm` + `lm_head`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum LogitsMode {
+    /// Legacy `MAX_LOGIT_ROWS` (`65`) tail-capped projection over the full chunk.
+    #[default]
+    FullChunkCapped,
+    /// Project only the final token `[1, 1, hidden]` prior to `final_norm` and `lm_head`.
+    LastTokenOnly,
+    /// Project the last `k` positions (`1..=65`) for speculative draft verification.
+    TailPositions(u16),
+    /// Skip `final_norm` + `lm_head` entirely (used on `discard_output` prefill chunks)
+    /// and return a zero-byte `[1, 0, 0]` `Fp32` sentinel payload.
+    SkipPrefill,
+}
+
+/// Execution options passed to [`InferenceEngine::forward_activations_with_options`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ForwardExecOptions {
+    /// Optional hot-swappable LoRA/DoRA adapter identifier.
+    pub adapter_id: Option<String>,
+    /// Target inter-stage wire dtype (`None` uses the engine's configured default).
+    pub wire_dtype: Option<crate::WireDType>,
+    /// Controls which sequence positions a terminal stage projects through `lm_head`.
+    pub logits_mode: LogitsMode,
+}
+
 /// Core trait for inference execution (implemented by different backends).
 #[async_trait]
 pub trait InferenceEngine: Send + Sync {
@@ -53,6 +79,34 @@ pub trait InferenceEngine: Send + Sync {
     ) -> Result<TensorPayload> {
         self.forward_activations_with_adapter(activations, sequence_id, adapter_id)
             .await
+    }
+
+    /// Forward activations through assigned layers with explicit execution options.
+    async fn forward_activations_with_options(
+        &mut self,
+        activations: TensorPayload,
+        sequence_id: SessionId,
+        options: ForwardExecOptions,
+    ) -> Result<TensorPayload> {
+        match options.wire_dtype {
+            Some(wire_dtype) => {
+                self.forward_activations_wire(
+                    activations,
+                    sequence_id,
+                    options.adapter_id.as_deref(),
+                    wire_dtype,
+                )
+                .await
+            }
+            None => {
+                self.forward_activations_with_adapter(
+                    activations,
+                    sequence_id,
+                    options.adapter_id.as_deref(),
+                )
+                .await
+            }
+        }
     }
 
     /// True when the engine natively decodes `Fp32`, `Fp16`, `Bf16`, and `Int8PerToken` inputs

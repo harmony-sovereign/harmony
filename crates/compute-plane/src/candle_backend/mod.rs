@@ -39,6 +39,8 @@ mod verify;
 pub(crate) mod weights;
 
 #[cfg(test)]
+mod lm_head_gate_tests;
+#[cfg(test)]
 mod moe_ext_tests;
 #[cfg(test)]
 mod phase_accounting_tests;
@@ -59,9 +61,9 @@ use async_trait::async_trait;
 use candle_core::Device;
 use kv_state::Inner;
 use protocol::{
-    AdapterDescriptor, DataType, EarlyExitDecision, GrammarConstraint, InferenceEngine,
-    KvMemoryStats, KvQuantMode, KvSessionSnapshot, ProtocolError, SessionId, TensorPayload,
-    VerificationResult, WireDType,
+    AdapterDescriptor, DataType, EarlyExitDecision, ForwardExecOptions, GrammarConstraint,
+    InferenceEngine, KvMemoryStats, KvQuantMode, KvSessionSnapshot, ProtocolError, SessionId,
+    TensorPayload, VerificationResult, WireDType,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -461,6 +463,14 @@ impl CandleSliceBackend {
     }
 
     /// Return the most recent step's exclusive [`crate::telemetry::DecodePhaseMetrics`].
+    /// Return `(repack_active_count, repack_skipped_unsupported_dtype)` diagnostics if MoE is active.
+    pub fn repack_diagnostics(&self) -> (u64, u64) {
+        lock(&self.inner).moe_ext.as_ref().map_or(
+            (0, 0),
+            super::candle_backend::moe_ext::MoeCandleExtension::repack_diagnostics,
+        )
+    }
+
     pub fn last_phase_metrics(&self) -> Option<crate::telemetry::DecodePhaseMetrics> {
         lock(&self.inner).last_phase_metrics
     }
@@ -714,6 +724,27 @@ impl InferenceEngine for CandleSliceBackend {
                 &activations,
                 adapter_id.as_deref(),
                 wire_dtype,
+            )
+        })
+        .await
+    }
+
+    async fn forward_activations_with_options(
+        &mut self,
+        activations: TensorPayload,
+        session_id: SessionId,
+        options: ForwardExecOptions,
+    ) -> protocol::Result<TensorPayload> {
+        let inner = self.inner.clone();
+        blocking(move || {
+            let mut guard = lock(&inner);
+            let wire_dtype = options.wire_dtype.unwrap_or(guard.wire_dtype);
+            guard.forward_with_options(
+                session_id.0,
+                &activations,
+                options.adapter_id.as_deref(),
+                wire_dtype,
+                options.logits_mode,
             )
         })
         .await

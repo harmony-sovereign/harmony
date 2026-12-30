@@ -23,6 +23,9 @@ pub struct MoeCandleExtension {
     dual_layout: DualLayoutPolicy,
     activation_map: ExpertActivationMap,
     telemetry: MoeStepTelemetry,
+    repack_active_count: u64,
+    repack_skipped_unsupported_dtype: u64,
+    repack_unsupported_logged: bool,
 }
 
 impl MoeCandleExtension {
@@ -62,6 +65,9 @@ impl MoeCandleExtension {
             dual_layout: DualLayoutPolicy::new(repack_mode, storage_mode, host_ram_cap_bytes),
             activation_map,
             telemetry,
+            repack_active_count: 0,
+            repack_skipped_unsupported_dtype: 0,
+            repack_unsupported_logged: false,
         }))
     }
 
@@ -110,6 +116,37 @@ impl MoeCandleExtension {
     /// Mutably borrow the dual-layout repack policy.
     pub fn dual_layout_mut(&mut self) -> &mut DualLayoutPolicy {
         &mut self.dual_layout
+    }
+
+    /// Borrow the dual-layout repack policy.
+    pub fn dual_layout(&self) -> &DualLayoutPolicy {
+        &self.dual_layout
+    }
+
+    /// Record a successfully repacked CPU expert tensor.
+    pub fn record_repack_active(&mut self) {
+        self.repack_active_count = self.repack_active_count.saturating_add(1);
+    }
+
+    /// Record a skipped repack due to an unsupported quantized dtype, logging once per slice.
+    pub fn record_repack_unsupported_dtype(&mut self, dtype: candle_core::quantized::GgmlDType) {
+        self.repack_skipped_unsupported_dtype =
+            self.repack_skipped_unsupported_dtype.saturating_add(1);
+        if !self.repack_unsupported_logged {
+            self.repack_unsupported_logged = true;
+            tracing::info!(
+                ?dtype,
+                "CPU expert repacking skipped for unsupported quantized dtype; falling back to canonical QMatMul"
+            );
+        }
+    }
+
+    /// Return `(repack_active_count, repack_skipped_unsupported_dtype)` diagnostics.
+    pub fn repack_diagnostics(&self) -> (u64, u64) {
+        (
+            self.repack_active_count,
+            self.repack_skipped_unsupported_dtype,
+        )
     }
 
     /// Mutably borrow the fixed-capacity activation map.
