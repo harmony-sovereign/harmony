@@ -1112,13 +1112,19 @@ impl From<CliArgs> for Config {
                         .and_then(|v| v.trim().parse::<f64>().ok())
                 })
                 .filter(|v| v.is_finite() && *v > 0.0),
-            moe: super::moe_args::resolve_moe_config(
-                a.moe_split_mode,
-                a.moe_cpu_repack,
-                a.moe_expert_replicas,
-                a.moe_activation_decay,
-                a.moe_max_migration_mb,
-            ),
+            moe: {
+                let mut m = super::moe_args::resolve_moe_config(
+                    a.moe_split_mode,
+                    a.moe_cpu_repack,
+                    a.moe_expert_replicas,
+                    a.moe_activation_decay,
+                    a.moe_max_migration_mb,
+                );
+                if a.moe_cpu_cache_mb.is_some() {
+                    m.cpu_cache_mb = a.moe_cpu_cache_mb;
+                }
+                m
+            },
             supervisor_child: a.supervisor_child,
             print_config: a.print_config,
             config_file: a.config.clone().or_else(|| {

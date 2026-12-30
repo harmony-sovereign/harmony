@@ -319,6 +319,12 @@ impl Orchestrator {
                                             .max_migration_bytes()
                                             .unwrap_or(512 * 1024 * 1024),
                                     )
+                                    .with_moe_cpu_cache_bytes(
+                                        super::builders::resolve_moe_cpu_cache_bytes(
+                                            &config_clone,
+                                            pledge_clone.ram_mb,
+                                        ),
+                                    )
                                     .with_early_exit_enabled(early_exit_enabled)
                                     .with_wire_dtype(wire_dtype)
                                     .with_tokenizer(tok_ref.as_ref());
@@ -426,6 +432,12 @@ impl Orchestrator {
                                                 .moe
                                                 .max_migration_bytes()
                                                 .unwrap_or(512 * 1024 * 1024),
+                                        )
+                                        .with_moe_cpu_cache_bytes(
+                                            super::builders::resolve_moe_cpu_cache_bytes(
+                                                &config_clone,
+                                                pledge_clone.ram_mb,
+                                            ),
                                         )
                                         .with_early_exit_enabled(early_exit_enabled)
                                         .with_wire_dtype(wire_dtype)

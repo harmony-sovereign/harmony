@@ -1087,7 +1087,7 @@ impl SwarmClient {
         let pld_throttle = self.cfg.prompt_lookup.enabled.then(|| {
             compute_plane::AutoThrottleController::for_pld(self.cfg.prompt_lookup.min_accept_rate)
         });
-        let pld_verifier = if self.cfg.prompt_lookup.enabled {
+        let pld_verifier = if self.cfg.prompt_lookup.enabled || drafter.is_synthetic_mock() {
             Some(
                 compute_plane::SpeculativeVerifier::new(
                     compute_plane::SamplingParams {
@@ -1299,25 +1299,25 @@ impl SwarmClient {
                 let probs = vec![1.0_f32; pld_draft.len()];
                 (pld_draft, probs, true)
             }
+        } else if drafter.is_synthetic_mock() && token_input {
+            // Synthetic mock drafters cannot predict real-model tokens; skip drafting
+            // and sample 1 token directly from terminal logits (avoids 2-token decode steps).
+            (Vec::new(), Vec::new(), false)
         } else {
-            let gamma_override = if drafter.is_synthetic_mock() && token_input {
-                Some(1)
-            } else {
-                (self.cfg.adaptive_draft && self.cfg.draft_k > 1).then(|| {
-                    let rtt = self.path_rtt_ms(&st.route);
-                    if self.cfg.specu_progressive {
-                        st.speculation_policy
-                            .recommend_lookahead(SpeculationContext {
-                                round_index: st.round_index,
-                                ewma_rtt_ms: rtt,
-                                rolling_acceptance: st.speculation_policy.rolling_acceptance(),
-                                max_gamma: self.cfg.specu_max_lookahead,
-                            })
-                    } else {
-                        st.draft_ctrl.recommend_gamma(rtt)
-                    }
-                })
-            };
+            let gamma_override = (self.cfg.adaptive_draft && self.cfg.draft_k > 1).then(|| {
+                let rtt = self.path_rtt_ms(&st.route);
+                if self.cfg.specu_progressive {
+                    st.speculation_policy
+                        .recommend_lookahead(SpeculationContext {
+                            round_index: st.round_index,
+                            ewma_rtt_ms: rtt,
+                            rolling_acceptance: st.speculation_policy.rolling_acceptance(),
+                            max_gamma: self.cfg.specu_max_lookahead,
+                        })
+                } else {
+                    st.draft_ctrl.recommend_gamma(rtt)
+                }
+            });
             let draft_batch = self
                 .next_draft_batch(drafter, &mut st.coordinator, &st.context, gamma_override)
                 .await

@@ -372,6 +372,28 @@ pub(super) fn model_load_security(config: &Config) -> ModelLoadSecurity {
     }
 }
 
+pub(super) fn resolve_moe_cpu_cache_bytes(config: &Config, pledge_ram_mb: u32) -> u64 {
+    if let Some(mb) = config.moe.cpu_cache_mb {
+        return mb.saturating_mul(1024 * 1024);
+    }
+    let sys = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::nothing().with_memory(sysinfo::MemoryRefreshKind::everything()),
+    );
+    let avail_bytes = sys.available_memory();
+    let base_bytes = if avail_bytes > 0 {
+        avail_bytes
+    } else {
+        u64::from(pledge_ram_mb).saturating_mul(1024 * 1024)
+    };
+    let eight_gib = 8u64 * 1024 * 1024 * 1024;
+    let one_gib = 1024u64 * 1024 * 1024;
+    if base_bytes >= one_gib {
+        (base_bytes / 3).clamp(256 * 1024 * 1024, eight_gib)
+    } else {
+        base_bytes / 4
+    }
+}
+
 pub(super) async fn build_engine(
     config: &Config,
     pledge: &ResourcePledge,
@@ -431,6 +453,10 @@ pub(super) async fn build_engine(
                             .max_migration_bytes()
                             .unwrap_or(512 * 1024 * 1024),
                     )
+                    .with_moe_cpu_cache_bytes(resolve_moe_cpu_cache_bytes(
+                        &config_clone,
+                        pledge_clone.ram_mb,
+                    ))
                     .with_tokenizer(tok_ref.as_ref());
                 if let Some(max_staging_mb) = config_clone.offload_max_staging_mb {
                     b = b.with_offload_max_staging_mb(max_staging_mb);

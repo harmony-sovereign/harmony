@@ -24,6 +24,8 @@ pub struct MoeCliConfig {
     pub activation_decay: f64,
     /// Maximum expert migration budget per window in MiB (`>= 1`).
     pub max_migration_mb: u64,
+    /// Optional host-RAM budget in MiB for the CPU MoE expert LRU cache (`None` = auto-budget from available RAM).
+    pub cpu_cache_mb: Option<u64>,
 }
 
 impl Default for MoeCliConfig {
@@ -34,6 +36,7 @@ impl Default for MoeCliConfig {
             expert_replicas: DEFAULT_MOE_EXPERT_REPLICAS,
             activation_decay: DEFAULT_ACTIVATION_DECAY,
             max_migration_mb: DEFAULT_MOE_MAX_MIGRATION_MB,
+            cpu_cache_mb: None,
         }
     }
 }
@@ -151,6 +154,7 @@ pub fn resolve_moe_config(
         expert_replicas,
         activation_decay,
         max_migration_mb,
+        cpu_cache_mb: resolve_env("HARMONY_MOE_CPU_CACHE_MB", parse_moe_max_migration_mb),
     }
 }
 

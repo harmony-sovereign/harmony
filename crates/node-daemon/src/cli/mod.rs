@@ -1002,6 +1002,10 @@ pub struct CliArgs {
     #[arg(long, value_parser = moe_args::parse_moe_max_migration_mb, value_name = "MB", global = true)]
     pub moe_max_migration_mb: Option<u64>,
 
+    /// Host-RAM budget in MiB for the CPU MoE expert LRU cache (default: auto-sized from available host RAM; also `HARMONY_MOE_CPU_CACHE_MB`).
+    #[arg(long, value_parser = moe_args::parse_moe_max_migration_mb, value_name = "MB", global = true)]
+    pub moe_cpu_cache_mb: Option<u64>,
+
     /// Internal guard flag set by the multi-GPU supervisor when spawning per-GPU child workers.
     #[arg(long, hide = true, action = ArgAction::SetTrue, global = true)]
     pub supervisor_child: bool,

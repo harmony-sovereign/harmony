@@ -483,6 +483,12 @@ impl CandleSliceBackend {
         self
     }
 
+    /// Configure the host-RAM budget in bytes for the CPU MoE expert LRU cache across owned layers.
+    pub fn with_moe_cpu_cache_bytes(self, max_bytes: u64) -> Self {
+        lock(&self.inner).moe_cpu_cache_bytes = Some(max_bytes);
+        self
+    }
+
     /// Configure the MoE activation map EWMA decay factor (`(0.0, 1.0]`).
     pub fn with_moe_activation_decay(self, decay: f64) -> Self {
         if decay.is_finite() && decay > 0.0 && decay <= 1.0 {

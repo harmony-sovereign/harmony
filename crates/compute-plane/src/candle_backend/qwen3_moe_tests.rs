@@ -513,16 +513,17 @@ fn moe_expert_cache_respects_linear_device_and_reloads_on_mismatch() {
         cfg: cfg.clone(),
         seed: 55,
     };
-    let router = Tensor::zeros(
-        (cfg.num_experts as usize, cfg.hidden_size),
+    let router_t = Tensor::zeros(
+        (cfg.hidden_size, cfg.num_experts as usize),
         candle_core::DType::F32,
         &Device::Cpu,
     )
     .unwrap();
     let moe = MoeLayer {
         layer_idx: 0,
-        router,
+        router_t,
         router_bias: None,
+        gpu_expert_cache: Arc::new(Mutex::new(std::collections::HashMap::new())),
         expert_cache: Arc::new(Mutex::new(super::model::ExpertLruCache::with_capacity(
             super::model::DEFAULT_EXPERT_CACHE_CAP,
         ))),
@@ -570,6 +571,45 @@ fn moe_expert_cache_respects_linear_device_and_reloads_on_mismatch() {
             .as_ref()
             .is_some_and(|d| d.same_device(&Device::Cpu)),
         "cached linear_device must be updated to Cpu"
+    );
+}
+
+#[tokio::test]
+async fn moe_cpu_cache_budget_scales_above_16_and_eliminates_evictions() {
+    let mut cfg = tiny_qwen3_moe_cfg(2);
+    cfg.num_experts = 32;
+    cfg.num_experts_per_tok = 4;
+
+    let mut backend = CandleSliceBackend::from_tiny_config(cfg.clone(), 77)
+        .unwrap()
+        .with_moe_split_mode(MoeSplitMode::RoleAware)
+        .with_moe_cpu_repack(CpuRepackMode::Off)
+        .with_moe_cpu_cache_bytes(256 * 1024 * 1024)
+        .with_usable_vram_bytes(0);
+    backend.load_layer_slice(0, 2).await.unwrap();
+
+    let prefill: Vec<u32> = (0..12).map(|i| i % cfg.vocab_size as u32).collect();
+    let _ = backend
+        .forward_activations(TensorPayload::from_token_ids(&prefill), SessionId(21))
+        .await
+        .unwrap();
+    for step in 0..8u32 {
+        let tok = (step + 1) % cfg.vocab_size as u32;
+        let _ = backend
+            .forward_activations(
+                TensorPayload::from_token_ids(&[tok]).with_sequence_offset(12 + step),
+                SessionId(21),
+            )
+            .await
+            .unwrap();
+    }
+
+    let (hits, misses, evictions) = backend.expert_cache_stats();
+    assert!(hits > 0, "expected CPU expert cache hits, got {hits}");
+    assert!(misses > 0, "expected CPU expert cache misses, got {misses}");
+    assert_eq!(
+        evictions, 0,
+        "expected 0 evictions with 256 MiB CPU cache budget, got {evictions}"
     );
 }
 

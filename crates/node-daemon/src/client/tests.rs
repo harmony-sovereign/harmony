@@ -129,6 +129,8 @@ async fn kv_compass_optimize_target_prefers_cached_stage_zero_replica() {
     let net = ControlPlaneNetwork::start(cfg, Arc::new(DummyHandler))
         .await
         .unwrap();
+    net.registry()
+        .configure_coordinator(None, 5000, false, true);
 
     let prompt: Vec<u32> = (1..=260).collect();
     let hashes = compute_kv_block_chain_hashes(0xABCD, 16, &prompt[..256]);
@@ -311,7 +313,9 @@ async fn test_synthetic_mock_drafter_never_proposes_multi_token_drafts_against_c
         .generate_pipeline(&route, SessionId(909), &[1, 2, 3, 4], 4, &drafter)
         .await
         .unwrap();
-    assert_eq!(report.drafted, report.rounds);
+    // Synthetic mock drafters skip drafting (`draft = []`) on token_input pipelines so
+    // decode runs `tokens=1` per step without a guaranteed-rejected fake draft token.
+    assert_eq!(report.drafted, 0);
     assert_eq!(report.tokens.len(), 4);
 
     client_node.shutdown().await;

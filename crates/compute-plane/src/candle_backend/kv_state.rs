@@ -161,6 +161,7 @@ pub(super) struct Inner {
     pub(super) moe_expert_replicas: u16,
     pub(super) moe_activation_decay: f64,
     pub(super) moe_max_migration_bytes: u64,
+    pub(super) moe_cpu_cache_bytes: Option<u64>,
     pub(super) moe_ext: Option<super::moe_ext::MoeCandleExtension>,
     pub(super) moe_plan: Option<crate::moe::RoleAwareMoePlan>,
     pub(super) moe_splitter: Option<crate::moe::RooflineExpertSplitter>,
@@ -236,6 +237,7 @@ impl Inner {
             moe_expert_replicas: 2,
             moe_activation_decay: crate::moe::DEFAULT_ACTIVATION_DECAY,
             moe_max_migration_bytes: 512 * 1024 * 1024,
+            moe_cpu_cache_bytes: None,
             moe_ext: None,
             moe_plan: None,
             moe_splitter: None,
@@ -559,6 +561,41 @@ impl Inner {
                 (end, None, None, Vec::new(), estimated_slice_mb)
             };
 
+        let cpu_expert_cache_cap = if has_moe_layer {
+            let env_budget_bytes = std::env::var("HARMONY_MOE_CPU_CACHE_MB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&mb| mb > 0)
+                .map(|mb| mb.saturating_mul(1024 * 1024));
+            let total_budget_bytes = env_budget_bytes
+                .or(self.moe_cpu_cache_bytes)
+                .unwrap_or(self.max_ram_offload_bytes);
+            if total_budget_bytes > 0 {
+                let owned_moe_layers = (range.start..range.end)
+                    .filter(|&l| self.cfg.is_moe_layer(l as usize))
+                    .count()
+                    .max(1) as u64;
+                let per_layer_budget = total_budget_bytes / owned_moe_layers;
+                let avg_single_expert_bytes = profile
+                    .moe_layers
+                    .iter()
+                    .filter(|g| g.layer_idx >= range.start && g.layer_idx < range.end)
+                    .map(|g| g.single_expert_bytes)
+                    .filter(|&b| b > 0)
+                    .max()
+                    .unwrap_or(1);
+                let max_experts =
+                    usize::from(self.cfg.num_experts).max(super::model::DEFAULT_EXPERT_CACHE_CAP);
+                usize::try_from(per_layer_budget / avg_single_expert_bytes)
+                    .unwrap_or(max_experts)
+                    .clamp(super::model::DEFAULT_EXPERT_CACHE_CAP, max_experts)
+            } else {
+                super::model::DEFAULT_EXPERT_CACHE_CAP
+            }
+        } else {
+            super::model::DEFAULT_EXPERT_CACHE_CAP
+        };
+
         self.device = select_device(self.device_preference, device_req_mb);
         let slice = Slice::load_with_gpu_cutoff(
             &self.cfg,
@@ -568,6 +605,7 @@ impl Inner {
             &self.device,
             &mut loaded,
             self.early_exit_enabled,
+            cpu_expert_cache_cap,
         )?;
         self.exit_head_probed = slice.head.is_some() || self.early_exit_enabled;
         self.slice = Some(slice);
@@ -585,12 +623,13 @@ impl Inner {
         let cpu_rope = if !ram_staged_indices.is_empty() {
             let mut tmp_loaded = Vec::new();
             for &l_idx in &ram_staged_indices {
-                let cpu_layer = Slice::load_single_layer(
+                let cpu_layer = Slice::load_single_layer_with_cpu_cap(
                     &self.cfg,
                     self.source.as_ref(),
                     l_idx as usize,
                     &Device::Cpu,
                     &mut tmp_loaded,
+                    cpu_expert_cache_cap,
                 )?;
                 cpu_ram_layers.insert(l_idx, cpu_layer);
             }
