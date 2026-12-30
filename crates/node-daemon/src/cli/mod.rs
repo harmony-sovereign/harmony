@@ -6,6 +6,7 @@ pub mod launch;
 mod launch_anim;
 pub mod moe_args;
 pub mod print_config;
+pub mod runtime_schema;
 pub mod swarm_config;
 pub mod wizard;
 pub mod worker_toml;
@@ -1005,6 +1006,26 @@ pub struct CliArgs {
     /// Host-RAM budget in MiB for the CPU MoE expert LRU cache (default: auto-sized from available host RAM; also `HARMONY_MOE_CPU_CACHE_MB`).
     #[arg(long, value_parser = moe_args::parse_moe_max_migration_mb, value_name = "MB", global = true)]
     pub moe_cpu_cache_mb: Option<u64>,
+
+    /// MoE VRAM expert caching policy: `adaptive` (default) or `legacy` (also `HARMONY_MOE_VRAM_POLICY`).
+    #[arg(long, value_parser = runtime_schema::parse_moe_vram_policy, value_name = "POLICY", global = true)]
+    pub moe_vram_policy: Option<compute_plane::moe::placement_policy::MoeVramPolicyKind>,
+
+    /// Explicit prefill chunk size in tokens (`>= 1`, default: auto; also `HARMONY_PREFILL_CHUNK_SIZE`).
+    #[arg(long, value_parser = runtime_schema::parse_prefill_chunk_size, value_name = "TOKENS", global = true)]
+    pub prefill_chunk_size: Option<usize>,
+
+    /// Opt-in GPU keepalive pulse mode: `off` (default), `auto`, or `on` (also `HARMONY_GPU_KEEPALIVE`).
+    #[arg(long, value_parser = runtime_schema::parse_gpu_keepalive, value_name = "MODE", global = true)]
+    pub gpu_keepalive: Option<crate::gpu_power::GpuKeepaliveMode>,
+
+    /// Enable or disable bounded startup hardware micro-calibration (`true`/`false`, default: `true`; also `HARMONY_CALIBRATE_STARTUP`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", value_parser = runtime_schema::parse_bool_flag, value_name = "BOOL", global = true)]
+    pub calibrate_startup: Option<bool>,
+
+    /// Override OS mmap page-cache reserve in MiB when `no_mmap` is false (default: auto; also `HARMONY_RAM_PAGE_CACHE_RESERVE_MB`).
+    #[arg(long, value_name = "MB", global = true)]
+    pub ram_page_cache_reserve_mb: Option<u64>,
 
     /// Internal guard flag set by the multi-GPU supervisor when spawning per-GPU child workers.
     #[arg(long, hide = true, action = ArgAction::SetTrue, global = true)]

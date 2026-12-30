@@ -116,7 +116,12 @@ harmony --hf-model Qwen/Qwen2.5-7B-Instruct --listen-addr 0.0.0.0:7777 --layers 
 | `--gpu-index <INDICES>` | `HARMONY_GPU_INDEX` | All detected GPUs | Comma-separated PCI-ordered CUDA GPU indices to target (e.g. `0` or `1`). |
 | `--offload-mode <MODE>` | `HARMONY_OFFLOAD_MODE` | `auto` | Phase-aware offload execution mode: `auto`, `always-cpu-ram`, or `always-gpu-prefetch`. |
 | `--moe-split-mode <MODE>` | `HARMONY_MOE_SPLIT_MODE` | `auto` | MoE tensor partitioning policy: `auto`, `layer`, or `role-aware`. |
-| `--moe-cpu-repack <MODE>` | `HARMONY_MOE_CPU_REPACK` | `auto` | MoE CPU cache-line repacking policy: `auto`, `off`, or `force`. |
+| `--moe-cpu-repack <MODE>` | `HARMONY_MOE_CPU_REPACK` | `auto` | MoE CPU cache-line repacking policy: `auto`, `on`, `off`, or `force`. |
+| `--moe-vram-policy <POLICY>` | `HARMONY_MOE_VRAM_POLICY` | `adaptive` | MoE GPU expert cache placement policy: `adaptive` (VRAM-first LRU/EWMA promotion) or `legacy` (static `0..K` cutoff). |
+| `--prefill-chunk-size <TOKENS>` | `HARMONY_PREFILL_CHUNK_SIZE` | Auto (VRAM-guarded) | Explicit prefill chunk size in tokens (`>= 1`). |
+| `--gpu-keepalive <MODE>` | `HARMONY_GPU_KEEPALIVE` | `off` | Unprivileged 1×1 CUDA keepalive pulse during CPU/network idle gaps: `off`, `auto`, or `on`. |
+| `--calibrate-startup <BOOL>` | `HARMONY_CALIBRATE_STARTUP` | `true` | Runs a bounded (`<= 150 ms`) startup hardware micro-calibration cached per device fingerprint. |
+| `--ram-page-cache-reserve-mb <MB>` | `HARMONY_RAM_PAGE_CACHE_RESERVE_MB` | Auto (`mmap` reserve) | Explicit OS page-cache RAM reserve in MiB for `mmap` GGUF shards (`0` when `no_mmap` is set). |
 | `--moe-expert-replicas <N>` | `HARMONY_MOE_EXPERT_REPLICAS` | `2` | Maximum hot-expert replica slots per layer (`1..=16`). |
 | `--layer-mem-mb <MB>` | — | `512` | Estimated memory per layer in MB for slice sizing when `--total-layers` is used without measured weights. |
 | `--max-slice-layers <N>` | — | `8` | Upper bound on layers assigned to one slice request. |
@@ -342,6 +347,60 @@ curl -kfsS -H "Authorization: Bearer <API_KEY>" -H "Content-Type: application/js
 > **Known Limitations:** On hosts with multiple GPUs, automatic VRAM pledging currently sums free VRAM across detected GPUs even when targeting a single `--gpu-index`; tune balance with manual `--layers` ranges or `--contribute-vram-gb` if needed. Peers that initially join as `Standby` under `--rebalance-on-join=false` may need a restart to pick up a later `plan_epoch` assignment after a coordinator replan.
 
 When scaling the Kubernetes cluster to zero while idle:
+
+
+---
+
+## 5. Dual-GPU MoE & Prefill OOM Operations Runbook
+
+### Windows Power Management (`P5`/`P8` Downclock Prevention)
+
+When a co-located Windows CUDA worker stalls in CPU-bound MoE fallback or inter-stage network waits, Windows WDDM may drop the GPU into `P5`/`P8` (`405 MHz` memory clock, ~10× slower `lm_head` and attention):
+
+1. Open **NVIDIA Control Panel → Manage 3D settings → Program Settings**.
+2. Add `harmony.exe` and set **Power management mode → Prefer maximum performance**.
+3. If `PowerStateMonitor` still logs `IdleDownclock` at cool temperatures (`< 78°C`), optionally enable `--gpu-keepalive auto` (keeps unprivileged 1×1 CUDA pulses active only during non-thermal downclocking).
+
+### Live GPU P-State & Thermal Telemetry (`nvidia-smi`)
+
+```bash
+nvidia-smi --query-gpu=index,pci.bus_id,name,pstate,clocks.current.graphics,clocks.current.memory,temperature.gpu,memory.used,memory.free --format=csv,noheader,nounits
+```
+
+- **Healthy load:** `pstate = P0` or `P2`, `temperature.gpu < 78`.
+- **Thermal throttle:** `temperature.gpu >= 82` or `hw_thermal_slowdown` active — improve airflow/fan curve; do **not** force `--gpu-keepalive on`.
+
+### Sizing `--vram-budget-mb` on Desktop GPU 0
+
+When GPU 0 drives a desktop display (WDDM / compositor), size `--vram-budget-mb` below physical free VRAM to leave headroom for desktop allocations, KV cache, and workspace:
+
+```powershell
+# Example: 6 GiB GTX 1660 with ~5024 MiB free -> clamp to 4400 MiB (auto-clamped if higher)
+.\harmony.exe --gpu-index 0 --vram-budget-mb 4400 --moe-vram-policy adaptive contribute ...
+```
+
+### A/B Benchmarking `--moe-cpu-repack` & `--moe-vram-policy`
+
+Compare repacked parallel/SIMD CPU fallback (`on`) against unrepacked Candle `QMatMul` (`off`), or adaptive VRAM promotion (`adaptive`) against the static `0..K` baseline (`legacy`):
+
+```bash
+# Baseline vs. tuned A/B
+harmony --candle-model ./models/qwen3-30b-a3b-q4_k_m.gguf --moe-cpu-repack off --moe-vram-policy legacy bench
+harmony --candle-model ./models/qwen3-30b-a3b-q4_k_m.gguf --moe-cpu-repack on  --moe-vram-policy adaptive bench
+```
+
+### Authenticated HTTP Gateway Verification (`KEY` Guard)
+
+Always verify `KEY` is non-empty before issuing authenticated gateway checks:
+
+```bash
+test -n "${KEY:-}" || { echo "ERROR: KEY is unset or empty" >&2; exit 1; }
+curl -fsS http://127.0.0.1:8787/readyz
+curl -fsS -H "Authorization: Bearer ${KEY}" http://127.0.0.1:8787/v1/swarm/status
+curl -fsS -H "Authorization: Bearer ${KEY}" -H "Content-Type: application/json" \
+  http://127.0.0.1:8787/v1/chat/completions \
+  -d '{"model":"swarm-auto","max_tokens":32,"messages":[{"role":"user","content":"ping"}]}'
+```
 
 ```bash
 kubectl scale deploy/harmony-gateway --replicas=0

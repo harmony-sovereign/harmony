@@ -28,6 +28,12 @@ const ALLOWED_KEYS: &[&str] = &[
     "moe_split_mode",
     "moe_cpu_repack",
     "moe_expert_replicas",
+    "moe_vram_policy",
+    "vram_budget_mb",
+    "prefill_chunk_size",
+    "gpu_keepalive",
+    "calibrate_startup",
+    "ram_page_cache_reserve_mb",
     "no_lan_discovery",
     "no_mmap",
     "require_model_checksums",
@@ -289,6 +295,51 @@ pub fn apply_worker_toml_table(
                 .context("moe_expert_replicas exceeds u16")?;
         }
     }
+    if let Some(v) = table.get("moe_vram_policy") {
+        if args.moe_vram_policy.is_none() && !env_set("HARMONY_MOE_VRAM_POLICY") {
+            cfg.moe_vram_policy =
+                super::runtime_schema::parse_moe_vram_policy(&as_str(v, "moe_vram_policy")?)
+                    .map_err(|e| {
+                        anyhow::anyhow!("invalid 'moe_vram_policy' in worker.toml: {e}")
+                    })?;
+        }
+    }
+    if let Some(v) = table.get("vram_budget_mb") {
+        if args.vram_budget_mb.is_none() && !env_set("HARMONY_VRAM_BUDGET_MB") {
+            cfg.vram_budget_mb = Some(
+                u32::try_from(as_u64(v, "vram_budget_mb")?)
+                    .context("vram_budget_mb in worker.toml exceeds u32")?,
+            );
+        }
+    }
+    if let Some(v) = table.get("prefill_chunk_size") {
+        if args.prefill_chunk_size.is_none() && !env_set("HARMONY_PREFILL_CHUNK_SIZE") {
+            let chunk = usize::try_from(as_u64(v, "prefill_chunk_size")?)
+                .context("prefill_chunk_size in worker.toml exceeds usize")?;
+            if chunk == 0 {
+                bail!("invalid 'prefill_chunk_size' in worker.toml: must be >= 1");
+            }
+            cfg.prefill_chunk_size = Some(chunk);
+        }
+    }
+    if let Some(v) = table.get("gpu_keepalive") {
+        if args.gpu_keepalive.is_none() && !env_set("HARMONY_GPU_KEEPALIVE") {
+            cfg.gpu_keepalive =
+                super::runtime_schema::parse_gpu_keepalive(&as_str(v, "gpu_keepalive")?)
+                    .map_err(|e| anyhow::anyhow!("invalid 'gpu_keepalive' in worker.toml: {e}"))?;
+        }
+    }
+    if let Some(v) = table.get("calibrate_startup") {
+        if args.calibrate_startup.is_none() && !env_set("HARMONY_CALIBRATE_STARTUP") {
+            cfg.calibrate_startup = as_bool(v, "calibrate_startup")?;
+        }
+    }
+    if let Some(v) = table.get("ram_page_cache_reserve_mb") {
+        if args.ram_page_cache_reserve_mb.is_none() && !env_set("HARMONY_RAM_PAGE_CACHE_RESERVE_MB")
+        {
+            cfg.ram_page_cache_reserve_mb = Some(as_u64(v, "ram_page_cache_reserve_mb")?);
+        }
+    }
     if let Some(v) = table.get("no_lan_discovery") {
         if !args.no_lan_discovery && !args.lan_discovery && !env_set("HARMONY_NO_LAN_DISCOVERY") {
             cfg.lan_discovery = !as_bool(v, "no_lan_discovery")?;
@@ -381,13 +432,17 @@ pub fn apply_worker_toml_table(
 }
 
 /// Load `path` and apply it into `cfg` respecting `CLI > env > worker.toml > defaults`.
-pub fn load_worker_toml_into_config(cfg: &mut Config, args: &CliArgs, path: &Path) -> Result<()> {
+pub fn load_worker_toml_into_config(
+    cfg: &mut Config,
+    args: &CliArgs,
+    path: &Path,
+) -> Result<toml::map::Map<String, toml::Value>> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("reading config file {}", path.display()))?;
     let table = parse_worker_toml(&raw, path)?;
     apply_worker_toml_table(cfg, args, &table)?;
     cfg.config_file = Some(path.to_path_buf());
-    Ok(())
+    Ok(table)
 }
 
 #[cfg(test)]

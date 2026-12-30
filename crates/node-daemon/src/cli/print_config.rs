@@ -176,6 +176,20 @@ pub fn format_effective_config(config: &Config) -> String {
     );
     let _ = writeln!(
         out,
+        "  vram_budget_mb:        {}",
+        config
+            .vram_budget_mb
+            .map_or_else(|| "auto".to_string(), |v| format!("{v} MB"))
+    );
+    let _ = writeln!(
+        out,
+        "  ram_page_cache_reserve_mb: {}",
+        config
+            .ram_page_cache_reserve_mb
+            .map_or_else(|| "auto".to_string(), |v| format!("{v} MB"))
+    );
+    let _ = writeln!(
+        out,
         "  wire_quant:            {}",
         config.wire_quant_mode.as_str()
     );
@@ -183,11 +197,21 @@ pub fn format_effective_config(config: &Config) -> String {
     let _ = writeln!(out, "  offload_mode:          {:?}", config.offload_mode);
     let _ = writeln!(out, "  moe_split_mode:        {:?}", config.moe.split_mode);
     let _ = writeln!(out, "  moe_cpu_repack:        {:?}", config.moe.cpu_repack);
+    let _ = writeln!(out, "  moe_vram_policy:       {}", config.moe_vram_policy);
     let _ = writeln!(
         out,
         "  moe_expert_replicas:   {}",
         config.moe.expert_replicas
     );
+    let _ = writeln!(
+        out,
+        "  prefill_chunk_size:    {}",
+        config
+            .prefill_chunk_size
+            .map_or_else(|| "auto".to_string(), |v| v.to_string())
+    );
+    let _ = writeln!(out, "  gpu_keepalive:         {}", config.gpu_keepalive);
+    let _ = writeln!(out, "  calibrate_startup:     {}", config.calibrate_startup);
     let _ = writeln!(out, "  no_lan_discovery:      {}", !config.lan_discovery);
     let _ = writeln!(out, "  no_mmap:               {}", config.no_mmap);
     let _ = writeln!(

@@ -90,3 +90,42 @@ fn pinned_hf_revision_requires_40_lowercase_hex_chars() {
     )));
     assert!(!is_pinned_hf_revision(None));
 }
+
+#[test]
+fn print_config_includes_runtime_tuning_fields_and_redacts_secrets() {
+    let args = CliArgs::try_parse_from([
+        "harmony",
+        "--api-key",
+        "supersecretapikey9876",
+        "--vram-budget-mb",
+        "4674",
+        "--moe-cpu-repack",
+        "on",
+        "--moe-vram-policy",
+        "legacy",
+        "--prefill-chunk-size",
+        "64",
+        "--gpu-keepalive",
+        "auto",
+        "--calibrate-startup",
+        "false",
+        "--ram-page-cache-reserve-mb",
+        "3072",
+        "--print-config",
+        "contribute",
+    ])
+    .expect("parse cli args");
+
+    let cfg = Config::from_cli_with_worker_toml(args).expect("resolve config");
+    let out = format_effective_config(&cfg);
+
+    assert!(!out.contains("supersecretapikey9876"));
+    assert!(out.contains("api_key:               ••••••••9876"));
+    assert!(out.contains("vram_budget_mb:        4674 MB"));
+    assert!(out.contains("ram_page_cache_reserve_mb: 3072 MB"));
+    assert!(out.contains("moe_cpu_repack:        Force"));
+    assert!(out.contains("moe_vram_policy:       legacy"));
+    assert!(out.contains("prefill_chunk_size:    64"));
+    assert!(out.contains("gpu_keepalive:         auto"));
+    assert!(out.contains("calibrate_startup:     false"));
+}

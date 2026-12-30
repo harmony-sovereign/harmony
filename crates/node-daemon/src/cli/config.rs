@@ -198,6 +198,16 @@ pub struct Config {
     pub pcie_h2d_gbps: Option<f64>,
     /// Validated Hybrid MoE engine configuration (`--moe-*` / `HARMONY_MOE_*`).
     pub moe: super::moe_args::MoeCliConfig,
+    /// MoE VRAM expert caching policy (`--moe-vram-policy`).
+    pub moe_vram_policy: compute_plane::moe::placement_policy::MoeVramPolicyKind,
+    /// Explicit prefill chunk size in tokens (`--prefill-chunk-size`; `None` = auto).
+    pub prefill_chunk_size: Option<usize>,
+    /// Opt-in GPU keepalive mode (`--gpu-keepalive`).
+    pub gpu_keepalive: crate::gpu_power::GpuKeepaliveMode,
+    /// Whether bounded startup hardware micro-calibration is enabled (`--calibrate-startup`).
+    pub calibrate_startup: bool,
+    /// Optional OS mmap page-cache reserve override in MiB (`--ram-page-cache-reserve-mb`).
+    pub ram_page_cache_reserve_mb: Option<u64>,
     /// Internal flag preventing recursive supervision in child worker processes (`--supervisor-child`).
     pub supervisor_child: bool,
     /// Dry-run flag: print redacted effective config and exit 0.
@@ -436,6 +446,11 @@ impl Default for Config {
             offload_max_staging_mb: None,
             pcie_h2d_gbps: None,
             moe: super::moe_args::MoeCliConfig::default(),
+            moe_vram_policy: compute_plane::moe::placement_policy::MoeVramPolicyKind::Adaptive,
+            prefill_chunk_size: None,
+            gpu_keepalive: crate::gpu_power::GpuKeepaliveMode::Off,
+            calibrate_startup: true,
+            ram_page_cache_reserve_mb: None,
             supervisor_child: false,
             print_config: false,
             config_file: None,
@@ -1125,6 +1140,36 @@ impl From<CliArgs> for Config {
                 }
                 m
             },
+            moe_vram_policy: a
+                .moe_vram_policy
+                .or_else(|| {
+                    std::env::var("HARMONY_MOE_VRAM_POLICY")
+                        .ok()
+                        .and_then(|s| super::runtime_schema::parse_moe_vram_policy(&s).ok())
+                })
+                .unwrap_or_default(),
+            prefill_chunk_size: a.prefill_chunk_size.or_else(|| {
+                std::env::var("HARMONY_PREFILL_CHUNK_SIZE")
+                    .ok()
+                    .and_then(|s| super::runtime_schema::parse_prefill_chunk_size(&s).ok())
+            }),
+            gpu_keepalive: a
+                .gpu_keepalive
+                .or_else(|| {
+                    std::env::var("HARMONY_GPU_KEEPALIVE")
+                        .ok()
+                        .and_then(|s| super::runtime_schema::parse_gpu_keepalive(&s).ok())
+                })
+                .unwrap_or_default(),
+            calibrate_startup: a
+                .calibrate_startup
+                .or_else(|| env_optional_bool("HARMONY_CALIBRATE_STARTUP"))
+                .unwrap_or(true),
+            ram_page_cache_reserve_mb: a.ram_page_cache_reserve_mb.or_else(|| {
+                std::env::var("HARMONY_RAM_PAGE_CACHE_RESERVE_MB")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+            }),
             supervisor_child: a.supervisor_child,
             print_config: a.print_config,
             config_file: a.config.clone().or_else(|| {
@@ -1189,9 +1234,40 @@ impl Config {
     /// (`worker.toml`) when set while preserving `CLI > env > worker.toml > defaults`.
     pub fn from_cli_with_worker_toml(args: CliArgs) -> anyhow::Result<Self> {
         let mut cfg = Config::from(args.clone());
-        if let Some(path) = cfg.config_file.clone() {
-            super::worker_toml::load_worker_toml_into_config(&mut cfg, &args, &path)?;
-        }
+        let toml_table = if let Some(path) = cfg.config_file.clone() {
+            Some(super::worker_toml::load_worker_toml_into_config(
+                &mut cfg, &args, &path,
+            )?)
+        } else {
+            None
+        };
+        let overrides = super::runtime_schema::RuntimeTuningOverrides {
+            vram_budget_mb: args.vram_budget_mb,
+            moe_cpu_repack: args.moe_cpu_repack,
+            moe_vram_policy: args.moe_vram_policy,
+            prefill_chunk_size: args.prefill_chunk_size,
+            gpu_keepalive: args.gpu_keepalive,
+            calibrate_startup: args.calibrate_startup,
+            ram_page_cache_reserve_mb: args.ram_page_cache_reserve_mb,
+        };
+        let ctx = super::runtime_schema::ValidationContext {
+            vram_headroom_mb: cfg.vram_headroom_mb,
+            contribute_ram_gb: cfg.contribute_ram_gb,
+            no_mmap: cfg.no_mmap,
+        };
+        let (resolved, _) = super::runtime_schema::RuntimeTuningSchema::resolve(
+            &overrides,
+            &super::runtime_schema::ProcessEnvLookup,
+            toml_table.as_ref(),
+            &ctx,
+        )?;
+        cfg.vram_budget_mb = resolved.vram_budget_mb;
+        cfg.moe.cpu_repack = resolved.moe_cpu_repack;
+        cfg.moe_vram_policy = resolved.moe_vram_policy;
+        cfg.prefill_chunk_size = resolved.prefill_chunk_size;
+        cfg.gpu_keepalive = resolved.gpu_keepalive;
+        cfg.calibrate_startup = resolved.calibrate_startup;
+        cfg.ram_page_cache_reserve_mb = resolved.ram_page_cache_reserve_mb;
         Ok(cfg)
     }
 }

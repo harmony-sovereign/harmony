@@ -148,3 +148,159 @@ fn worker_toml_planner_objective_precedence() {
         protocol::AllocationObjective::Latency
     );
 }
+
+#[test]
+fn worker_toml_runtime_tuning_precedence_and_validation() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let path = write_temp_toml(
+        "runtime_tuning.toml",
+        r#"
+vram_budget_mb = 4096
+moe_cpu_repack = "off"
+moe_vram_policy = "legacy"
+prefill_chunk_size = 32
+gpu_keepalive = "auto"
+calibrate_startup = false
+ram_page_cache_reserve_mb = 2048
+"#,
+    );
+
+    for var in [
+        "HARMONY_VRAM_BUDGET_MB",
+        "HARMONY_MOE_CPU_REPACK",
+        "HARMONY_MOE_VRAM_POLICY",
+        "HARMONY_PREFILL_CHUNK_SIZE",
+        "HARMONY_GPU_KEEPALIVE",
+        "HARMONY_CALIBRATE_STARTUP",
+        "HARMONY_RAM_PAGE_CACHE_RESERVE_MB",
+    ] {
+        std::env::remove_var(var);
+    }
+
+    // 1. worker.toml beats auto defaults.
+    let args_toml =
+        CliArgs::try_parse_from(["harmony", "--config", path.to_str().unwrap(), "contribute"])
+            .unwrap();
+    let cfg_toml = Config::from_cli_with_worker_toml(args_toml).unwrap();
+    assert_eq!(cfg_toml.vram_budget_mb, Some(4096));
+    assert_eq!(cfg_toml.moe.cpu_repack, protocol::moe::CpuRepackMode::Off);
+    assert_eq!(
+        cfg_toml.moe_vram_policy,
+        compute_plane::moe::placement_policy::MoeVramPolicyKind::Legacy
+    );
+    assert_eq!(cfg_toml.prefill_chunk_size, Some(32));
+    assert_eq!(
+        cfg_toml.gpu_keepalive,
+        crate::gpu_power::GpuKeepaliveMode::Auto
+    );
+    assert!(!cfg_toml.calibrate_startup);
+    assert_eq!(cfg_toml.ram_page_cache_reserve_mb, Some(2048));
+
+    // 2. Env beats worker.toml.
+    std::env::set_var("HARMONY_VRAM_BUDGET_MB", "4600");
+    std::env::set_var("HARMONY_MOE_CPU_REPACK", "on");
+    std::env::set_var("HARMONY_MOE_VRAM_POLICY", "adaptive");
+    std::env::set_var("HARMONY_PREFILL_CHUNK_SIZE", "64");
+    std::env::set_var("HARMONY_GPU_KEEPALIVE", "on");
+    std::env::set_var("HARMONY_CALIBRATE_STARTUP", "true");
+    std::env::set_var("HARMONY_RAM_PAGE_CACHE_RESERVE_MB", "3072");
+
+    let args_env =
+        CliArgs::try_parse_from(["harmony", "--config", path.to_str().unwrap(), "contribute"])
+            .unwrap();
+    let cfg_env = Config::from_cli_with_worker_toml(args_env).unwrap();
+    assert_eq!(cfg_env.vram_budget_mb, Some(4600));
+    assert_eq!(cfg_env.moe.cpu_repack, protocol::moe::CpuRepackMode::Force);
+    assert_eq!(
+        cfg_env.moe_vram_policy,
+        compute_plane::moe::placement_policy::MoeVramPolicyKind::Adaptive
+    );
+    assert_eq!(cfg_env.prefill_chunk_size, Some(64));
+    assert_eq!(
+        cfg_env.gpu_keepalive,
+        crate::gpu_power::GpuKeepaliveMode::On
+    );
+    assert!(cfg_env.calibrate_startup);
+    assert_eq!(cfg_env.ram_page_cache_reserve_mb, Some(3072));
+
+    // 3. CLI beats env and worker.toml.
+    let args_cli = CliArgs::try_parse_from([
+        "harmony",
+        "--config",
+        path.to_str().unwrap(),
+        "--vram-budget-mb",
+        "5000",
+        "--moe-cpu-repack",
+        "auto",
+        "--moe-vram-policy",
+        "legacy",
+        "--prefill-chunk-size",
+        "128",
+        "--gpu-keepalive",
+        "off",
+        "--calibrate-startup",
+        "false",
+        "--ram-page-cache-reserve-mb",
+        "4096",
+        "contribute",
+    ])
+    .unwrap();
+    let cfg_cli = Config::from_cli_with_worker_toml(args_cli).unwrap();
+    for var in [
+        "HARMONY_VRAM_BUDGET_MB",
+        "HARMONY_MOE_CPU_REPACK",
+        "HARMONY_MOE_VRAM_POLICY",
+        "HARMONY_PREFILL_CHUNK_SIZE",
+        "HARMONY_GPU_KEEPALIVE",
+        "HARMONY_CALIBRATE_STARTUP",
+        "HARMONY_RAM_PAGE_CACHE_RESERVE_MB",
+    ] {
+        std::env::remove_var(var);
+    }
+    assert_eq!(cfg_cli.vram_budget_mb, Some(5000));
+    assert_eq!(cfg_cli.moe.cpu_repack, protocol::moe::CpuRepackMode::Auto);
+    assert_eq!(
+        cfg_cli.moe_vram_policy,
+        compute_plane::moe::placement_policy::MoeVramPolicyKind::Legacy
+    );
+    assert_eq!(cfg_cli.prefill_chunk_size, Some(128));
+    assert_eq!(
+        cfg_cli.gpu_keepalive,
+        crate::gpu_power::GpuKeepaliveMode::Off
+    );
+    assert!(!cfg_cli.calibrate_startup);
+    assert_eq!(cfg_cli.ram_page_cache_reserve_mb, Some(4096));
+
+    // 4. Invalid prefill_chunk_size = 0, invalid moe_vram_policy, and invalid gpu_keepalive in worker.toml fail cleanly.
+    for (filename, body, expected) in [
+        (
+            "bad_chunk.toml",
+            "prefill_chunk_size = 0\n",
+            "prefill_chunk_size",
+        ),
+        (
+            "bad_policy.toml",
+            "moe_vram_policy = \"bogus\"\n",
+            "moe_vram_policy",
+        ),
+        (
+            "bad_keepalive.toml",
+            "gpu_keepalive = \"turbo\"\n",
+            "gpu_keepalive",
+        ),
+    ] {
+        let bad_file = write_temp_toml(filename, body);
+        let args_bad = CliArgs::try_parse_from([
+            "harmony",
+            "--config",
+            bad_file.to_str().unwrap(),
+            "contribute",
+        ])
+        .unwrap();
+        let err = Config::from_cli_with_worker_toml(args_bad).unwrap_err();
+        assert!(
+            err.to_string().contains(expected),
+            "expected '{expected}' in error: {err}"
+        );
+    }
+}
