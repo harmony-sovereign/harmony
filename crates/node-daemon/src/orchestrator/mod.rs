@@ -17,6 +17,9 @@ mod runner;
 pub mod scanner;
 
 #[cfg(test)]
+#[path = "resource_wiring_tests.rs"]
+mod resource_wiring_tests;
+#[cfg(test)]
 mod tests;
 
 use crate::audit_log::spawn_work_receipt_audit_log;
@@ -156,6 +159,7 @@ pub struct Orchestrator {
     last_plan_epoch: u64,
     loaded_range: Option<LayerRange>,
     cluster_model_spec: Option<protocol::ClusterModelSpec>,
+    resource_lease: Option<builders::OwnedResourceLease>,
 }
 
 fn validate(config: &Config) -> Result<()> {
@@ -379,7 +383,7 @@ impl Orchestrator {
         {
             config.initial_credentials_reveal = true;
         }
-        let (profile, pledge) = Self::detect_environment(&config).await;
+        let (profile, pledge, resource_lease) = Self::detect_environment(&config).await;
         let embedder = rag::build_embedder(&config).await?;
         if config.tokenizer_path.is_none() {
             if let Some(repo_id) = &config.hf_model {
@@ -408,7 +412,15 @@ impl Orchestrator {
             Self::load_knowledge(&config, embedder.as_ref(), built.answerer.as_ref()).await?;
         let drafter = build_drafter(&config, tokenizer.as_ref()).await?;
         Self::launch(
-            config, profile, pledge, built, embedder, knowledge, drafter, tokenizer,
+            config,
+            profile,
+            pledge,
+            resource_lease,
+            built,
+            embedder,
+            knowledge,
+            drafter,
+            tokenizer,
         )
         .await
     }
@@ -434,7 +446,7 @@ impl Orchestrator {
     ) -> Result<Self> {
         resolve_rag_privacy_defaults(&mut config);
         validate(&config)?;
-        let (profile, pledge) = Self::detect_environment(&config).await;
+        let (profile, pledge, resource_lease) = Self::detect_environment(&config).await;
         let embedder = rag::build_embedder(&config).await?;
         let knowledge = Self::load_knowledge(&config, embedder.as_ref(), answerer.as_ref()).await?;
         let tokenizer = Self::load_tokenizer(&config).await?;
@@ -453,7 +465,15 @@ impl Orchestrator {
             cluster_model_spec: None,
         };
         Self::launch(
-            config, profile, pledge, built, embedder, knowledge, drafter, tokenizer,
+            config,
+            profile,
+            pledge,
+            resource_lease,
+            built,
+            embedder,
+            knowledge,
+            drafter,
+            tokenizer,
         )
         .await
     }
@@ -463,6 +483,7 @@ impl Orchestrator {
         config: Config,
         profile: HardwareProfile,
         pledge: ResourcePledge,
+        resource_lease: Option<builders::OwnedResourceLease>,
         built: BuiltEngine,
         embedder: Arc<dyn EmbeddingProvider>,
         knowledge: Option<Arc<KnowledgeState>>,
@@ -834,6 +855,7 @@ impl Orchestrator {
             last_plan_epoch: 0,
             loaded_range: None,
             cluster_model_spec: effective_cluster_spec,
+            resource_lease,
         };
         if let Some(path) = node.config.audit_log_path.clone() {
             let (tx, rx) = mpsc::unbounded_channel();
@@ -1313,6 +1335,9 @@ impl Orchestrator {
 
     /// Stop background tasks and close every connection.
     pub async fn shutdown(self) {
+        if let Some(ref lease) = self.resource_lease {
+            lease.release();
+        }
         let _ = self.shutdown_tx.send(true);
         for task in self.tasks {
             let _ = tokio::time::timeout(Duration::from_secs(2), task).await;

@@ -203,6 +203,31 @@ impl Orchestrator {
             return Ok(());
         }
         info!("serving; press Ctrl-C to stop");
+        wait_for_shutdown_signal().await?;
+        if let Some(ref lease) = self.resource_lease {
+            lease.release();
+        }
+        Ok(())
+    }
+}
+
+async fn wait_for_shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .context("installing SIGTERM handler")?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                res.context("waiting for Ctrl-C")?;
+            }
+            _ = sigterm.recv() => {
+                info!("received SIGTERM; shutting down");
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
         tokio::signal::ctrl_c()
             .await
             .context("waiting for Ctrl-C")?;

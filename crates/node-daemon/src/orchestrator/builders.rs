@@ -37,6 +37,215 @@ pub(super) struct BuiltEngine {
     pub(super) cluster_model_spec: Option<protocol::ClusterModelSpec>,
 }
 
+/// RAII handle that releases a [`crate::resource_ledger::ResourceLease`] on drop
+/// or explicit [`OwnedResourceLease::release`].
+pub(crate) struct OwnedResourceLease {
+    ledger: Arc<crate::resource_ledger::ResourceLedger>,
+    lease_id: u64,
+    released: std::sync::atomic::AtomicBool,
+}
+
+impl OwnedResourceLease {
+    /// Idempotently release the underlying ledger lease.
+    pub(crate) fn release(&self) {
+        if !self
+            .released
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            if let Err(err) = self.ledger.release_lease(self.lease_id) {
+                warn!(
+                    lease_id = self.lease_id,
+                    error = %err,
+                    "failed to release host resource ledger lease"
+                );
+            }
+        }
+    }
+}
+
+impl Drop for OwnedResourceLease {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn select_discrete_gpu_vram(
+    profile: &HardwareProfile,
+    config: &Config,
+) -> Option<(usize, u32, u32)> {
+    if let Some(indices) = config.gpu_index.as_deref().filter(|i| !i.is_empty()) {
+        for &idx in indices {
+            if let Some(gpu) = profile.gpus.get(idx).filter(|g| !g.unified_memory) {
+                return Some((idx, gpu.vram_free_mb, gpu.vram_total_mb));
+            }
+        }
+        return None;
+    }
+    profile
+        .gpus
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| !g.unified_memory)
+        .max_by_key(|(idx, g)| (g.vram_free_mb, std::cmp::Reverse(*idx)))
+        .map(|(idx, g)| (idx, g.vram_free_mb, g.vram_total_mb))
+}
+
+pub(super) fn estimate_model_file_mb(config: &Config) -> u64 {
+    let Some(path) = config
+        .candle_model
+        .as_deref()
+        .or(config.model_path.as_deref())
+    else {
+        return 0;
+    };
+    let Ok(meta) = std::fs::metadata(path) else {
+        return 0;
+    };
+    if meta.is_file() {
+        return meta.len() / (1024 * 1024);
+    }
+    if meta.is_dir() {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return 0;
+        };
+        let bytes: u64 = entries
+            .flatten()
+            .filter_map(|entry| {
+                let p = entry.path();
+                let ext = p.extension().and_then(|e| e.to_str())?;
+                if ext.eq_ignore_ascii_case("gguf") || ext.eq_ignore_ascii_case("safetensors") {
+                    entry
+                        .metadata()
+                        .ok()
+                        .filter(|m| m.is_file())
+                        .map(|m| m.len())
+                } else {
+                    None
+                }
+            })
+            .sum();
+        return bytes / (1024 * 1024);
+    }
+    0
+}
+
+/// Resolve unified RAM + VRAM pledge via [`crate::resource_ledger::ResourceLedger`].
+pub(super) fn detect_environment_with_ledger(
+    profile: &HardwareProfile,
+    config: &Config,
+    gpu_backend_compiled: bool,
+    mem_probe: &dyn crate::resource_ledger::HostMemoryProbe,
+    ledger: &Arc<crate::resource_ledger::ResourceLedger>,
+    model_file_mb: u64,
+) -> (ResourcePledge, Option<OwnedResourceLease>) {
+    let requested_vram_mb = config.vram_budget_mb.map(u64::from).or_else(|| {
+        config
+            .contribute_vram_gb
+            .map(|gb| (gb * 1024.0).round().max(0.0) as u64)
+    });
+    let reserve_mb = u64::from(
+        config
+            .vram_headroom_mb
+            .unwrap_or(compute_plane::offload::GPU_DISPLAY_RESERVE_MB),
+    );
+
+    let (vram_mb, gpu_id) = if gpu_backend_compiled {
+        if let Some((ord, free_mb, total_mb)) = select_discrete_gpu_vram(profile, config) {
+            match crate::resource_ledger::clamp_vram_budget(
+                requested_vram_mb,
+                u64::from(free_mb),
+                reserve_mb,
+            ) {
+                Ok(clamped) => {
+                    info!(
+                        requested_vram_mb = ?clamped.requested_mb,
+                        physical_total_mb = total_mb,
+                        physical_free_mb = clamped.physical_free_mb,
+                        reserve_mb = clamped.reserve_mb,
+                        clamped_vram_mb = clamped.clamped_mb,
+                        reason = ?clamped.reason,
+                        "resolved clamped GPU VRAM budget"
+                    );
+                    (
+                        u32::try_from(clamped.clamped_mb).unwrap_or(u32::MAX),
+                        Some(format!("gpu:{ord}")),
+                    )
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        physical_free_mb = free_mb,
+                        reserve_mb,
+                        "insufficient free VRAM; falling back to 0 MiB VRAM pledge"
+                    );
+                    (0, None)
+                }
+            }
+        } else {
+            if requested_vram_mb.is_some() {
+                warn!(
+                    "VRAM budget requested but no discrete GPU was detected; pledging 0 MiB VRAM"
+                );
+            }
+            (0, None)
+        }
+    } else {
+        if requested_vram_mb.is_some() {
+            warn!("VRAM budget requested without GPU backend compiled; pledging 0 MiB VRAM");
+        }
+        (0, None)
+    };
+
+    let ram_cfg = crate::resource_ledger::RamPledgeConfig {
+        no_mmap: config.no_mmap,
+        model_file_mb,
+        os_reserve_mb: 2048,
+        mmap_page_cache_reserve_mb_override: None,
+        requested_ram_mb: config
+            .contribute_ram_gb
+            .map(|gb| (gb * 1024.0).round().max(0.0) as u64),
+    };
+
+    match ledger.acquire_pledged_ram_lease(mem_probe, ram_cfg, u64::from(vram_mb), gpu_id) {
+        Ok((lease, plan)) => {
+            info!(
+                lease_id = lease.lease_id,
+                pledged_ram_mb = plan.pledged_ram_mb,
+                host_pool_mb = plan.host_pledgeable_pool_mb,
+                active_sibling_ram_mb = plan.active_sibling_ram_mb,
+                os_reserve_mb = plan.os_reserve_mb,
+                mmap_page_cache_reserve_mb = plan.mmap_page_cache_reserve_mb,
+                no_mmap = config.no_mmap,
+                "acquired host resource ledger lease"
+            );
+            let pledge = ResourcePledge {
+                ram_mb: u32::try_from(plan.pledged_ram_mb).unwrap_or(u32::MAX),
+                vram_mb,
+            };
+            let handle = OwnedResourceLease {
+                ledger: Arc::clone(ledger),
+                lease_id: lease.lease_id,
+                released: std::sync::atomic::AtomicBool::new(false),
+            };
+            (pledge, Some(handle))
+        }
+        Err(err) => {
+            warn!(
+                error = %err,
+                "failed to acquire host resource ledger lease; falling back to local RAM estimate"
+            );
+            let fallback = profiler::resolve_pledge(profile, config.contribute_ram_gb, None);
+            (
+                ResourcePledge {
+                    ram_mb: fallback.pledge.ram_mb,
+                    vram_mb,
+                },
+                None,
+            )
+        }
+    }
+}
+
 /// Derive a safe resident KV-cache byte budget from the node's pledged VRAM or RAM.
 pub(super) fn derive_max_kv_cache_bytes(pledge: &ResourcePledge) -> u64 {
     let half_mb = if pledge.vram_mb > 0 {
@@ -49,9 +258,14 @@ pub(super) fn derive_max_kv_cache_bytes(pledge: &ResourcePledge) -> u64 {
     half_mb.max(256).saturating_mul(1024 * 1024)
 }
 
-/// Resolve usable GPU VRAM in MiB, honoring `--vram-budget-mb` override when set.
+/// Resolve usable GPU VRAM in MiB, unifying `pledge.vram_mb` with `--vram-budget-mb`
+/// without ever exceeding the clamped `pledge.vram_mb` when GPU VRAM is pledged.
 pub(super) fn effective_usable_vram_mb(pledge: &ResourcePledge, config: &Config) -> u32 {
-    config.vram_budget_mb.unwrap_or(pledge.vram_mb)
+    match config.vram_budget_mb {
+        Some(req) if pledge.vram_mb > 0 => req.min(pledge.vram_mb),
+        Some(req) => req,
+        None => pledge.vram_mb,
+    }
 }
 
 /// Derive a safe resident KV-cache byte budget after subtracting loaded weight VRAM,
@@ -893,7 +1107,9 @@ impl Orchestrator {
         Ok(Some(Arc::new(state)))
     }
 
-    pub(super) async fn detect_environment(config: &Config) -> (HardwareProfile, ResourcePledge) {
+    pub(super) async fn detect_environment(
+        config: &Config,
+    ) -> (HardwareProfile, ResourcePledge, Option<OwnedResourceLease>) {
         const GPU_BACKEND_COMPILED: bool = cfg!(any(feature = "cuda", feature = "metal"));
         let probe = ProbeOptions {
             gpus: config.probe_environment,
@@ -906,22 +1122,24 @@ impl Orchestrator {
         profile.cpu_cores = u32::try_from(effective_cores)
             .unwrap_or(profile.cpu_cores)
             .max(1);
-        let effective_vram_gb = config.contribute_vram_gb.or_else(|| {
-            default_gpu_vram_pledge_gb_for_indices(
-                &profile,
-                GPU_BACKEND_COMPILED,
-                config.gpu_index.as_deref(),
-            )
-        });
-        let resolution =
-            profiler::resolve_pledge(&profile, config.contribute_ram_gb, effective_vram_gb);
+        let mem_probe = crate::resource_ledger::SysinfoHostMemoryProbe;
+        let ledger = Arc::new(crate::resource_ledger::ResourceLedger::new(
+            crate::resource_ledger::ResourceLedgerConfig::default(),
+            Box::new(crate::resource_ledger::OsPidLivenessChecker),
+        ));
+        let model_file_mb = estimate_model_file_mb(config);
+        let (pledge, lease) = detect_environment_with_ledger(
+            &profile,
+            config,
+            GPU_BACKEND_COMPILED,
+            &mem_probe,
+            &ledger,
+            model_file_mb,
+        );
         info!("detected: {}", profile.summary());
-        for warning in &resolution.warnings {
-            warn!("{warning}");
-        }
         info!(
-            ram_mb = resolution.pledge.ram_mb,
-            vram_mb = resolution.pledge.vram_mb,
+            ram_mb = pledge.ram_mb,
+            vram_mb = pledge.vram_mb,
             "pledging resources"
         );
 
@@ -936,9 +1154,9 @@ impl Orchestrator {
                 );
             }
         }
-        if resolution.pledge.vram_mb == 0 && profile.gpus.iter().any(|g| !g.unified_memory) {
+        if pledge.vram_mb == 0 && profile.gpus.iter().any(|g| !g.unified_memory) {
             info!("GPU detected; pass --contribute-vram-gb <N> to donate VRAM");
         }
-        (profile, resolution.pledge)
+        (profile, pledge, lease)
     }
 }
