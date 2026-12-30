@@ -20,6 +20,7 @@
 mod admission;
 pub mod direct_route;
 mod handler;
+pub mod jws_identity;
 mod lan_dns;
 pub mod p2p_weights;
 mod receipt_key;

@@ -5,6 +5,7 @@
 
 pub mod jcs;
 pub mod jws;
+pub mod receipt;
 
 use thiserror::Error;
 
@@ -54,6 +55,22 @@ pub enum SigningError {
     /// The resolved verifying key has expired (`now_ms > not_after_ms`).
     #[error("key id is expired: {0}")]
     ExpiredKey(String),
+
+    /// Inference receipt `schema_version` is unsupported.
+    #[error("unsupported receipt schema version: {0}")]
+    InvalidSchemaVersion(String),
+
+    /// Inference receipt `rag_chunk_blake3` contains an invalid (non-64-hex) digest.
+    #[error("invalid BLAKE3 chunk digest in rag_chunk_blake3: {0}")]
+    InvalidRagChunkDigest(String),
+
+    /// Inference receipt `output_sha256` is not a valid 64-character lowercase hex digest.
+    #[error("invalid output_sha256 digest: {0}")]
+    InvalidOutputSha256(String),
+
+    /// Inference receipt `output_sha256` does not match the provided `output_bytes`.
+    #[error("output_sha256 mismatch")]
+    OutputHashMismatch,
 }
 
 const B64URL_ALPHABET: &[u8; 64] =

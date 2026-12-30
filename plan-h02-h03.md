@@ -193,7 +193,7 @@ cargo llvm-cov -p protocol -p control-plane -p node-daemon --ignore-filename-reg
   - [x] `JwsSigner` and `KeyResolver` support multi-key `kid` lookup and revocation status (`H-01` ready).
 
 ### `R-02` — `C-SIGN` + `H-03` Core: `InferenceReceipt` Schema, Verifier & Node Identity Bridge
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends On:** `R-01`
 - **Target Files:** `crates/protocol/src/signing/receipt.rs` (+ `receipt_tests.rs`), `crates/control-plane/src/network/{jws_identity.rs,mod.rs}` (+ `jws_identity_tests.rs`)
 - **Contract/Behavior:** Implement `InferenceReceipt`, `EuAiActProvenance`, `SignedInferenceReceipt`, `sign_inference_receipt`, and standalone `verify_inference_receipt` (constant-time `output_sha256` comparison via `subtle::ConstantTimeEq` over `sha2::Sha256` digest + JCS + detached JWS check; enforces `rag_chunk_blake3` are 64-char lowercase hex digests so raw text cannot enter). Expose `ControlPlaneNetwork::jws_signer()` (`kid = "harmony:ed25519:<peer_id>"`) and `ControlPlaneNetwork::key_resolver()` (consulting `PeerTlsAcl::revoked_peers`).
@@ -203,8 +203,8 @@ cargo llvm-cov -p protocol -p control-plane -p node-daemon --ignore-filename-reg
   - Revoking `peer_id` in `ControlPlaneNetwork` causes `MeshKeyResolver` verification to fail with `SigningError::KeyRevoked`.
 - **Coverage Gate:** ≥95.0% line coverage on `signing/receipt.rs` and `network/jws_identity.rs`.
 - **Acceptance Criteria:**
-  - [ ] Existing `WorkReceipt` tests and `sdks/test-vectors/work_receipt_vectors.json` remain 100% green.
-  - [ ] Persistent `<identity_dir>/receipt-signing.key` produces stable `kid` and verifiable JWS across restarts.
+  - [x] Existing `WorkReceipt` tests and `sdks/test-vectors/work_receipt_vectors.json` remain 100% green.
+  - [x] Persistent `<identity_dir>/receipt-signing.key` produces stable `kid` and verifiable JWS across restarts.
 
 ### `R-03` — `H-03` Gateway: Opt-In Receipt Config & Completion / RAG / Research Attachment
 - **Status:** `TODO`
@@ -296,7 +296,7 @@ cargo llvm-cov -p protocol -p control-plane -p node-daemon --ignore-filename-reg
 | Task ID | Status | Commit / Date | Line Cov % | Tests (`pass/fail`) | Notes |
 | --- | --- | --- | --- | --- | --- |
 | `R-01` | `DONE` | 2026-12-30 | `jcs.rs` 95.68% / `jws.rs` 98.21% / `mod.rs` 100.00% | `97/0` (`13/0` new) | Updated for optional `typ`, `DetachedJws.header`, & duplicate-key rejection; `sha2`/`blake3`/`subtle` deferred to `R-02` |
-| `R-02` | `TODO` | — | — | — | — |
+| `R-02` | `DONE` | 2026-12-30 | `receipt.rs` 95.56% / `jws_identity.rs` 98.67% / `mod.rs` 100.00% | `103/0` + `217/0` (`10/0` new) | `sha2`/`blake3`/`subtle` wired in `protocol`; constant-time `output_sha256` & 64-hex `rag_chunk_blake3` enforced |
 | `R-03` | `TODO` | — | — | — | — |
 | `R-04` | `TODO` | — | — | — | — |
 | `R-05` | `TODO` | — | — | — | — |
@@ -311,4 +311,9 @@ cargo llvm-cov -p protocol -p control-plane -p node-daemon --ignore-filename-reg
   - Tests: Red `0/9` -> Green `13/0` (`97/0` total in `protocol`); `fmt`, `clippy -D warnings`, and `cargo test -p protocol --all-targets` all pass.
   - Coverage (`cargo llvm-cov`): `signing/jcs.rs` 95.68% line (92.34% region, 93.06% fn); `signing/jws.rs` 98.21% line (92.93% region, 92.86% fn); `signing/mod.rs` 100.00% line (93.64% region, 100.00% fn).
   - Deviations / Next (`R-02`): Wired `serde_json` only in `R-01` (`sha2`, `blake3`, `subtle` deferred to `R-02` to avoid `unused_dependencies` clippy warnings). Added `typ: Option<String>`, `DetachedJws.header`, and duplicate-key rejection per updated plan. Next unblocked task: `R-02`.
+- **`R-02` (`DONE`, 2026-12-30):**
+  - Files: `crates/protocol/Cargo.toml`, `crates/protocol/src/signing/{mod.rs,receipt.rs,receipt_tests.rs}`, `crates/control-plane/src/network/{mod.rs,jws_identity.rs,jws_identity_tests.rs}`.
+  - Tests: Red `0/6` + `1/2` -> Green `6/0` (`103/0` total in `protocol`) + `4/0` (`214/0` unit + `3/0` integration in `control-plane`); `fmt`, `clippy -D warnings`, and `cargo test -p protocol -p control-plane --all-targets` all pass.
+  - Coverage (`cargo llvm-cov`): `signing/receipt.rs` 95.56% line (92.39% region, 91.67% fn); `network/jws_identity.rs` 98.67% line (98.36% region, 100.00% fn); `signing/mod.rs` 100.00% line (93.64% region, 100.00% fn).
+  - Deviations / Next (`R-03`): Added `compute_output_sha256_hex` and `hash_rag_chunk_blake3` helpers in `signing/receipt.rs` for `R-03` reuse; `SigningError::RevokedKey` is used for revoked peers (matching `R-01`). Next unblocked task: `R-03`.
 
