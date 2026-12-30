@@ -688,3 +688,130 @@ fn sample_memory_metrics_reports_process_rss_and_host_used_ram() {
     assert_eq!(rss_none, 0);
     assert_eq!(commit_none, 0);
 }
+
+#[test]
+fn auto_poll_response_handles_resize_standby_and_promotion_across_epochs() {
+    use protocol::{
+        AllocationObjective, AssignmentMode, ClusterAssignmentResponse, PeerLayerAssignment,
+        PlannerState, SpilloverPolicy, StandbyReason,
+    };
+
+    let mut boot_id = Some("boot-1".to_string());
+    let mut last_epoch = 1u64;
+    let mut current_range = Some(LayerRange { start: 0, end: 48 });
+
+    let make_resp = |epoch: u64,
+                     mode: AssignmentMode,
+                     range: Option<LayerRange>,
+                     reason_code: Option<StandbyReason>| {
+        ClusterAssignmentResponse {
+            gateway_boot_id: "boot-1".into(),
+            plan_epoch: epoch,
+            planner_state: PlannerState::Converged,
+            total_layers: 48,
+            model_hash: "qwen3-30b".into(),
+            assignment: Some(PeerLayerAssignment {
+                peer_id: "7e2501be".into(),
+                mode,
+                range,
+                recommended_spillover: SpilloverPolicy::GpuPreferred,
+                recommended_ram_offload_mb: 0,
+                standby_reason: reason_code.map(|_| "all layers covered".to_string()),
+                standby_reason_code: reason_code,
+            }),
+            reason: "converged".into(),
+            retry_after_ms: 0,
+            layer_overlaps: Vec::new(),
+            overlapping_layer_count: 0,
+            objective: AllocationObjective::Latency,
+        }
+    };
+
+    // Stale epoch=1 with same range -> no-op.
+    assert_eq!(
+        evaluate_auto_poll_response(
+            &mut boot_id,
+            &mut last_epoch,
+            current_range,
+            &make_resp(
+                1,
+                AssignmentMode::Auto,
+                Some(LayerRange { start: 0, end: 48 }),
+                None
+            ),
+        ),
+        None
+    );
+
+    // epoch=2: resized from [0..48) to [28..48).
+    let update2 = evaluate_auto_poll_response(
+        &mut boot_id,
+        &mut last_epoch,
+        current_range,
+        &make_resp(
+            2,
+            AssignmentMode::Auto,
+            Some(LayerRange { start: 28, end: 48 }),
+            None,
+        ),
+    );
+    assert_eq!(
+        update2,
+        Some(AutoPlanUpdate::Assign(LayerRange { start: 28, end: 48 }))
+    );
+    current_range = Some(LayerRange { start: 28, end: 48 });
+
+    // epoch=3: demoted to Standby(AllLayersCovered).
+    let update3 = evaluate_auto_poll_response(
+        &mut boot_id,
+        &mut last_epoch,
+        current_range,
+        &make_resp(
+            3,
+            AssignmentMode::Standby,
+            None,
+            Some(StandbyReason::AllLayersCovered),
+        ),
+    );
+    assert_eq!(
+        update3,
+        Some(AutoPlanUpdate::Standby {
+            reason_code: Some(StandbyReason::AllLayersCovered),
+            reason: Some("all layers covered".to_string()),
+        })
+    );
+    current_range = None;
+
+    // epoch=4: still Standby while already Standby -> no-op (no error/update loop).
+    assert_eq!(
+        evaluate_auto_poll_response(
+            &mut boot_id,
+            &mut last_epoch,
+            current_range,
+            &make_resp(
+                4,
+                AssignmentMode::Standby,
+                None,
+                Some(StandbyReason::AllLayersCovered),
+            ),
+        ),
+        None
+    );
+
+    // epoch=5: promoted back from Standby to [28..48).
+    let update5 = evaluate_auto_poll_response(
+        &mut boot_id,
+        &mut last_epoch,
+        current_range,
+        &make_resp(
+            5,
+            AssignmentMode::Auto,
+            Some(LayerRange { start: 28, end: 48 }),
+            None,
+        ),
+    );
+    assert_eq!(
+        update5,
+        Some(AutoPlanUpdate::Assign(LayerRange { start: 28, end: 48 }))
+    );
+}

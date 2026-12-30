@@ -118,6 +118,11 @@ impl ClusterPlanCoordinator {
         self.options.allow_layer_overlap = allow_layer_overlap;
     }
 
+    /// Return the coordinator's latest planned assignments, if a plan has been finalized.
+    pub fn latest_assignments(&self) -> Option<&[PeerLayerAssignment]> {
+        self.last_plan.as_ref().map(|p| p.assignments.as_slice())
+    }
+
     pub fn snapshot(&self) -> CoordinatorStatusSnapshot {
         let mut assignments = BTreeMap::new();
         if let Some(plan) = &self.last_plan {

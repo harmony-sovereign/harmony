@@ -863,12 +863,16 @@ impl Orchestrator {
             ping,
             shutdown_rx,
         ));
-        let is_standby = node.config.mode.hosts_layers()
-            && node.range.read().ok().and_then(|g| *g).is_none()
-            && !node.config.bootstrap_peers.is_empty();
-        let standby_ctx = if is_standby {
+        let is_auto_worker = node.config.mode.hosts_layers()
+            && node.config.layers.is_none()
+            && node.config.auto_assign_layers
+            && node.kind != EngineKind::WholeModel
+            && node.kind != EngineKind::TextOnly
+            && (!node.config.bootstrap_peers.is_empty() || !node.config.dns_seed.is_empty())
+            && !(node.config.serve_http && node.config.bootstrap_peers.is_empty());
+        let standby_ctx = if is_auto_worker {
             let (promote_tx, mut promote_rx) =
-                tokio::sync::mpsc::unbounded_channel::<protocol::LayerRange>();
+                tokio::sync::mpsc::unbounded_channel::<membership::AutoPlanUpdate>();
             let eng = engine.clone();
             let net = node.net.clone();
             let range_arc = node.range.clone();
@@ -879,35 +883,69 @@ impl Orchestrator {
             node.tasks.push(tokio::spawn(async move {
                 loop {
                     tokio::select! {
-                        Some(new_range) = promote_rx.recv() => {
-                            if range_arc.read().ok().and_then(|g| *g).is_some() {
-                                continue;
-                            }
-                            let load_res = {
-                                let mut guard = eng.lock().await;
-                                guard.load_layer_slice(new_range.start, new_range.end).await
-                            };
-                            match load_res {
-                                Ok(()) => {
-                                    if let Ok(mut slot) = range_arc.write() {
-                                        *slot = Some(new_range);
+                        Some(update) = promote_rx.recv() => {
+                            let current = range_arc.read().ok().and_then(|g| *g);
+                            match update {
+                                membership::AutoPlanUpdate::Assign(new_range) => {
+                                    if current == Some(new_range) {
+                                        continue;
                                     }
-                                    if total_layers > 0 {
-                                        handler.set_total_layers(total_layers);
+                                    let is_narrow = current.is_some_and(|old| {
+                                        new_range.start >= old.start && new_range.end <= old.end
+                                    });
+                                    let load_res = {
+                                        let mut guard = eng.lock().await;
+                                        if is_narrow {
+                                            guard.narrow_layer_slice(new_range.start, new_range.end).await
+                                        } else {
+                                            guard.load_layer_slice(new_range.start, new_range.end).await
+                                        }
+                                    };
+                                    match load_res {
+                                        Ok(()) => {
+                                            if let Ok(mut slot) = range_arc.write() {
+                                                *slot = Some(new_range);
+                                            }
+                                            if total_layers > 0 {
+                                                handler.set_total_layers(total_layers);
+                                            }
+                                            if let Some(mut cap) = net.local_capability() {
+                                                cap.layer_range = new_range;
+                                                cap.token_input = is_candle && new_range.start == 0;
+                                                if total_layers > 0 {
+                                                    cap.total_layers = Some(total_layers);
+                                                }
+                                                net.set_local_capability(cap);
+                                            }
+                                            let _ = net.register_with_bootstrap().await;
+                                            info!(start = new_range.start, end = new_range.end, "auto worker loaded updated layer slice");
+                                        }
+                                        Err(err) => {
+                                            warn!(error = %err, start = new_range.start, end = new_range.end, "failed to load updated auto layer slice");
+                                        }
+                                    }
+                                }
+                                membership::AutoPlanUpdate::Standby { reason_code, reason } => {
+                                    let Some(old) = current else {
+                                        continue;
+                                    };
+                                    if let Ok(mut slot) = range_arc.write() {
+                                        *slot = None;
                                     }
                                     if let Some(mut cap) = net.local_capability() {
-                                        cap.layer_range = new_range;
-                                        cap.token_input = is_candle && new_range.start == 0;
-                                        if total_layers > 0 {
-                                            cap.total_layers = Some(total_layers);
-                                        }
+                                        cap.layer_range = protocol::LayerRange { start: 0, end: 0 };
+                                        cap.token_input = false;
+                                        cap.total_layers = None;
                                         net.set_local_capability(cap);
                                     }
                                     let _ = net.register_with_bootstrap().await;
-                                    info!(start = new_range.start, end = new_range.end, "Standby peer loaded promoted layer slice");
-                                }
-                                Err(err) => {
-                                    warn!(error = %err, start = new_range.start, end = new_range.end, "failed to load promoted Standby layer slice");
+                                    info!(
+                                        old_start = old.start,
+                                        old_end = old.end,
+                                        standby_reason = ?reason_code,
+                                        reason = ?reason,
+                                        "auto worker released layer slice on Standby transition"
+                                    );
                                 }
                             }
                         }

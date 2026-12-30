@@ -1336,13 +1336,53 @@ pub(crate) fn should_run_worker_reregister(
     !bootstrap_specs.is_empty() || !dns_seeds.is_empty()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum AutoPlanUpdate {
+    Assign(LayerRange),
+    Standby {
+        reason_code: Option<protocol::StandbyReason>,
+        reason: Option<String>,
+    },
+}
+
+pub(super) fn evaluate_auto_poll_response(
+    last_gateway_boot_id: &mut Option<String>,
+    last_plan_epoch: &mut u64,
+    current_range: Option<LayerRange>,
+    resp: &protocol::ClusterAssignmentResponse,
+) -> Option<AutoPlanUpdate> {
+    if !accept_assignment_epoch(
+        last_gateway_boot_id,
+        last_plan_epoch,
+        &resp.gateway_boot_id,
+        resp.plan_epoch,
+    ) {
+        return None;
+    }
+    let assign = resp.assignment.as_ref()?;
+    if assign.mode == protocol::AssignmentMode::Standby {
+        if current_range.is_some() {
+            return Some(AutoPlanUpdate::Standby {
+                reason_code: assign.standby_reason_code,
+                reason: assign.standby_reason.clone(),
+            });
+        }
+        return None;
+    }
+    let new_range = assign.range?;
+    if current_range != Some(new_range) {
+        return Some(AutoPlanUpdate::Assign(new_range));
+    }
+    None
+}
+
 pub(super) struct StandbyPollContext {
     pub(super) hardware: protocol::WorkerHardwareTelemetry,
     pub(super) total_layers_hint: Option<u16>,
     pub(super) model_hash: Option<String>,
     pub(super) last_gateway_boot_id: Option<String>,
     pub(super) last_plan_epoch: u64,
-    pub(super) promote_tx: tokio::sync::mpsc::UnboundedSender<LayerRange>,
+    pub(super) promote_tx: tokio::sync::mpsc::UnboundedSender<AutoPlanUpdate>,
 }
 
 /// Background supervisor that:
@@ -1422,43 +1462,62 @@ pub(super) fn spawn_membership_supervisor(
             }
 
             if !needs_reregister {
-                if range.read().ok().and_then(|g| *g).is_none() {
-                    if let Some(ctx) = standby_ctx.as_mut() {
-                        standby_ticks = standby_ticks.saturating_add(1);
-                        if standby_ticks >= 3 {
-                            standby_ticks = 0;
-                            if let Some(peer) = current_bootstrap.first() {
-                                let req = protocol::GetClusterAssignmentRequest {
-                                    peer_id: net.local_peer_id().clone(),
-                                    allocation_request: protocol::AllocationRequest::Auto,
-                                    hardware: ctx.hardware.clone(),
-                                    link_rtt_ms: None,
-                                    total_layers_hint: ctx.total_layers_hint,
-                                    model_hash: ctx.model_hash.clone(),
-                                    currently_loaded_range: None,
-                                    model_spec_hint: None,
-                                };
-                                if let Ok(resp) = net.request_cluster_assignment(peer, req).await {
-                                    if accept_assignment_epoch(
-                                        &mut ctx.last_gateway_boot_id,
-                                        &mut ctx.last_plan_epoch,
-                                        &resp.gateway_boot_id,
-                                        resp.plan_epoch,
-                                    ) {
-                                        if let Some(assign) = resp.assignment {
-                                            if assign.mode != protocol::AssignmentMode::Standby {
-                                                if let Some(new_range) = assign.range {
-                                                    info!(
-                                                        plan_epoch = resp.plan_epoch,
-                                                        start = new_range.start,
-                                                        end = new_range.end,
-                                                        "Standby peer promoted on plan_epoch advance"
-                                                    );
-                                                    let _ = ctx.promote_tx.send(new_range);
-                                                }
+                if let Some(ctx) = standby_ctx.as_mut() {
+                    standby_ticks = standby_ticks.saturating_add(1);
+                    if standby_ticks >= 3 {
+                        standby_ticks = 0;
+                        if let Some(peer) = current_bootstrap.first() {
+                            let current_range = range.read().ok().and_then(|g| *g);
+                            let req = protocol::GetClusterAssignmentRequest {
+                                peer_id: net.local_peer_id().clone(),
+                                allocation_request: protocol::AllocationRequest::Auto,
+                                hardware: ctx.hardware.clone(),
+                                link_rtt_ms: None,
+                                total_layers_hint: ctx.total_layers_hint,
+                                model_hash: ctx.model_hash.clone(),
+                                currently_loaded_range: current_range,
+                                model_spec_hint: None,
+                            };
+                            if let Ok(resp) = net.request_cluster_assignment(peer, req).await {
+                                if let Some(update) = evaluate_auto_poll_response(
+                                    &mut ctx.last_gateway_boot_id,
+                                    &mut ctx.last_plan_epoch,
+                                    current_range,
+                                    &resp,
+                                ) {
+                                    match &update {
+                                        AutoPlanUpdate::Assign(new_range) => {
+                                            if let Some(old) = current_range {
+                                                info!(
+                                                    plan_epoch = resp.plan_epoch,
+                                                    old_start = old.start,
+                                                    old_end = old.end,
+                                                    start = new_range.start,
+                                                    end = new_range.end,
+                                                    "auto worker layer slice updated on plan_epoch advance"
+                                                );
+                                            } else {
+                                                info!(
+                                                    plan_epoch = resp.plan_epoch,
+                                                    start = new_range.start,
+                                                    end = new_range.end,
+                                                    "Standby peer promoted on plan_epoch advance"
+                                                );
                                             }
                                         }
+                                        AutoPlanUpdate::Standby {
+                                            reason_code,
+                                            reason,
+                                        } => {
+                                            info!(
+                                                plan_epoch = resp.plan_epoch,
+                                                standby_reason = ?reason_code,
+                                                reason = ?reason,
+                                                "auto worker demoted to Standby on plan_epoch advance"
+                                            );
+                                        }
                                     }
+                                    let _ = ctx.promote_tx.send(update);
                                 }
                             }
                         }

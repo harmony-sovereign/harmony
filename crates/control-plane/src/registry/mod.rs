@@ -946,12 +946,25 @@ impl PeerRegistry {
             ));
         }
 
-        let allow_layer_overlap = lock(&self.coordinator).options.allow_layer_overlap;
+        let (allow_layer_overlap, coord_assignments) = {
+            let coord = lock(&self.coordinator);
+            let allow = coord.options.allow_layer_overlap;
+            let assignments = if !allow
+                && reg.capability.execution_mode == ExecutionMode::TensorSlice
+                && range.start < range.end
+            {
+                coord.latest_assignments().map(|a| a.to_vec())
+            } else {
+                None
+            };
+            (allow, assignments)
+        };
         if !allow_layer_overlap
             && reg.capability.execution_mode == ExecutionMode::TensorSlice
             && range.start < range.end
         {
-            let peers = lock(&self.peers);
+            let mut peers = lock(&self.peers);
+            let mut stale_updates: Vec<(String, LayerRange)> = Vec::new();
             for (existing_id, entry) in peers.iter() {
                 if existing_id == peer_id
                     || entry.provisional
@@ -962,10 +975,44 @@ impl PeerRegistry {
                 }
                 let er = entry.capability.layer_range;
                 if er.start < er.end && er.start < range.end && range.start < er.end {
+                    let planned = coord_assignments
+                        .as_deref()
+                        .and_then(|list| list.iter().find(|a| &a.peer_id == existing_id));
+                    match planned {
+                        Some(assign) if assign.mode == protocol::AssignmentMode::Standby => {
+                            stale_updates
+                                .push((existing_id.clone(), LayerRange { start: 0, end: 0 }));
+                            continue;
+                        }
+                        Some(assign) if assign.mode == protocol::AssignmentMode::Auto => {
+                            if let Some(new_er) = assign.range {
+                                if !(new_er.start < range.end && range.start < new_er.end) {
+                                    stale_updates.push((existing_id.clone(), new_er));
+                                    continue;
+                                }
+                            } else {
+                                stale_updates
+                                    .push((existing_id.clone(), LayerRange { start: 0, end: 0 }));
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
                     return Err(format!(
                         "layer range [{}..{}) overlaps active peer {} [{}..{}) while allow_layer_overlap=false",
                         range.start, range.end, existing_id, er.start, er.end
                     ));
+                }
+            }
+            for (stale_id, new_er) in stale_updates {
+                if let Some(entry) = peers.get_mut(&stale_id) {
+                    entry.capability.layer_range = new_er;
+                    if new_er.start == new_er.end {
+                        entry.capability.token_input = false;
+                        entry.capability.total_layers = None;
+                    } else if new_er.start > 0 {
+                        entry.capability.token_input = false;
+                    }
                 }
             }
         }

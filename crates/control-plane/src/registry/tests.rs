@@ -877,3 +877,139 @@ fn register_syncs_peer_telemetry_into_coordinator_snapshot() {
     reg.sync_coordinator_host_ip("gpu-worker", "10.0.0.5".into());
     reg.sync_coordinator_host_ip("gpu-worker", String::new());
 }
+
+#[test]
+fn manual_registration_preempts_stale_auto_range_from_newer_plan_epoch() {
+    let reg = PeerRegistry::new(LayerPlan {
+        total_layers: 48,
+        ..LayerPlan::default()
+    });
+    reg.set_coordinator_model_spec(protocol::ClusterModelSpec {
+        total_layers: 48,
+        tie_word_embeddings: false,
+        embed_bytes: 0,
+        head_bytes: 0,
+        per_layer_pinned_bytes: vec![128 * 1024 * 1024; 48],
+        per_layer_expert_bytes: vec![0; 48],
+        kv_bytes_per_token_per_layer_fp16: 0,
+        model_hash: "qwen3-30b".into(),
+    });
+    reg.configure_coordinator(None, 0, false, false);
+
+    let cpu_hw = protocol::WorkerHardwareTelemetry {
+        backend: "cpu".into(),
+        gpu_name: None,
+        gpu_ordinal: None,
+        gpu_count: 0,
+        vram_total_mb: 0,
+        vram_free_mb: 0,
+        vram_usable_mb: 0,
+        ram_total_mb: 32768,
+        ram_free_mb: 24576,
+        ram_usable_mb: 24576,
+        cpu_cores: 16,
+        pcie_h2d_gbps: 0.0,
+        spillover_override: None,
+        ram_offload_override_mb: None,
+    };
+    let gpu_hw = |vram_mb: u32| protocol::WorkerHardwareTelemetry {
+        backend: "cuda".into(),
+        gpu_name: Some("GTX".into()),
+        gpu_ordinal: Some(0),
+        gpu_count: 1,
+        vram_total_mb: vram_mb,
+        vram_free_mb: vram_mb,
+        vram_usable_mb: vram_mb,
+        ram_total_mb: 16384,
+        ram_free_mb: 16384,
+        ram_usable_mb: 16384,
+        cpu_cores: 8,
+        pcie_h2d_gbps: 6.5,
+        spillover_override: None,
+        ram_offload_override_mb: None,
+    };
+
+    // 1. Auto CPU peer joins at epoch=1 and registers [0..48).
+    let r1 = reg.handle_cluster_assignment(
+        protocol::GetClusterAssignmentRequest {
+            peer_id: "7e2501be".into(),
+            allocation_request: protocol::AllocationRequest::Auto,
+            hardware: cpu_hw,
+            link_rtt_ms: Some(1.0),
+            total_layers_hint: Some(48),
+            model_hash: Some("qwen3-30b".into()),
+            currently_loaded_range: None,
+            model_spec_hint: None,
+        },
+        "10.0.0.1".into(),
+    );
+    assert_eq!(r1.plan_epoch, 1);
+    assert_eq!(
+        r1.assignment.as_ref().and_then(|a| a.range),
+        Some(LayerRange { start: 0, end: 48 })
+    );
+    let mut cpu_reg = register_msg_total("7e2501be", 0, 48, 48);
+    cpu_reg.allocation_request = protocol::AllocationRequest::Auto;
+    reg.register("7e2501be", cpu_reg).unwrap();
+
+    // 2. Manual GPU peer A ([0..28)) joins at epoch=2, moving 7e2501be to [28..48),
+    //    and registers immediately before 7e2501be polls.
+    let r2 = reg.handle_cluster_assignment(
+        protocol::GetClusterAssignmentRequest {
+            peer_id: "9b9b336f".into(),
+            allocation_request: protocol::AllocationRequest::Manual { start: 0, end: 28 },
+            hardware: gpu_hw(8192),
+            link_rtt_ms: Some(4.0),
+            total_layers_hint: Some(48),
+            model_hash: Some("qwen3-30b".into()),
+            currently_loaded_range: None,
+            model_spec_hint: None,
+        },
+        "10.0.0.2".into(),
+    );
+    assert_eq!(r2.plan_epoch, 2);
+    let mut gpu_a_reg = register_msg_total("9b9b336f", 0, 28, 48);
+    gpu_a_reg.allocation_request = protocol::AllocationRequest::Manual { start: 0, end: 28 };
+    reg.register("9b9b336f", gpu_a_reg).unwrap();
+
+    let cpu_cap = reg
+        .registered()
+        .into_iter()
+        .find(|c| c.peer_id == "7e2501be")
+        .expect("cpu peer still registered");
+    assert_eq!(cpu_cap.layer_range, LayerRange { start: 28, end: 48 });
+
+    // 3. Manual GPU peer B ([28..48)) joins at epoch=3, demoting 7e2501be to Standby,
+    //    and registers immediately before 7e2501be polls.
+    let r3 = reg.handle_cluster_assignment(
+        protocol::GetClusterAssignmentRequest {
+            peer_id: "073229d3".into(),
+            allocation_request: protocol::AllocationRequest::Manual { start: 28, end: 48 },
+            hardware: gpu_hw(4096),
+            link_rtt_ms: Some(4.0),
+            total_layers_hint: Some(48),
+            model_hash: Some("qwen3-30b".into()),
+            currently_loaded_range: None,
+            model_spec_hint: None,
+        },
+        "10.0.0.3".into(),
+    );
+    assert_eq!(r3.plan_epoch, 3);
+    let mut gpu_b_reg = register_msg_total("073229d3", 28, 48, 48);
+    gpu_b_reg.allocation_request = protocol::AllocationRequest::Manual { start: 28, end: 48 };
+    reg.register("073229d3", gpu_b_reg).unwrap();
+
+    let cpu_cap_after = reg
+        .registered()
+        .into_iter()
+        .find(|c| c.peer_id == "7e2501be")
+        .expect("cpu peer still registered in standby");
+    assert_eq!(cpu_cap_after.layer_range, LayerRange { start: 0, end: 0 });
+
+    // 5. Two overlapping manual peers ([0..28) vs [0..28)) are still rejected.
+    let mut dup_manual = register_msg_total("manual-dup", 0, 28, 48);
+    dup_manual.allocation_request = protocol::AllocationRequest::Manual { start: 0, end: 28 };
+    let err = reg.register("manual-dup", dup_manual).unwrap_err();
+    assert!(err.contains("overlaps active peer 9b9b336f"));
+    assert!(err.contains("allow_layer_overlap=false"));
+}
