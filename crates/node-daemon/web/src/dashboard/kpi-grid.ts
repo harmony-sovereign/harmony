@@ -94,15 +94,26 @@ export function updateKpis(
   );
 
   const covPct = totalLayers > 0 ? Math.min(100, Math.round((coverage.covered / totalLayers) * 100)) : 0;
-  const hasOverlap = (coverage.overlaps?.length ?? 0) > 0;
+  const computedOverlapLayers = (coverage.overlaps ?? []).reduce(
+    (sum, r) => sum + Math.max(0, r.end - r.start),
+    0,
+  );
+  const statusOverlapCount = Number(
+    (status as SwarmStatus & { overlapping_layer_count?: number }).overlapping_layer_count ?? 0,
+  );
+  const overlappingLayerCount =
+    Number.isFinite(statusOverlapCount) && statusOverlapCount > 0
+      ? statusOverlapCount
+      : computedOverlapLayers;
+  const hasOverlap = overlappingLayerCount > 0;
   const hasGap = coverage.gaps.length > 0;
   const covSub =
     coverage.covered === 0
       ? "Waiting for layer assignments"
       : hasOverlap && hasGap
-        ? `${coverage.gaps.length} gap(s) and ${coverage.overlaps.length} overlap(s) detected`
+        ? `${coverage.gaps.length} gap(s) and ${overlappingLayerCount} overlapping layer(s) detected`
         : hasOverlap
-          ? `Overlap on ${coverage.overlaps.length} layer(s)`
+          ? `Overlap on ${overlappingLayerCount} layer(s)`
           : totalLayers > 0 && coverage.covered >= totalLayers
             ? "Every transformer layer is assigned"
             : `${coverage.gaps.length} uncovered gap(s) · /readyz warming up`;

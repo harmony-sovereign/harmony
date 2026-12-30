@@ -97,6 +97,23 @@ export function hostFromListenAddr(peer: Pick<PeerDetail, "host_ip" | "listen_ad
   return parseHostFromAddr(peer.listen_addr);
 }
 
+type PeerTelemetry = PeerDetail & {
+  process_rss_mb?: number;
+  process_commit_mb?: number;
+  host_ram_used_mb?: number;
+  host_ram_total_mb?: number | null;
+  standby_reason_code?: string | null;
+  outbound_wire_dtype?: string | null;
+  inbound_wire_dtype?: string | null;
+};
+
+function peerProcessRamMb(peer: PeerTelemetry): number {
+  if (peer.process_rss_mb !== undefined && Number(peer.process_rss_mb) > 0) {
+    return Number(peer.process_rss_mb);
+  }
+  return Number(peer.ram_used_mb || 0);
+}
+
 export function groupPeersByMachine(peers: readonly PeerDetail[]): MachineGroup[] {
   const byHost = new Map<string, PeerDetail[]>();
   for (const p of peers) {
@@ -105,23 +122,62 @@ export function groupPeersByMachine(peers: readonly PeerDetail[]): MachineGroup[
     if (bucket) bucket.push(p);
     else byHost.set(host, [p]);
   }
-  return Array.from(byHost.entries()).map(([hostIp, hostPeers]) => ({
-    hostIp,
-    totalRamMb: hostPeers.reduce((sum, p) => sum + Number(p.available_ram_mb || 0), 0),
-    totalVramMb: hostPeers.reduce((sum, p) => sum + Number(p.available_vram_mb || 0), 0),
-    peers: hostPeers,
-  }));
+  return Array.from(byHost.entries()).map(([hostIp, hostPeers]) => {
+    const hostTotals = hostPeers
+      .map((p) => Number((p as PeerTelemetry).host_ram_total_mb || 0))
+      .filter((v) => Number.isFinite(v) && v > 0);
+    const totalRamMb =
+      hostTotals.length > 0
+        ? Math.max(...hostTotals)
+        : hostPeers.reduce((sum, p) => sum + Number(p.available_ram_mb || 0), 0);
+    return {
+      hostIp,
+      totalRamMb,
+      totalVramMb: hostPeers.reduce((sum, p) => sum + Number(p.available_vram_mb || 0), 0),
+      peers: hostPeers,
+    };
+  });
 }
 
-export function resolveWirePrecision(peer: PeerDetail | undefined): {
+function precisionFromWireDtype(raw: string | null | undefined): {
+  precision: WirePrecision;
+  color: string;
+} | null {
+  const norm = String(raw || "").trim().toLowerCase();
+  if (!norm) return null;
+  if (norm === "int8_per_token" || norm === "int8") {
+    return { precision: "INT8", color: "var(--accent)" };
+  }
+  if (norm === "f16" || norm === "fp16" || norm === "bf16" || norm === "f32" || norm === "fp32") {
+    return { precision: "FP16", color: "var(--status-info)" };
+  }
+  if (norm === "int4" || norm === "hadamard_int4") {
+    return { precision: "INT4", color: "var(--status-warn)" };
+  }
+  return null;
+}
+
+export function resolveWirePrecision(
+  peer: PeerDetail | undefined,
+  direction: "outbound" | "inbound" = "outbound",
+): {
   precision: WirePrecision;
   color: string;
 } {
+  const telemetry = peer as PeerTelemetry | undefined;
+  const rawDtype =
+    direction === "inbound"
+      ? (telemetry?.inbound_wire_dtype ?? telemetry?.outbound_wire_dtype)
+      : (telemetry?.outbound_wire_dtype ?? telemetry?.inbound_wire_dtype);
+  const fromTelemetry = precisionFromWireDtype(rawDtype);
+  if (fromTelemetry) {
+    return fromTelemetry;
+  }
   const rtt = peer?.rtt_ms !== null && peer?.rtt_ms !== undefined ? Number(peer.rtt_ms) : Number.NaN;
   if (Number.isFinite(rtt) && rtt > 15) {
     return { precision: "INT4", color: "var(--status-warn)" };
   }
-  if (peer?.quantization_capable === false || (peer?.token_input && (!Number.isFinite(rtt) || rtt <= 15))) {
+  if (peer?.quantization_capable === false) {
     return { precision: "FP16", color: "var(--status-info)" };
   }
   return { precision: "INT8", color: "var(--accent)" };
@@ -249,8 +305,13 @@ function renderTopologySvg(
     if (!left || !right) continue;
     const x1 = padX + i * stepX + 42;
     const x2 = padX + (i + 1) * stepX - 42;
-    const p = peerById.get(right.id) ?? peerById.get(left.id);
-    const { precision, color } = resolveWirePrecision(p);
+    const leftPeer = peerById.get(left.id) as PeerTelemetry | undefined;
+    const rightPeer = peerById.get(right.id) as PeerTelemetry | undefined;
+    const { precision, color } = leftPeer?.outbound_wire_dtype
+      ? resolveWirePrecision(leftPeer, "outbound")
+      : rightPeer?.inbound_wire_dtype
+        ? resolveWirePrecision(rightPeer, "inbound")
+        : resolveWirePrecision(rightPeer ?? leftPeer);
     const pulsing = left.active || right.active;
     const midX = (x1 + x2) / 2;
     edges.push(
@@ -353,12 +414,15 @@ function renderInspector(inspectorEl: HTMLElement, peer: PeerDetail | null, tota
   const stageMetricsLine = intermediate
     ? `slice=[${Number(peer.layer_range?.start || 0)}, ${Number(peer.layer_range?.end || 0)}) · forward_steps=${Number(peer.forward_steps || 0)} · forwarded=${Number(peer.forwarded_tokens || 0)} · stage=intermediate`
     : `slice=[${Number(peer.layer_range?.start || 0)}, ${Number(peer.layer_range?.end || 0)}) · forward_steps=${Number(peer.forward_steps || 0)} · verified=${Number(peer.verified_tokens || 0)} · forwarded=${Number(peer.forwarded_tokens || 0)}`;
+  const procRamMb = peerProcessRamMb(peer as PeerTelemetry);
+  const standbyCode = (peer as PeerTelemetry).standby_reason_code;
+  const standbySuffix = standbyCode ? ` · standby=${escapeHtml(standbyCode)}` : "";
   inspectorEl.innerHTML = `
-    <div><strong>Node ${escapeHtml(peer.peer_id)}</strong> (${escapeHtml(peer.health_status || "HEALTHY")})</div>
+    <div><strong>Node ${escapeHtml(peer.peer_id)}</strong> (${escapeHtml(peer.health_status || "HEALTHY")})${standbySuffix}</div>
     <div>addr=${escapeHtml(peer.listen_addr || "local")} · role=${escapeHtml(peer.role || "Worker")} · mode=${escapeHtml(peer.execution_mode)}</div>
     <div>${stageMetricsLine}</div>
     <div>kv=${escapeHtml(peer.kv_quant_mode || "auto")} (${Number(peer.kv_compression_ratio || 1).toFixed(2)}x, saved=${Number(peer.kv_saved_bytes || 0)} B) · sessions=${Number(peer.active_sessions || 0)} · queue=${Number(peer.queue_depth || 0)}</div>
-    <div>cpu=${Number(peer.cpu_load_pct || 0).toFixed(1)}% · ram=${Number(peer.ram_used_mb || 0)}/${Number(peer.available_ram_mb || 0)} MB · vram=${Number(peer.available_vram_mb || 0)} MB · audit=${(Number(peer.audit_rate ?? 1) * 100).toFixed(1)}% · adapters=${escapeHtml(adapters)}</div>
+    <div>cpu=${Number(peer.cpu_load_pct || 0).toFixed(1)}% · ram=${procRamMb}/${Number(peer.available_ram_mb || 0)} MB · vram=${Number(peer.available_vram_mb || 0)} MB · audit=${(Number(peer.audit_rate ?? 1) * 100).toFixed(1)}% · adapters=${escapeHtml(adapters)}</div>
   `;
 }
 
@@ -394,9 +458,10 @@ function renderMachineCard(
           ? `${Number(peer.rtt_ms).toFixed(1)} ms`
           : "local";
       const offloadMs = Number((peer as PeerDetail & { offload_h2d_ms?: number }).offload_h2d_ms || 0);
+      const procRamMb = peerProcessRamMb(peer as PeerTelemetry);
       const telemetryLine = intermediate
-        ? `CPU ${Number(peer.cpu_load_pct || 0).toFixed(0)}% · RAM ${Number(peer.ram_used_mb || 0)}/${Number(peer.available_ram_mb || 0)} MB · fwd ${nowSteps} · offload ${offloadMs.toFixed(1)} ms · ${stepRate.toFixed(1)} steps/s`
-        : `CPU ${Number(peer.cpu_load_pct || 0).toFixed(0)}% · RAM ${Number(peer.ram_used_mb || 0)}/${Number(peer.available_ram_mb || 0)} MB · fwd ${nowSteps} · offload ${offloadMs.toFixed(1)} ms · ${tokRate.toFixed(1)} tok/s`;
+        ? `CPU ${Number(peer.cpu_load_pct || 0).toFixed(0)}% · RAM ${procRamMb}/${Number(peer.available_ram_mb || 0)} MB · fwd ${nowSteps} · offload ${offloadMs.toFixed(1)} ms · ${stepRate.toFixed(1)} steps/s`
+        : `CPU ${Number(peer.cpu_load_pct || 0).toFixed(0)}% · RAM ${procRamMb}/${Number(peer.available_ram_mb || 0)} MB · fwd ${nowSteps} · offload ${offloadMs.toFixed(1)} ms · ${tokRate.toFixed(1)} tok/s`;
       return `
         <div class="${sel}" data-peer-id="${escapeHtml(peer.peer_id)}">
           <div>

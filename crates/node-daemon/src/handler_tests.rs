@@ -801,6 +801,8 @@ async fn handler_negotiates_aswt_int8_with_v1_peer_and_falls_back_to_fp16_for_le
         .await
         .unwrap();
     h.attach_network(&net);
+    net.registry()
+        .configure_coordinator(None, 5000, false, true);
 
     let mut v1_cap = protocol::PeerCapability {
         peer_id: "peer-v1".to_string(),
@@ -1127,6 +1129,144 @@ async fn chained_two_stage_forward_reports_both_stages_compute_micros_network_mi
             assert_eq!(s1.outbound_wire_dtype, None);
             assert_eq!(s1.outbound_wire_bytes, 0);
             assert_eq!(resp.compute_micros, s0.compute_micros + s1.compute_micros);
+        }
+        other => panic!("expected ForwardResponse, got {other:?}"),
+    }
+
+    net0.shutdown().await;
+    net1.shutdown().await;
+}
+
+#[tokio::test]
+async fn forward_respects_negotiated_target_wire_dtype_when_wire_dtype_is_none_and_mode_is_auto() {
+    use control_plane::NetworkDiscovery;
+    let mut e0 = MockBackend::new().with_reference_target();
+    e0.load_layer_slice(0, 12).await.unwrap();
+    let h0 = Arc::new(
+        NodeHandler::new(
+            Arc::new(Mutex::new(Box::new(e0))),
+            Arc::new(RwLock::new(Some(LayerRange { start: 0, end: 12 }))),
+            Arc::new(ActivationQuantizer::new(128)),
+            true,
+        )
+        .with_total_layers(28)
+        .with_wire_quant_mode(protocol::WireQuantMode::Auto)
+        .with_prefer_lan_fp16(),
+    );
+    let mut e1 = MockBackend::new().with_reference_target();
+    e1.load_layer_slice(12, 28).await.unwrap();
+    let h1 = Arc::new(
+        NodeHandler::new(
+            Arc::new(Mutex::new(Box::new(e1))),
+            Arc::new(RwLock::new(Some(LayerRange { start: 12, end: 28 }))),
+            Arc::new(ActivationQuantizer::new(128)),
+            true,
+        )
+        .with_total_layers(28)
+        .with_wire_quant_mode(protocol::WireQuantMode::Auto),
+    );
+
+    let net_cfg = |total_layers: u16, simulated_rtt_ms: u64| control_plane::NetworkConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        plan: control_plane::LayerPlan {
+            total_layers,
+            layer_mem_mb: 512,
+            max_slice_layers: total_layers,
+            vocab_fingerprint: 0,
+        },
+        lan_discovery: false,
+        dns_seeds: Vec::new(),
+        transport: control_plane::TransportConfig {
+            simulated_rtt_ms,
+            ..control_plane::TransportConfig::default()
+        },
+        ..control_plane::NetworkConfig::default()
+    };
+    let mut net0 = control_plane::ControlPlaneNetwork::start(net_cfg(28, 4), h0.clone())
+        .await
+        .unwrap();
+    let net1 = control_plane::ControlPlaneNetwork::start(net_cfg(28, 0), h1.clone())
+        .await
+        .unwrap();
+    h0.attach_network(&net0);
+    h1.attach_network(&net1);
+
+    let addr1 = net1.local_addr().unwrap();
+    net0.bootstrap(vec![format!("{}@{}", net1.local_peer_id(), addr1)])
+        .await
+        .unwrap();
+    // Register remote-host IP so WireCodecNegotiator chooses Int8PerToken (not same-host F16).
+    let cap1 = protocol::PeerCapability {
+        peer_id: net1.local_peer_id().clone(),
+        available_ram_mb: 8192,
+        available_vram_mb: 8192,
+        compute_score: 1.0,
+        rtt_bucket_ms: 2,
+        layer_range: LayerRange { start: 12, end: 28 },
+        execution_mode: protocol::ExecutionMode::TensorSlice,
+        specialization: protocol::ComputeSpecialization::default(),
+        quantization_capable: true,
+        listen_addr: "192.168.0.180:7777".to_string(),
+        token_input: false,
+        vocab_fingerprint: 0,
+        total_layers: Some(28),
+        activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+        uptime_pct: 1.0,
+        answers_subqueries: false,
+        advertised_models: Vec::new(),
+        advertised_adapters: Vec::new(),
+        build_sha: None,
+        compiled_backends: Vec::new(),
+    };
+    net0.registry()
+        .register(
+            net1.local_peer_id(),
+            protocol::PeerRegister {
+                admission: None,
+                capability: cap1,
+                role: protocol::NodeRole::ComputeWorker,
+                load: protocol::LoadMetrics::default(),
+                knowledge: None,
+                kv_prefix_bloom: Vec::new(),
+                kv_block_tokens: 16,
+                allocation_request: protocol::AllocationRequest::Auto,
+                hardware: None,
+                link_rtt_ms: None,
+            },
+        )
+        .unwrap();
+
+    let req = Message::ForwardRequest(ForwardRequest {
+        session_id: SessionId(708),
+        sequence_offset: SequenceOffset(0),
+        layer_range: LayerRange { start: 0, end: 12 },
+        activations: TensorPayload::from_f32(vec![1, 2, 16], &[0.25f32; 32]),
+        remaining_hops: vec![protocol::PipelineHop {
+            peer_id: net1.local_peer_id().clone(),
+            listen_addr: addr1.to_string(),
+            layer_range: LayerRange { start: 12, end: 28 },
+        }],
+        verify_draft_tokens: Some(vec![1]),
+        discard_output: false,
+        repetition_penalty: 1.0,
+        penalty_tokens: Vec::new(),
+        draft_id: None,
+        draft_probs: Vec::new(),
+        adapter_id: None,
+        early_exit_threshold: 1.0,
+        grammar: None,
+        prompt_token_len: 0,
+        wire_dtype: None,
+    });
+
+    let reply = h0.handle(&"gateway-peer".into(), req).await;
+    match reply {
+        Message::ForwardResponse(resp) => {
+            assert_eq!(resp.stage_telemetry.len(), 2);
+            assert_eq!(
+                resp.stage_telemetry[0].outbound_wire_dtype,
+                Some(protocol::WireDType::Int8PerToken)
+            );
         }
         other => panic!("expected ForwardResponse, got {other:?}"),
     }

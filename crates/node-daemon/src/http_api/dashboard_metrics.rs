@@ -327,17 +327,24 @@ pub(super) async fn status(
                 extracted_host
             };
             let path_snap = state.net.peer_path_snapshot(&p.peer_id);
-            let (offload_h2d_ms, ram_offloaded_layers) = state
-                .stage_telemetry_totals
-                .lock()
-                .ok()
-                .and_then(|totals| {
-                    totals
-                        .iter()
-                        .find(|((pid, _), _)| pid == &p.peer_id)
-                        .map(|(_, t)| (t.offload_h2d_ms, t.ram_offloaded_layers))
-                })
-                .unwrap_or((0.0, 0));
+            let (offload_h2d_ms, ram_offloaded_layers, outbound_wire_dtype, inbound_wire_dtype) =
+                state
+                    .stage_telemetry_totals
+                    .lock()
+                    .ok()
+                    .and_then(|totals| {
+                        totals.iter().find(|((pid, _), _)| pid == &p.peer_id).map(
+                            |(_, t)| {
+                                (
+                                    t.offload_h2d_ms,
+                                    t.ram_offloaded_layers,
+                                    t.outbound_wire_dtype.clone(),
+                                    t.inbound_wire_dtype.clone(),
+                                )
+                            },
+                        )
+                    })
+                    .unwrap_or((0.0, 0, None, None));
             let mut entry = json!({
                 "peer_id": p.peer_id,
                 "is_local": p.peer_id == state.local_peer_id,
@@ -381,6 +388,11 @@ pub(super) async fn status(
                 "advertised_adapters": p.advertised_adapters.iter().map(|a| &a.adapter_id).collect::<Vec<_>>(),
             });
             if let Some(obj) = entry.as_object_mut() {
+                obj.insert("process_rss_mb".to_string(), json!(info.load.process_rss_mb));
+                obj.insert("process_commit_mb".to_string(), json!(info.load.process_commit_mb));
+                obj.insert("host_ram_used_mb".to_string(), json!(info.load.host_ram_used_mb));
+                obj.insert("outbound_wire_dtype".to_string(), json!(outbound_wire_dtype));
+                obj.insert("inbound_wire_dtype".to_string(), json!(inbound_wire_dtype));
                 obj.insert("build_sha".to_string(), json!(p.build_sha));
                 obj.insert("compiled_backends".to_string(), json!(p.compiled_backends));
                 let assign = coord_snap.assignments.get(&p.peer_id);
@@ -410,6 +422,14 @@ pub(super) async fn status(
                     "standby_reason".to_string(),
                     json!(assign.and_then(|a| a.standby_reason.clone())),
                 );
+                obj.insert(
+                    "standby_reason_code".to_string(),
+                    json!(assign.and_then(|a| a.standby_reason_code.map(|r| r.as_str()))),
+                );
+                obj.insert(
+                    "host_ram_total_mb".to_string(),
+                    json!(hw.map(|h| h.ram_total_mb)),
+                );
                 obj.insert("link_rtt_ms".to_string(), json!(link_rtt.or_else(|| info.rtt_ms.map(|v| v as f32))));
             }
             entry
@@ -418,7 +438,7 @@ pub(super) async fn status(
 
     for q_id in reg.quarantined_peers() {
         if !infos.iter().any(|i| i.capability.peer_id == q_id) {
-            peer_details.push(json!({
+            let mut q_entry = json!({
                 "peer_id": q_id,
                 "is_local": false,
                 "listen_addr": "",
@@ -456,7 +476,17 @@ pub(super) async fn status(
                 "advertised_adapters": [],
                 "build_sha": Value::Null,
                 "compiled_backends": [],
-            }));
+            });
+            if let Some(obj) = q_entry.as_object_mut() {
+                obj.insert("process_rss_mb".to_string(), json!(0));
+                obj.insert("process_commit_mb".to_string(), json!(0));
+                obj.insert("host_ram_used_mb".to_string(), json!(0));
+                obj.insert("host_ram_total_mb".to_string(), Value::Null);
+                obj.insert("standby_reason_code".to_string(), Value::Null);
+                obj.insert("outbound_wire_dtype".to_string(), Value::Null);
+                obj.insert("inbound_wire_dtype".to_string(), Value::Null);
+            }
+            peer_details.push(q_entry);
         }
     }
 
@@ -627,6 +657,14 @@ pub(super) async fn status(
         obj.insert(
             "planner_state".to_string(),
             json!(coord_snap.planner_state.as_str()),
+        );
+        obj.insert(
+            "planner_objective".to_string(),
+            json!(coord_snap.objective.as_str()),
+        );
+        obj.insert(
+            "overlapping_layer_count".to_string(),
+            json!(coord_snap.overlapping_layer_count),
         );
         obj.insert(
             "layer_overlaps".to_string(),
@@ -1012,7 +1050,7 @@ pub(super) async fn metrics(
         state
             .stage_telemetry_totals
             .lock()
-            .map(|g| g.iter().map(|(k, v)| (k.clone(), *v)).collect())
+            .map(|g| g.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
             .unwrap_or_default();
     for stage in &stages {
         let lr = format!("[{}..{})", stage.layer_range.start, stage.layer_range.end);

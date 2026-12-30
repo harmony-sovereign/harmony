@@ -58,12 +58,14 @@ use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use zeroize::Zeroizing;
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct StageTelemetryTotal {
     pub(super) compute_secs: f64,
     pub(super) net_secs: f64,
     pub(super) offload_h2d_ms: f32,
     pub(super) ram_offloaded_layers: u16,
+    pub(super) outbound_wire_dtype: Option<String>,
+    pub(super) inbound_wire_dtype: Option<String>,
 }
 
 type StageTelemetryTotals = std::collections::HashMap<(String, String), StageTelemetryTotal>;
@@ -591,6 +593,7 @@ impl HttpApiState {
         self.last_cross_host_hops
             .store(completion.cross_host_hops as u64, Ordering::Relaxed);
         if let Ok(mut totals) = self.stage_telemetry_totals.lock() {
+            let mut prev_outbound: Option<String> = None;
             for stage in &completion.stages {
                 let entry = totals
                     .entry((stage.peer_id.clone(), stage.layer_range.clone()))
@@ -599,6 +602,13 @@ impl HttpApiState {
                 entry.net_secs += (stage.network_rtt_ms / 1000.0).max(0.0);
                 entry.offload_h2d_ms = stage.offload_h2d_ms;
                 entry.ram_offloaded_layers = stage.ram_offloaded_layers;
+                if stage.wire_dtype.is_some() {
+                    entry.outbound_wire_dtype = stage.wire_dtype.clone();
+                }
+                if prev_outbound.is_some() {
+                    entry.inbound_wire_dtype = prev_outbound.clone();
+                }
+                prev_outbound = stage.wire_dtype.clone();
             }
         }
     }

@@ -1385,9 +1385,17 @@
       ).map((p) => Number(p.rtt_ms)).filter((v) => Number.isFinite(v))
     );
     const covPct = totalLayers > 0 ? Math.min(100, Math.round(coverage.covered / totalLayers * 100)) : 0;
-    const hasOverlap = (coverage.overlaps?.length ?? 0) > 0;
+    const computedOverlapLayers = (coverage.overlaps ?? []).reduce(
+      (sum, r) => sum + Math.max(0, r.end - r.start),
+      0
+    );
+    const statusOverlapCount = Number(
+      status.overlapping_layer_count ?? 0
+    );
+    const overlappingLayerCount = Number.isFinite(statusOverlapCount) && statusOverlapCount > 0 ? statusOverlapCount : computedOverlapLayers;
+    const hasOverlap = overlappingLayerCount > 0;
     const hasGap = coverage.gaps.length > 0;
-    const covSub = coverage.covered === 0 ? "Waiting for layer assignments" : hasOverlap && hasGap ? `${coverage.gaps.length} gap(s) and ${coverage.overlaps.length} overlap(s) detected` : hasOverlap ? `Overlap on ${coverage.overlaps.length} layer(s)` : totalLayers > 0 && coverage.covered >= totalLayers ? "Every transformer layer is assigned" : `${coverage.gaps.length} uncovered gap(s) \xB7 /readyz warming up`;
+    const covSub = coverage.covered === 0 ? "Waiting for layer assignments" : hasOverlap && hasGap ? `${coverage.gaps.length} gap(s) and ${overlappingLayerCount} overlapping layer(s) detected` : hasOverlap ? `Overlap on ${overlappingLayerCount} layer(s)` : totalLayers > 0 && coverage.covered >= totalLayers ? "Every transformer layer is assigned" : `${coverage.gaps.length} uncovered gap(s) \xB7 /readyz warming up`;
     const covBarClass = coverage.covered === 0 ? "bad" : hasGap || hasOverlap ? "warn" : "";
     const rttDisplay = Number.isFinite(meanRtt) ? `${meanRtt.toFixed(1)} ms` : "Local only";
     const rttSub = !Number.isFinite(meanRtt) ? "In-process execution" : meanRtt < 10 ? "Target < 10 ms LAN" : meanRtt <= 50 ? "Elevated RTT \xB7 check Wi-Fi or link" : "High RTT \xB7 > 50 ms";
@@ -1587,6 +1595,12 @@
     }
     return parseHostFromAddr(peer.listen_addr);
   }
+  function peerProcessRamMb(peer) {
+    if (peer.process_rss_mb !== void 0 && Number(peer.process_rss_mb) > 0) {
+      return Number(peer.process_rss_mb);
+    }
+    return Number(peer.ram_used_mb || 0);
+  }
   function groupPeersByMachine(peers) {
     const byHost = /* @__PURE__ */ new Map();
     for (const p of peers) {
@@ -1595,19 +1609,43 @@
       if (bucket) bucket.push(p);
       else byHost.set(host, [p]);
     }
-    return Array.from(byHost.entries()).map(([hostIp, hostPeers]) => ({
-      hostIp,
-      totalRamMb: hostPeers.reduce((sum, p) => sum + Number(p.available_ram_mb || 0), 0),
-      totalVramMb: hostPeers.reduce((sum, p) => sum + Number(p.available_vram_mb || 0), 0),
-      peers: hostPeers
-    }));
+    return Array.from(byHost.entries()).map(([hostIp, hostPeers]) => {
+      const hostTotals = hostPeers.map((p) => Number(p.host_ram_total_mb || 0)).filter((v) => Number.isFinite(v) && v > 0);
+      const totalRamMb = hostTotals.length > 0 ? Math.max(...hostTotals) : hostPeers.reduce((sum, p) => sum + Number(p.available_ram_mb || 0), 0);
+      return {
+        hostIp,
+        totalRamMb,
+        totalVramMb: hostPeers.reduce((sum, p) => sum + Number(p.available_vram_mb || 0), 0),
+        peers: hostPeers
+      };
+    });
   }
-  function resolveWirePrecision(peer) {
+  function precisionFromWireDtype(raw) {
+    const norm = String(raw || "").trim().toLowerCase();
+    if (!norm) return null;
+    if (norm === "int8_per_token" || norm === "int8") {
+      return { precision: "INT8", color: "var(--accent)" };
+    }
+    if (norm === "f16" || norm === "fp16" || norm === "bf16" || norm === "f32" || norm === "fp32") {
+      return { precision: "FP16", color: "var(--status-info)" };
+    }
+    if (norm === "int4" || norm === "hadamard_int4") {
+      return { precision: "INT4", color: "var(--status-warn)" };
+    }
+    return null;
+  }
+  function resolveWirePrecision(peer, direction = "outbound") {
+    const telemetry = peer;
+    const rawDtype = direction === "inbound" ? telemetry?.inbound_wire_dtype ?? telemetry?.outbound_wire_dtype : telemetry?.outbound_wire_dtype ?? telemetry?.inbound_wire_dtype;
+    const fromTelemetry = precisionFromWireDtype(rawDtype);
+    if (fromTelemetry) {
+      return fromTelemetry;
+    }
     const rtt = peer?.rtt_ms !== null && peer?.rtt_ms !== void 0 ? Number(peer.rtt_ms) : Number.NaN;
     if (Number.isFinite(rtt) && rtt > 15) {
       return { precision: "INT4", color: "var(--status-warn)" };
     }
-    if (peer?.quantization_capable === false || peer?.token_input && (!Number.isFinite(rtt) || rtt <= 15)) {
+    if (peer?.quantization_capable === false) {
       return { precision: "FP16", color: "var(--status-info)" };
     }
     return { precision: "INT8", color: "var(--accent)" };
@@ -1712,8 +1750,9 @@
       if (!left || !right) continue;
       const x1 = padX + i * stepX + 42;
       const x2 = padX + (i + 1) * stepX - 42;
-      const p = peerById.get(right.id) ?? peerById.get(left.id);
-      const { precision, color } = resolveWirePrecision(p);
+      const leftPeer = peerById.get(left.id);
+      const rightPeer = peerById.get(right.id);
+      const { precision, color } = leftPeer?.outbound_wire_dtype ? resolveWirePrecision(leftPeer, "outbound") : rightPeer?.inbound_wire_dtype ? resolveWirePrecision(rightPeer, "inbound") : resolveWirePrecision(rightPeer ?? leftPeer);
       const pulsing = left.active || right.active;
       const midX = (x1 + x2) / 2;
       edges.push(
@@ -1781,12 +1820,15 @@
     const adapters = Array.isArray(peer.advertised_adapters) && peer.advertised_adapters.length ? peer.advertised_adapters.join(", ") : "none";
     const intermediate = isIntermediatePipelineStage(peer, totalLayers);
     const stageMetricsLine = intermediate ? `slice=[${Number(peer.layer_range?.start || 0)}, ${Number(peer.layer_range?.end || 0)}) \xB7 forward_steps=${Number(peer.forward_steps || 0)} \xB7 forwarded=${Number(peer.forwarded_tokens || 0)} \xB7 stage=intermediate` : `slice=[${Number(peer.layer_range?.start || 0)}, ${Number(peer.layer_range?.end || 0)}) \xB7 forward_steps=${Number(peer.forward_steps || 0)} \xB7 verified=${Number(peer.verified_tokens || 0)} \xB7 forwarded=${Number(peer.forwarded_tokens || 0)}`;
+    const procRamMb = peerProcessRamMb(peer);
+    const standbyCode = peer.standby_reason_code;
+    const standbySuffix = standbyCode ? ` \xB7 standby=${escapeHtml(standbyCode)}` : "";
     inspectorEl.innerHTML = `
-    <div><strong>Node ${escapeHtml(peer.peer_id)}</strong> (${escapeHtml(peer.health_status || "HEALTHY")})</div>
+    <div><strong>Node ${escapeHtml(peer.peer_id)}</strong> (${escapeHtml(peer.health_status || "HEALTHY")})${standbySuffix}</div>
     <div>addr=${escapeHtml(peer.listen_addr || "local")} \xB7 role=${escapeHtml(peer.role || "Worker")} \xB7 mode=${escapeHtml(peer.execution_mode)}</div>
     <div>${stageMetricsLine}</div>
     <div>kv=${escapeHtml(peer.kv_quant_mode || "auto")} (${Number(peer.kv_compression_ratio || 1).toFixed(2)}x, saved=${Number(peer.kv_saved_bytes || 0)} B) \xB7 sessions=${Number(peer.active_sessions || 0)} \xB7 queue=${Number(peer.queue_depth || 0)}</div>
-    <div>cpu=${Number(peer.cpu_load_pct || 0).toFixed(1)}% \xB7 ram=${Number(peer.ram_used_mb || 0)}/${Number(peer.available_ram_mb || 0)} MB \xB7 vram=${Number(peer.available_vram_mb || 0)} MB \xB7 audit=${(Number(peer.audit_rate ?? 1) * 100).toFixed(1)}% \xB7 adapters=${escapeHtml(adapters)}</div>
+    <div>cpu=${Number(peer.cpu_load_pct || 0).toFixed(1)}% \xB7 ram=${procRamMb}/${Number(peer.available_ram_mb || 0)} MB \xB7 vram=${Number(peer.available_vram_mb || 0)} MB \xB7 audit=${(Number(peer.audit_rate ?? 1) * 100).toFixed(1)}% \xB7 adapters=${escapeHtml(adapters)}</div>
   `;
   }
   function renderMachineCard(group, totalLayers, selectedPeerId2, peerCounters2) {
@@ -1806,7 +1848,8 @@
       const stageLabel = layerCount > 0 ? `Layers ${start} to ${end - 1} \xB7 --layers ${start}-${end}` : peer.role || "Gateway";
       const rttLabel = peer.rtt_ms !== null && Number.isFinite(Number(peer.rtt_ms)) ? `${Number(peer.rtt_ms).toFixed(1)} ms` : "local";
       const offloadMs = Number(peer.offload_h2d_ms || 0);
-      const telemetryLine = intermediate ? `CPU ${Number(peer.cpu_load_pct || 0).toFixed(0)}% \xB7 RAM ${Number(peer.ram_used_mb || 0)}/${Number(peer.available_ram_mb || 0)} MB \xB7 fwd ${nowSteps} \xB7 offload ${offloadMs.toFixed(1)} ms \xB7 ${stepRate.toFixed(1)} steps/s` : `CPU ${Number(peer.cpu_load_pct || 0).toFixed(0)}% \xB7 RAM ${Number(peer.ram_used_mb || 0)}/${Number(peer.available_ram_mb || 0)} MB \xB7 fwd ${nowSteps} \xB7 offload ${offloadMs.toFixed(1)} ms \xB7 ${tokRate.toFixed(1)} tok/s`;
+      const procRamMb = peerProcessRamMb(peer);
+      const telemetryLine = intermediate ? `CPU ${Number(peer.cpu_load_pct || 0).toFixed(0)}% \xB7 RAM ${procRamMb}/${Number(peer.available_ram_mb || 0)} MB \xB7 fwd ${nowSteps} \xB7 offload ${offloadMs.toFixed(1)} ms \xB7 ${stepRate.toFixed(1)} steps/s` : `CPU ${Number(peer.cpu_load_pct || 0).toFixed(0)}% \xB7 RAM ${procRamMb}/${Number(peer.available_ram_mb || 0)} MB \xB7 fwd ${nowSteps} \xB7 offload ${offloadMs.toFixed(1)} ms \xB7 ${tokRate.toFixed(1)} tok/s`;
       return `
         <div class="${sel}" data-peer-id="${escapeHtml(peer.peer_id)}">
           <div>

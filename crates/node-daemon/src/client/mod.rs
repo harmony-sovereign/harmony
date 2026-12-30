@@ -813,9 +813,10 @@ impl SwarmClient {
                     }
                 }
             }
-        } else if route.first().is_some_and(|s| s.token_input) {
-            Some(self.cfg.wire_dtype)
         } else {
+            // Do not force `F16` onto downstream worker-to-worker hops when neither
+            // `--wire-dtype` nor `--wire-quant` was explicitly requested; let each
+            // stage negotiate per-hop via `WireCodecNegotiator`.
             None
         }
     }

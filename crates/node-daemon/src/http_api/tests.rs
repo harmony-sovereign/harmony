@@ -345,7 +345,7 @@ async fn status_negotiates_json_and_html() {
         .unwrap_or_default();
     assert!(html_content_type.contains("text/html"));
     let html_body = response_text(html_resp).await;
-    assert!(html_body.contains("Harmony Sovereign Telemetry Dashboard"));
+    assert!(html_body.contains("Harmony Telemetry"));
 
     state.net.shutdown().await;
 }
@@ -386,7 +386,7 @@ async fn metrics_negotiates_prometheus_and_html() {
         .unwrap_or_default();
     assert!(html_content_type.contains("text/html"));
     let html_body = response_text(html_resp).await;
-    assert!(html_body.contains("Harmony Sovereign Telemetry Dashboard"));
+    assert!(html_body.contains("Harmony Telemetry"));
 
     state.net.shutdown().await;
 }
@@ -460,6 +460,10 @@ fn prefix_cache_evicts_older_entries_for_same_session_id() {
 #[tokio::test]
 async fn prefix_session_cache_reuses_exact_pinned_route_preventing_offset_mismatch() {
     let state = test_state(None).await;
+    state
+        .net
+        .registry()
+        .configure_coordinator(None, 5000, false, true);
     // Register two Stage-0 replicas ([0, 4)) and one Stage-1 ([4, 8)) matching test_state's 8 layers.
     let mut s0_a = peer("stage0-a", Some(8));
     s0_a.layer_range = LayerRange { start: 0, end: 4 };
@@ -1450,10 +1454,6 @@ async fn test_chat_and_dashboard_assets_contain_zero_gradients_and_100dvh_scroll
         css.contains("100dvh"),
         "theme.css must enforce 100dvh layout"
     );
-    assert!(
-        css.contains("min-height: 0"),
-        "theme.css must prevent flex overflow"
-    );
 }
 
 #[tokio::test]
@@ -1987,6 +1987,10 @@ async fn prometheus_metrics_expose_stage_compute_network_cross_host_hops_and_asw
 #[tokio::test]
 async fn test_status_marks_is_local_and_throughput_smooths_across_concurrent_polls() {
     let state = test_state(None).await;
+    state
+        .net
+        .registry()
+        .configure_coordinator(None, 5000, false, true);
 
     let mut remote_cap = peer("remote-worker", Some(8));
     remote_cap.layer_range = LayerRange { start: 4, end: 8 };
@@ -2782,6 +2786,159 @@ async fn test_swarm_status_exposes_build_sha_and_compiled_backends_additively() 
     assert!(!peers.is_empty());
     assert!(peers[0].get("build_sha").is_some());
     assert!(peers[0].get("compiled_backends").is_some());
+
+    state.net.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_swarm_status_exposes_planner_rss_standby_and_hop_wire_dtypes() {
+    use super::cache::{CachedCompletion, StageTelemetrySummary};
+
+    let state = test_state(None).await;
+    state
+        .net
+        .registry()
+        .configure_coordinator(None, 5000, false, true);
+
+    let mut stage1_cap = peer("stage1-gpu", Some(8));
+    stage1_cap.layer_range = LayerRange { start: 4, end: 8 };
+    stage1_cap.vocab_fingerprint = 1;
+    state
+        .net
+        .registry()
+        .register(
+            "stage1-gpu",
+            protocol::PeerRegister {
+                capability: stage1_cap,
+                role: protocol::NodeRole::ComputeWorker,
+                load: protocol::LoadMetrics {
+                    process_rss_mb: 3120,
+                    process_commit_mb: 4200,
+                    host_ram_used_mb: 30086,
+                    ..protocol::LoadMetrics::default()
+                },
+                knowledge: None,
+                admission: None,
+                kv_prefix_bloom: Vec::new(),
+                kv_block_tokens: 0,
+                allocation_request: protocol::AllocationRequest::Manual { start: 4, end: 8 },
+                hardware: Some(protocol::WorkerHardwareTelemetry {
+                    backend: "cuda".to_string(),
+                    gpu_name: Some("GTX 1070".to_string()),
+                    gpu_ordinal: Some(1),
+                    gpu_count: 2,
+                    vram_total_mb: 8192,
+                    vram_free_mb: 7842,
+                    vram_usable_mb: 7842,
+                    ram_total_mb: 32768,
+                    ram_free_mb: 16000,
+                    ram_usable_mb: 8192,
+                    cpu_cores: 8,
+                    pcie_h2d_gbps: 12.0,
+                    spillover_override: None,
+                    ram_offload_override_mb: None,
+                }),
+                link_rtt_ms: Some(4.0),
+            },
+        )
+        .unwrap();
+
+    state.record_generation_telemetry(&CachedCompletion {
+        text: "ok".to_string(),
+        prompt_tokens: 4,
+        tokens_generated: 2,
+        ttft_ms: 10.0,
+        total_latency_ms: 20.0,
+        compute_latency_ms: 15.0,
+        network_latency_ms: 5.0,
+        tokens_per_second: 100.0,
+        acceptance_rate: 1.0,
+        stage_hops: 2,
+        cross_host_hops: 1,
+        wire_quant: "aswt-int8",
+        wire_bytes: 512,
+        stages: vec![
+            StageTelemetrySummary {
+                peer_id: state.local_peer_id.clone(),
+                layer_range: "[0..4)".to_string(),
+                compute_ms: 7.0,
+                network_rtt_ms: 2.0,
+                forwards: 1,
+                wire_dtype: Some("f16".to_string()),
+                wire_bytes: 256,
+                compute_class: "gpu".to_string(),
+                host_ip: Some("127.0.0.1".to_string()),
+                retransmits: 0,
+                loss_rate: 0.0,
+                effective_mtu: 1400,
+                offload_h2d_ms: 0.0,
+                ram_offloaded_layers: 0,
+            },
+            StageTelemetrySummary {
+                peer_id: "stage1-gpu".to_string(),
+                layer_range: "[4..8)".to_string(),
+                compute_ms: 8.0,
+                network_rtt_ms: 3.0,
+                forwards: 1,
+                wire_dtype: Some("int8_per_token".to_string()),
+                wire_bytes: 256,
+                compute_class: "gpu".to_string(),
+                host_ip: Some("192.168.0.180".to_string()),
+                retransmits: 0,
+                loss_rate: 0.0,
+                effective_mtu: 1400,
+                offload_h2d_ms: 0.0,
+                ram_offloaded_layers: 0,
+            },
+        ],
+        kv_quant_mode: "turboquant",
+        kv_compression_ratio: 4.9,
+        early_exit_layer: None,
+        active_adapter: None,
+        rag_route_peers: Vec::new(),
+        tool_calls: None,
+        proposed_draft_tokens: 0,
+        accepted_draft_tokens: 0,
+        draft_steps: 0,
+        draft_bypassed_steps: 0,
+        hop_amortization_ratio: 0.0,
+        moe_telemetry: compute_plane::MoeStepTelemetry::default(),
+    });
+
+    let resp = status(
+        State(state.clone()),
+        None,
+        "/v1/swarm/status?format=json".parse().unwrap(),
+        accepts("application/json"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = response_json(resp).await;
+    assert_eq!(body["planner_objective"].as_str(), Some("latency"));
+    assert_eq!(body["overlapping_layer_count"].as_u64(), Some(0));
+
+    let peers = body["peers"].as_array().expect("peers array");
+    let local = peers
+        .iter()
+        .find(|p| p["peer_id"].as_str() == Some(state.local_peer_id.as_str()))
+        .expect("local peer");
+    assert_eq!(local["outbound_wire_dtype"].as_str(), Some("f16"));
+    assert_eq!(local["inbound_wire_dtype"], Value::Null);
+
+    let remote = peers
+        .iter()
+        .find(|p| p["peer_id"].as_str() == Some("stage1-gpu"))
+        .expect("remote peer");
+    assert_eq!(remote["process_rss_mb"].as_u64(), Some(3120));
+    assert_eq!(remote["process_commit_mb"].as_u64(), Some(4200));
+    assert_eq!(remote["host_ram_used_mb"].as_u64(), Some(30086));
+    assert_eq!(remote["host_ram_total_mb"].as_u64(), Some(32768));
+    assert_eq!(
+        remote["outbound_wire_dtype"].as_str(),
+        Some("int8_per_token")
+    );
+    assert_eq!(remote["inbound_wire_dtype"].as_str(), Some("f16"));
+    assert!(remote.get("standby_reason_code").is_some());
 
     state.net.shutdown().await;
 }

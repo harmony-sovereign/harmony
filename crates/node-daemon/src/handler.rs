@@ -542,18 +542,27 @@ impl NodeHandler {
         terminal: bool,
         wire_dtype: WireDType,
     ) -> Result<TensorPayload, Box<Message>> {
-        if terminal || payload.dtype != DataType::Fp32 || wire_dtype == WireDType::F32 {
+        if terminal || payload.dtype == wire_dtype.to_data_type() {
             return Ok(payload);
+        }
+        if wire_dtype == WireDType::F32 {
+            return self.to_engine_input(payload).await;
         }
         tokio::task::spawn_blocking(move || {
             let seq = payload.sequence_offset;
-            let values = payload.to_f32()?;
+            let f32_payload = if payload.dtype == DataType::Fp32 {
+                payload
+            } else {
+                ActivationQuantizer::dequantize_payload(&payload)
+                    .map_err(|e| ProtocolError::InvalidActivation(e.to_string()))?
+            };
+            let values = f32_payload.to_f32()?;
             let encoded = match wire_dtype {
-                WireDType::F32 => return Ok(payload),
-                WireDType::F16 => TensorPayload::from_f16(payload.shape, &values),
-                WireDType::Bf16 => TensorPayload::from_bf16(payload.shape, &values)?,
+                WireDType::F32 => return Ok(f32_payload),
+                WireDType::F16 => TensorPayload::from_f16(f32_payload.shape, &values),
+                WireDType::Bf16 => TensorPayload::from_bf16(f32_payload.shape, &values)?,
                 WireDType::Int8PerToken => {
-                    TensorPayload::from_int8_per_token(payload.shape, &values)?
+                    TensorPayload::from_int8_per_token(f32_payload.shape, &values)?
                 }
             };
             Ok::<_, ProtocolError>(encoded.with_sequence_offset(seq))
@@ -954,6 +963,14 @@ impl NodeHandler {
         } else if self.wire_quant_mode == WireQuantMode::Int8 {
             match self
                 .to_explicit_wire(output, terminal, WireDType::Int8PerToken)
+                .await
+            {
+                Ok(a) => a,
+                Err(e) => return *e,
+            }
+        } else if self.network().is_some() {
+            match self
+                .to_explicit_wire(output, terminal, target_wire_dtype)
                 .await
             {
                 Ok(a) => a,

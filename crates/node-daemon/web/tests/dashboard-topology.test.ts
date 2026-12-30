@@ -600,4 +600,150 @@ describe("Dashboard Topology & ExponentialBackoffPoller (Phase 8 Red->Green)", (
     expect(inspectorEl.textContent).toContain("stage=intermediate");
     expect(inspectorEl.textContent).not.toContain("verified=0");
   });
+
+  it("renders exact overlapping_layer_count (28), per-process RSS vs pledge, standby_reason_code, and per-hop wire codec labels", () => {
+    const kpisEl = document.createElement("div");
+    kpisEl.id = "kpis";
+    const summaryEl = document.createElement("div");
+    summaryEl.id = "cluster-summary-line";
+    document.body.append(kpisEl, summaryEl);
+
+    const stage0 = makePeer({
+      peer_id: "9b9b336f-gpu",
+      listen_addr: "192.168.0.180:7777",
+      host_ip: "192.168.0.180",
+      layer_range: { start: 0, end: 28 },
+      token_input: true,
+      quantization_capable: true,
+      rtt_ms: 4.0,
+      available_ram_mb: 8192,
+      available_vram_mb: 7842,
+      ram_used_mb: 30086,
+      // Extended telemetry fields from H4 /v1/swarm/status
+      ...({
+        process_rss_mb: 3120,
+        process_commit_mb: 4200,
+        host_ram_used_mb: 30086,
+        host_ram_total_mb: 32768,
+        outbound_wire_dtype: "f16",
+        inbound_wire_dtype: null,
+      } as Partial<PeerDetail>),
+    });
+    const stage1 = makePeer({
+      peer_id: "cf646c70-gpu",
+      listen_addr: "192.168.0.180:7778",
+      host_ip: "192.168.0.180",
+      layer_range: { start: 28, end: 48 },
+      token_input: false,
+      quantization_capable: true,
+      rtt_ms: 4.0,
+      available_ram_mb: 8192,
+      available_vram_mb: 7842,
+      ram_used_mb: 30089,
+      ...({
+        process_rss_mb: 2950,
+        process_commit_mb: 3800,
+        host_ram_used_mb: 30089,
+        host_ram_total_mb: 32768,
+        outbound_wire_dtype: "int8_per_token",
+        inbound_wire_dtype: "f16",
+      } as Partial<PeerDetail>),
+    });
+    const standbyCpu = makePeer({
+      peer_id: "7e2501be-cpu",
+      listen_addr: "192.168.0.151:7777",
+      host_ip: "192.168.0.151",
+      layer_range: { start: 0, end: 28 },
+      token_input: true,
+      quantization_capable: true,
+      rtt_ms: 0.9,
+      available_ram_mb: 7364,
+      available_vram_mb: 0,
+      ram_used_mb: 8623,
+      ...({
+        process_rss_mb: 410,
+        process_commit_mb: 512,
+        host_ram_used_mb: 8623,
+        host_ram_total_mb: 16384,
+        standby_reason_code: "overlap_conflict",
+      } as Partial<PeerDetail>),
+    });
+
+    const status: SwarmStatus = {
+      peer_id: "gw-peer",
+      known_peers: 3,
+      mesh_peers: 3,
+      model_count: 1,
+      total_layers: 48,
+      models: ["qwen3-30b-a3b"],
+      verified_tokens_total: 50,
+      requests_total: 1,
+      failovers_total: 0,
+      active_kv_sessions: 1,
+      tokens_per_second: 14.0,
+      kv_quant_mode: "turboquant",
+      kv_compression_ratio: 4.9,
+      kv_saved_bytes: 1024,
+      cache_hit: "none",
+      early_exit_layer: null,
+      active_adapter: null,
+      rag_route_peers: [],
+      rag_silos: 0,
+      indexed_documents: 0,
+      indexed_chunks: 0,
+      rag_route_top_peers: 3,
+      rag_max_context_tokens: 1500,
+      cluster_auth_enabled: false,
+      api_auth_enabled: false,
+      allowed_peers_count: 3,
+      audit_rate: 0.05,
+      queue_tier: "contributor",
+      status_generated_unix_ms: 1730000000000,
+      layer_coverage: { covered_layers: 48, coverage_ratio: 1 },
+      stages: [
+        { stage_index: 0, peer_id: stage0.peer_id, layer_range: stage0.layer_range, status: "HEALTHY", rtt_ms: 4.0, forward_steps: 5 },
+        { stage_index: 1, peer_id: stage1.peer_id, layer_range: stage1.layer_range, status: "HEALTHY", rtt_ms: 4.0, forward_steps: 5 },
+      ],
+      local_model: null,
+      peers: [stage0, stage1, standbyCpu],
+      ...({
+        planner_objective: "latency",
+        overlapping_layer_count: 28,
+      } as Partial<SwarmStatus>),
+    };
+
+    const coverage = computeCoverage(status);
+    updateKpis(kpisEl, status, { help: {}, type: {}, samples: [] }, 14.0, coverage);
+    expect(kpisEl.textContent).toContain("Overlap on 28 layer(s)");
+    expect(kpisEl.textContent).not.toContain("Overlap on 1 layer(s)");
+
+    // groupPeersByMachine uses host_ram_total_mb instead of double-counting co-located workers.
+    const groups = groupPeersByMachine(status.peers);
+    const winGroup = groups.find((g) => g.hostIp === "192.168.0.180");
+    expect(winGroup?.totalRamMb).toBe(32768);
+
+    // resolveWirePrecision does not force FP16 solely due to token_input when quantization_capable=true.
+    expect(resolveWirePrecision(makePeer({ token_input: true, quantization_capable: true, rtt_ms: 1.0 })).precision).toBe("INT8");
+    expect(resolveWirePrecision(stage0, "outbound").precision).toBe("FP16");
+    expect(resolveWirePrecision(stage1, "outbound").precision).toBe("INT8");
+
+    renderPipelineTopology(status, coverage, {
+      peerCounters: new Map(),
+      prevForwards: new Map(),
+      selectedPeerId: standbyCpu.peer_id,
+      onSelect: () => {},
+    });
+
+    const stage0Card = document.querySelector(`[data-peer-id="${stage0.peer_id}"].stage`) as HTMLElement;
+    expect(stage0Card.textContent).toContain("RAM 3120/8192 MB");
+    expect(stage0Card.textContent).not.toContain("30086");
+
+    const svgHtml = (document.getElementById("pipeline-svg") as HTMLElement).innerHTML;
+    expect(svgHtml).toContain("FP16");
+    expect(svgHtml).toContain("INT8");
+
+    const inspectorEl = document.getElementById("node-inspector") as HTMLElement;
+    expect(inspectorEl.textContent).toContain("standby=overlap_conflict");
+    expect(inspectorEl.textContent).toContain("ram=410/7364 MB");
+  });
 });
