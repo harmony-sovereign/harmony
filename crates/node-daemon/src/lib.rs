@@ -8,6 +8,7 @@ pub mod cli;
 pub mod client;
 pub mod disco_settlement;
 pub mod early_exit_handler;
+pub mod gpu_power;
 pub mod gpu_topology;
 pub mod handler;
 pub mod hf_fetch;
