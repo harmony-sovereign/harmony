@@ -861,6 +861,7 @@ fn register_syncs_peer_telemetry_into_coordinator_snapshot() {
         pcie_h2d_gbps: 6.5,
         spillover_override: None,
         ram_offload_override_mb: None,
+        ..Default::default()
     });
     msg.link_rtt_ms = Some(3.8);
     reg.register("gpu-worker", msg).unwrap();
@@ -911,6 +912,7 @@ fn manual_registration_preempts_stale_auto_range_from_newer_plan_epoch() {
         pcie_h2d_gbps: 0.0,
         spillover_override: None,
         ram_offload_override_mb: None,
+        ..Default::default()
     };
     let gpu_hw = |vram_mb: u32| protocol::WorkerHardwareTelemetry {
         backend: "cuda".into(),
@@ -927,6 +929,7 @@ fn manual_registration_preempts_stale_auto_range_from_newer_plan_epoch() {
         pcie_h2d_gbps: 6.5,
         spillover_override: None,
         ram_offload_override_mb: None,
+        ..Default::default()
     };
 
     // 1. Auto CPU peer joins at epoch=1 and registers [0..48).

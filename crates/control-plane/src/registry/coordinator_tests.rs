@@ -33,6 +33,7 @@ fn auto_req(id: &str, vram_mb: u32) -> GetClusterAssignmentRequest {
             pcie_h2d_gbps: 6.5,
             spillover_override: None,
             ram_offload_override_mb: None,
+            ..Default::default()
         },
         link_rtt_ms: Some(0.5),
         total_layers_hint: Some(28),

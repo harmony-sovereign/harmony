@@ -783,6 +783,30 @@ pub struct WorkerHardwareTelemetry {
     pub pcie_h2d_gbps: f32,
     pub spillover_override: Option<SpilloverPolicy>,
     pub ram_offload_override_mb: Option<u64>,
+    /// Canonical NVIDIA GPU UUID (e.g. `GPU-...`) when known.
+    #[serde(default)]
+    pub gpu_uuid: Option<String>,
+    /// Canonical PCI bus ID (e.g. `0000:02:00.0`) when known.
+    #[serde(default)]
+    pub pci_bus_id: Option<String>,
+    /// Process-visible CUDA ordinal (`0..visible_count`) after `CUDA_VISIBLE_DEVICES` mapping.
+    #[serde(default)]
+    pub visible_cuda_ordinal: Option<u32>,
+    /// Compute capability encoded as `major * 10 + minor` (e.g. `61` for `sm_61`, `75` for `sm_75`).
+    #[serde(default)]
+    pub sm_arch: Option<u32>,
+    /// Calibrated GPU memory bandwidth in GB/s from startup micro-calibration.
+    #[serde(default)]
+    pub calibrated_mem_bw_gbps: Option<f32>,
+    /// Calibrated GEMV throughput in GFLOP/s from startup micro-calibration.
+    #[serde(default)]
+    pub calibrated_gemv_gflops: Option<f32>,
+    /// Calibrated or measured decode throughput in tokens/sec.
+    #[serde(default)]
+    pub calibrated_tok_s: Option<f32>,
+    /// GPU power state tag at calibration/sample time (e.g. `"P0"`, `"P2"`, `"P8"`).
+    #[serde(default)]
+    pub p_state_tag: Option<String>,
 }
 
 /// Global coordinator planner state exposed on `/v1/swarm/status` and assignment replies.

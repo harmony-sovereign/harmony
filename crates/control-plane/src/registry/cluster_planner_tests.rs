@@ -48,6 +48,7 @@ fn cuda_peer(id: &str, ip: &str, vram_mb: u32, ram_mb: u32, rtt: f32) -> Planner
             pcie_h2d_gbps: 6.5,
             spillover_override: None,
             ram_offload_override_mb: None,
+            ..Default::default()
         },
         link_rtt_ms: rtt,
     }
@@ -73,6 +74,7 @@ fn cpu_peer(id: &str, ip: &str, ram_mb: u32, cores: u32, rtt: f32) -> PlannerPee
             pcie_h2d_gbps: 0.0,
             spillover_override: None,
             ram_offload_override_mb: None,
+            ..Default::default()
         },
         link_rtt_ms: rtt,
     }

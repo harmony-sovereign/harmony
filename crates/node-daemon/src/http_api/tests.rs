@@ -2837,6 +2837,7 @@ async fn test_swarm_status_exposes_planner_rss_standby_and_hop_wire_dtypes() {
                     pcie_h2d_gbps: 12.0,
                     spillover_override: None,
                     ram_offload_override_mb: None,
+                    ..Default::default()
                 }),
                 link_rtt_ms: Some(4.0),
             },

@@ -101,6 +101,7 @@ fn all_messages() -> Vec<Message> {
                 pcie_h2d_gbps: 6.5,
                 spillover_override: None,
                 ram_offload_override_mb: None,
+                ..Default::default()
             }),
             link_rtt_ms: Some(0.5),
         }),

@@ -69,25 +69,141 @@ impl Drop for OwnedResourceLease {
     }
 }
 
+/// Resolved CUDA GPU selection pairing canonical PCI identity with process-visible CUDA ordinal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ResolvedGpuTarget {
+    pub(super) pci_ordinal: usize,
+    pub(super) visible_cuda_ordinal: usize,
+    pub(super) uuid: String,
+    pub(super) pci_bus_id: String,
+    pub(super) name: String,
+    pub(super) sm_arch: u32,
+    pub(super) free_vram_mb: u32,
+    pub(super) total_vram_mb: u32,
+}
+
+/// Resolve the target discrete GPU using [`crate::gpu_topology::normalize_topology`] when raw
+/// physical GPUs are available, falling back to `profile.gpus` for synthetic profiles.
+pub(super) fn resolve_gpu_target_from_topology(
+    profile: &HardwareProfile,
+    raw_gpus: &[crate::gpu_topology::RawGpuDevice],
+    config: &Config,
+    cuda_env: &crate::gpu_topology::CudaEnvConfig,
+) -> Option<ResolvedGpuTarget> {
+    if !raw_gpus.is_empty() {
+        let normalized = match crate::gpu_topology::normalize_topology(
+            raw_gpus,
+            cuda_env.cuda_visible_devices.as_deref(),
+            cuda_env.cuda_device_order.as_deref(),
+        ) {
+            Ok(n) => n,
+            Err(err) => {
+                warn!(error = %err, "failed to normalize GPU topology");
+                return None;
+            }
+        };
+
+        if let Some(indices) = config.gpu_index.as_deref().filter(|i| !i.is_empty()) {
+            for &req_pci in indices {
+                match crate::gpu_topology::resolve_gpu_target(
+                    &normalized,
+                    req_pci,
+                    cuda_env.cuda_visible_devices.as_deref(),
+                ) {
+                    Ok(dev) => {
+                        if let Some(vis) = dev.visible_cuda_ordinal {
+                            info!(
+                                pci_ordinal = dev.pci_ordinal,
+                                visible_cuda_ordinal = vis,
+                                pci_bus_id = %dev.pci_bus_id,
+                                gpu_uuid = %dev.uuid,
+                                gpu_name = %dev.name,
+                                "resolved requested CUDA GPU target"
+                            );
+                            return Some(ResolvedGpuTarget {
+                                pci_ordinal: dev.pci_ordinal,
+                                visible_cuda_ordinal: vis,
+                                uuid: dev.uuid.clone(),
+                                pci_bus_id: dev.pci_bus_id.clone(),
+                                name: dev.name.clone(),
+                                sm_arch: dev.sm_arch,
+                                free_vram_mb: dev.free_vram_mb,
+                                total_vram_mb: dev.total_vram_mb,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        warn!(error = %err, requested_pci_ordinal = req_pci, "requested GPU unavailable");
+                    }
+                }
+            }
+            return None;
+        }
+
+        let best = normalized
+            .iter()
+            .filter_map(|d| d.visible_cuda_ordinal.map(|vis| (d, vis)))
+            .max_by_key(|(d, _)| (d.free_vram_mb, std::cmp::Reverse(d.pci_ordinal)));
+
+        if let Some((dev, vis)) = best {
+            info!(
+                pci_ordinal = dev.pci_ordinal,
+                visible_cuda_ordinal = vis,
+                pci_bus_id = %dev.pci_bus_id,
+                gpu_uuid = %dev.uuid,
+                gpu_name = %dev.name,
+                "auto-selected CUDA GPU target"
+            );
+            return Some(ResolvedGpuTarget {
+                pci_ordinal: dev.pci_ordinal,
+                visible_cuda_ordinal: vis,
+                uuid: dev.uuid.clone(),
+                pci_bus_id: dev.pci_bus_id.clone(),
+                name: dev.name.clone(),
+                sm_arch: dev.sm_arch,
+                free_vram_mb: dev.free_vram_mb,
+                total_vram_mb: dev.total_vram_mb,
+            });
+        }
+        return None;
+    }
+
+    let (idx, gpu) = if let Some(indices) = config.gpu_index.as_deref().filter(|i| !i.is_empty()) {
+        indices.iter().find_map(|&idx| {
+            profile
+                .gpus
+                .get(idx)
+                .filter(|g| !g.unified_memory)
+                .map(|g| (idx, g))
+        })?
+    } else {
+        profile
+            .gpus
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| !g.unified_memory)
+            .max_by_key(|(idx, g)| (g.vram_free_mb, std::cmp::Reverse(*idx)))?
+    };
+
+    Some(ResolvedGpuTarget {
+        pci_ordinal: idx,
+        visible_cuda_ordinal: idx,
+        uuid: String::new(),
+        pci_bus_id: String::new(),
+        name: gpu.name.clone(),
+        sm_arch: 0,
+        free_vram_mb: gpu.vram_free_mb,
+        total_vram_mb: gpu.vram_total_mb,
+    })
+}
+
 fn select_discrete_gpu_vram(
     profile: &HardwareProfile,
     config: &Config,
 ) -> Option<(usize, u32, u32)> {
-    if let Some(indices) = config.gpu_index.as_deref().filter(|i| !i.is_empty()) {
-        for &idx in indices {
-            if let Some(gpu) = profile.gpus.get(idx).filter(|g| !g.unified_memory) {
-                return Some((idx, gpu.vram_free_mb, gpu.vram_total_mb));
-            }
-        }
-        return None;
-    }
-    profile
-        .gpus
-        .iter()
-        .enumerate()
-        .filter(|(_, g)| !g.unified_memory)
-        .max_by_key(|(idx, g)| (g.vram_free_mb, std::cmp::Reverse(*idx)))
-        .map(|(idx, g)| (idx, g.vram_free_mb, g.vram_total_mb))
+    let cuda_env = crate::gpu_topology::read_cuda_env();
+    resolve_gpu_target_from_topology(profile, &[], config, &cuda_env)
+        .map(|sel| (sel.pci_ordinal, sel.free_vram_mb, sel.total_vram_mb))
 }
 
 pub(super) fn estimate_model_file_mb(config: &Config) -> u64 {
@@ -390,10 +506,25 @@ pub(super) fn candle_device_preference(
     pledge: &ResourcePledge,
     config: &Config,
 ) -> CandleDevicePreference {
+    candle_device_preference_with_visible_ordinal(pledge, config, None)
+}
+
+/// Resolve [`CandleDevicePreference`] using an explicit `visible_cuda_ordinal` when
+/// `CUDA_VISIBLE_DEVICES` remaps `--gpu-index` (PCI ordinal) to a different process ordinal.
+pub(super) fn candle_device_preference_with_visible_ordinal(
+    pledge: &ResourcePledge,
+    config: &Config,
+    visible_cuda_ordinal: Option<usize>,
+) -> CandleDevicePreference {
     if pledge.vram_mb == 0 {
         CandleDevicePreference::Cpu
     } else if !config.supervisor_child {
-        if let Some([ordinal]) = config.gpu_index.as_deref() {
+        if let Some(ordinal) = visible_cuda_ordinal {
+            CandleDevicePreference::CudaOrdinal {
+                ordinal,
+                max_vram_mb: pledge.vram_mb,
+            }
+        } else if let Some([ordinal]) = config.gpu_index.as_deref() {
             CandleDevicePreference::CudaOrdinal {
                 ordinal: *ordinal,
                 max_vram_mb: pledge.vram_mb,
@@ -447,9 +578,25 @@ pub(super) fn build_worker_hardware_telemetry(
     pledge: &ResourcePledge,
     config: &Config,
 ) -> protocol::WorkerHardwareTelemetry {
-    let selected_ordinal = select_default_cuda_ordinal(profile, config);
+    build_worker_hardware_telemetry_with_topology(profile, pledge, config, None, None)
+}
+
+/// Build [`protocol::WorkerHardwareTelemetry`] enriched with normalized GPU topology and
+/// optional startup micro-calibration metrics.
+pub(super) fn build_worker_hardware_telemetry_with_topology(
+    profile: &HardwareProfile,
+    pledge: &ResourcePledge,
+    config: &Config,
+    resolved_target: Option<&ResolvedGpuTarget>,
+    calibration: Option<&crate::gpu_topology::CalibrationMetrics>,
+) -> protocol::WorkerHardwareTelemetry {
+    let selected_ordinal = resolved_target
+        .map(|t| t.pci_ordinal)
+        .or_else(|| select_default_cuda_ordinal(profile, config));
     let selected_gpu = selected_ordinal.and_then(|i| profile.gpus.get(i));
-    let is_cuda = cfg!(feature = "cuda") && pledge.vram_mb > 0 && selected_gpu.is_some();
+    let is_cuda = cfg!(feature = "cuda")
+        && pledge.vram_mb > 0
+        && (resolved_target.is_some() || selected_gpu.is_some());
     let vram_usable_mb = effective_usable_vram_mb(pledge, config);
     let ram_total_mb = u32::try_from(profile.total_ram_mb).unwrap_or(u32::MAX);
     let ram_free_mb = u32::try_from(profile.available_ram_mb).unwrap_or(u32::MAX);
@@ -460,11 +607,17 @@ pub(super) fn build_worker_hardware_telemetry(
         } else {
             "cpu".to_string()
         },
-        gpu_name: selected_gpu.map(|g| g.name.clone()),
+        gpu_name: resolved_target
+            .map(|t| t.name.clone())
+            .or_else(|| selected_gpu.map(|g| g.name.clone())),
         gpu_ordinal: selected_ordinal.and_then(|i| u32::try_from(i).ok()),
         gpu_count: u32::try_from(profile.gpus.len()).unwrap_or(0),
-        vram_total_mb: selected_gpu.map_or(pledge.vram_mb, |g| g.vram_total_mb),
-        vram_free_mb: selected_gpu.map_or(pledge.vram_mb, |g| g.vram_free_mb),
+        vram_total_mb: resolved_target
+            .map(|t| t.total_vram_mb)
+            .unwrap_or_else(|| selected_gpu.map_or(pledge.vram_mb, |g| g.vram_total_mb)),
+        vram_free_mb: resolved_target
+            .map(|t| t.free_vram_mb)
+            .unwrap_or_else(|| selected_gpu.map_or(pledge.vram_mb, |g| g.vram_free_mb)),
         vram_usable_mb,
         ram_total_mb,
         ram_free_mb,
@@ -476,6 +629,19 @@ pub(super) fn build_worker_hardware_telemetry(
             .then_some(config.spillover_policy),
         ram_offload_override_mb: (config.ram_offload_mb > 0)
             .then_some(u64::from(config.ram_offload_mb)),
+        gpu_uuid: resolved_target
+            .filter(|t| !t.uuid.is_empty())
+            .map(|t| t.uuid.clone()),
+        pci_bus_id: resolved_target
+            .filter(|t| !t.pci_bus_id.is_empty())
+            .map(|t| t.pci_bus_id.clone()),
+        visible_cuda_ordinal: resolved_target
+            .and_then(|t| u32::try_from(t.visible_cuda_ordinal).ok()),
+        sm_arch: resolved_target.filter(|t| t.sm_arch > 0).map(|t| t.sm_arch),
+        calibrated_mem_bw_gbps: calibration.map(|c| c.mem_bw_gbps),
+        calibrated_gemv_gflops: calibration.map(|c| c.gemv_gflops),
+        calibrated_tok_s: None,
+        p_state_tag: calibration.map(|c| c.p_state_tag.clone()),
     }
 }
 
@@ -1110,6 +1276,7 @@ impl Orchestrator {
     pub(super) async fn detect_environment(
         config: &Config,
     ) -> (HardwareProfile, ResourcePledge, Option<OwnedResourceLease>) {
+        crate::gpu_topology::ensure_pci_bus_id_order_if_unset();
         const GPU_BACKEND_COMPILED: bool = cfg!(any(feature = "cuda", feature = "metal"));
         let probe = ProbeOptions {
             gpus: config.probe_environment,

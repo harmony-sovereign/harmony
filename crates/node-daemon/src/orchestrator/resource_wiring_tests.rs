@@ -2,10 +2,12 @@
 //! unified clamped VRAM budgeting, and lease release on `Drop` / `shutdown`.
 
 use super::builders::{
-    detect_environment_with_ledger, effective_usable_vram_mb, OwnedResourceLease,
+    build_worker_hardware_telemetry_with_topology, candle_device_preference_with_visible_ordinal,
+    detect_environment_with_ledger, effective_usable_vram_mb, resolve_gpu_target_from_topology,
+    OwnedResourceLease,
 };
 use crate::cli::Config;
-use crate::profiler::{GpuInfo, HardwareProfile};
+use crate::profiler::{GpuInfo, HardwareProfile, ResourcePledge};
 use crate::resource_ledger::{
     HostMemoryProbe, HostMemorySample, OsPidLivenessChecker, PidLivenessChecker, ResourceLedger,
     ResourceLedgerConfig, SysinfoHostMemoryProbe,
@@ -393,4 +395,133 @@ fn os_shim_probe_and_liveness_smoke_check() {
     assert!(pid > 0);
     assert!(liveness.is_alive(pid));
     assert!(!liveness.is_alive(0));
+}
+
+#[test]
+fn topology_resolution_separates_pci_and_visible_cuda_ordinals_and_enriches_telemetry() {
+    with_info_subscriber(|| {
+        let raw_gpus = vec![
+            crate::gpu_topology::RawGpuDevice {
+                pci_ordinal: 0,
+                pci_bus_id: "0000:01:00.0".to_string(),
+                uuid: "GPU-1660-aaaa-1111".to_string(),
+                name: "NVIDIA GeForce GTX 1660".to_string(),
+                sm_arch: 75,
+                total_vram_mb: 6144,
+                free_vram_mb: 5024,
+            },
+            crate::gpu_topology::RawGpuDevice {
+                pci_ordinal: 1,
+                pci_bus_id: "0000:02:00.0".to_string(),
+                uuid: "GPU-1070-bbbb-2222".to_string(),
+                name: "NVIDIA GeForce GTX 1070".to_string(),
+                sm_arch: 61,
+                total_vram_mb: 8192,
+                free_vram_mb: 7900,
+            },
+        ];
+        let profile = HardwareProfile {
+            total_ram_mb: 36_330,
+            available_ram_mb: 32_000,
+            cpu_cores: 12,
+            gpus: vec![],
+            runtimes: vec![],
+        };
+        let mut cfg = Config::default();
+        cfg.gpu_index = Some(vec![1]);
+
+        // CUDA_VISIBLE_DEVICES=1,0 maps PCI 1 -> visible CUDA ordinal 0.
+        let swapped_env = crate::gpu_topology::CudaEnvConfig {
+            cuda_visible_devices: Some("1,0".to_string()),
+            cuda_device_order: Some("PCI_BUS_ID".to_string()),
+        };
+        let resolved = resolve_gpu_target_from_topology(&profile, &raw_gpus, &cfg, &swapped_env)
+            .expect("PCI GPU 1 should resolve when CUDA_VISIBLE_DEVICES=1,0");
+        assert_eq!(resolved.pci_ordinal, 1);
+        assert_eq!(resolved.visible_cuda_ordinal, 0);
+
+        let pledge = ResourcePledge {
+            ram_mb: 14_000,
+            vram_mb: 7_550,
+        };
+        let pref = candle_device_preference_with_visible_ordinal(
+            &pledge,
+            &cfg,
+            Some(resolved.visible_cuda_ordinal),
+        );
+        assert!(matches!(
+            pref,
+            compute_plane::CandleDevicePreference::CudaOrdinal {
+                ordinal: 0,
+                max_vram_mb: 7_550
+            }
+        ));
+
+        let cal = crate::gpu_topology::CalibrationMetrics {
+            gemv_gflops: 420.5,
+            mem_bw_gbps: 224.0,
+            router_ms: 0.4,
+            best_cpu_repack: true,
+            p_state_tag: "P2".to_string(),
+        };
+        let hw = build_worker_hardware_telemetry_with_topology(
+            &profile,
+            &pledge,
+            &cfg,
+            Some(&resolved),
+            Some(&cal),
+        );
+        assert_eq!(hw.gpu_ordinal, Some(1));
+        assert_eq!(hw.visible_cuda_ordinal, Some(0));
+        assert_eq!(hw.gpu_uuid.as_deref(), Some("GPU-1070-bbbb-2222"));
+        assert_eq!(hw.pci_bus_id.as_deref(), Some("0000:02:00.0"));
+        assert_eq!(hw.sm_arch, Some(61));
+        assert_eq!(hw.calibrated_mem_bw_gbps, Some(224.0));
+        assert_eq!(hw.calibrated_gemv_gflops, Some(420.5));
+        assert_eq!(hw.p_state_tag.as_deref(), Some("P2"));
+
+        // Hidden GPU under CUDA_VISIBLE_DEVICES=0 returns None cleanly.
+        let hidden_env = crate::gpu_topology::CudaEnvConfig {
+            cuda_visible_devices: Some("0".to_string()),
+            cuda_device_order: None,
+        };
+        assert!(resolve_gpu_target_from_topology(&profile, &raw_gpus, &cfg, &hidden_env).is_none());
+
+        // Auto-selection without --gpu-index picks highest free VRAM (PCI 1).
+        let mut auto_cfg = Config::default();
+        auto_cfg.gpu_index = None;
+        let auto_resolved =
+            resolve_gpu_target_from_topology(&profile, &raw_gpus, &auto_cfg, &swapped_env)
+                .expect("auto selection should succeed");
+        assert_eq!(auto_resolved.pci_ordinal, 1);
+        assert_eq!(auto_resolved.visible_cuda_ordinal, 0);
+    });
+}
+
+#[test]
+fn worker_hardware_telemetry_json_deserializes_legacy_peer_without_new_fields() {
+    let legacy_json = r#"{
+        "backend": "cuda",
+        "gpu_name": "NVIDIA GeForce GTX 1660",
+        "gpu_ordinal": 1,
+        "gpu_count": 2,
+        "vram_total_mb": 6144,
+        "vram_free_mb": 5024,
+        "vram_usable_mb": 4674,
+        "ram_total_mb": 36330,
+        "ram_free_mb": 32000,
+        "ram_usable_mb": 14000,
+        "cpu_cores": 12,
+        "pcie_h2d_gbps": 6.5,
+        "spillover_override": null,
+        "ram_offload_override_mb": null
+    }"#;
+    let decoded: protocol::WorkerHardwareTelemetry =
+        serde_json::from_str(legacy_json).expect("legacy peer JSON must deserialize");
+    assert_eq!(decoded.backend, "cuda");
+    assert_eq!(decoded.gpu_ordinal, Some(1));
+    assert_eq!(decoded.gpu_uuid, None);
+    assert_eq!(decoded.visible_cuda_ordinal, None);
+    assert_eq!(decoded.calibrated_mem_bw_gbps, None);
+    assert_eq!(decoded.p_state_tag, None);
 }
