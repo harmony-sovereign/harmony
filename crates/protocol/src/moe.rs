@@ -27,7 +27,7 @@ pub enum MoeConfigError {
     #[error("invalid MoE split mode '{0}' (expected layer, role-aware, or auto)")]
     InvalidSplitMode(String),
     /// Unrecognized `--moe-cpu-repack` string.
-    #[error("invalid MoE CPU repack mode '{0}' (expected off, auto, or force)")]
+    #[error("invalid MoE CPU repack mode '{0}' (expected off, on, auto, or force)")]
     InvalidCpuRepackMode(String),
     /// Checked integer arithmetic overflowed when computing layer byte totals.
     #[error("checked arithmetic overflow in MoE geometry at layer {layer_idx}")]
@@ -130,7 +130,7 @@ impl FromStr for CpuRepackMode {
         match s.trim().to_ascii_lowercase().as_str() {
             "off" => Ok(Self::Off),
             "auto" => Ok(Self::Auto),
-            "force" => Ok(Self::Force),
+            "on" | "force" => Ok(Self::Force),
             other => Err(MoeConfigError::InvalidCpuRepackMode(other.to_string())),
         }
     }

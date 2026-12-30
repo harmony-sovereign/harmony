@@ -12,6 +12,7 @@ pub mod geometry;
 pub mod oom_recovery;
 pub mod placement_policy;
 pub mod plan;
+pub mod q4k_repack;
 pub mod splitter;
 pub mod vram_cache;
 
@@ -27,6 +28,8 @@ mod geometry_plan_tests;
 mod oom_recovery_tests;
 #[cfg(test)]
 mod placement_policy_tests;
+#[cfg(test)]
+mod q4k_repack_tests;
 #[cfg(test)]
 mod splitter_tests;
 #[cfg(test)]

@@ -41,6 +41,8 @@ fn cpu_repack_mode_parse_and_display_roundtrip() {
         "FORCE".parse::<CpuRepackMode>().unwrap(),
         CpuRepackMode::Force
     );
+    assert_eq!("on".parse::<CpuRepackMode>().unwrap(), CpuRepackMode::Force);
+    assert_eq!("ON".parse::<CpuRepackMode>().unwrap(), CpuRepackMode::Force);
     assert_eq!(CpuRepackMode::default(), CpuRepackMode::Auto);
 
     let err = "nope".parse::<CpuRepackMode>().unwrap_err();

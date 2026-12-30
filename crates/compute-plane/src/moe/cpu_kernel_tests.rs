@@ -424,3 +424,28 @@ fn dual_layout_guard_respects_off_auto_force_and_ram_caps() {
     };
     assert!(bad_len.validate().is_err());
 }
+
+#[test]
+fn cpu_kernel_gemv_parallel_threshold_matches_expected() {
+    let kernel = QuantizedMoeCpuKernel::new();
+    let rows = 256usize;
+    let cols = 256usize;
+    let weights = vec![1.0f32; rows * cols];
+    let bytes = encode_f32_bytes(&weights);
+    let input = vec![0.5f32; cols];
+    let mut out = vec![0.0f32; rows];
+    kernel
+        .gemv_bytes(
+            &bytes,
+            QuantWeightDType::F32,
+            rows,
+            cols,
+            TensorLayout::CanonicalGguf,
+            &input,
+            &mut out,
+        )
+        .unwrap();
+    for val in out {
+        assert!((val - 128.0).abs() <= 1e-5);
+    }
+}
