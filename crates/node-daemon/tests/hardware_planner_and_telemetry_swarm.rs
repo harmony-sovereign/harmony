@@ -190,6 +190,9 @@ async fn scenario_1_two_gpu_hot_path_excludes_cpu_standby_and_promotes_on_gpu_fa
                 admission: None,
                 kv_prefix_bloom: Vec::new(),
                 kv_block_tokens: 0,
+                hardware: None,
+                allocation_request: protocol::AllocationRequest::default(),
+                link_rtt_ms: None,
             },
         );
     }
@@ -549,6 +552,9 @@ async fn scenario_3_aswt_int8_cache_telemetry_and_legacy_fp16_fallback_metrics()
                 admission: None,
                 kv_prefix_bloom: Vec::new(),
                 kv_block_tokens: 0,
+                hardware: None,
+                allocation_request: protocol::AllocationRequest::default(),
+                link_rtt_ms: None,
             };
             reg_msg.capability.layer_range = LayerRange {
                 start: peer.capability.layer_range.start,

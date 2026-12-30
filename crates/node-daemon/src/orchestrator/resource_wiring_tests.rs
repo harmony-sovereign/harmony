@@ -93,9 +93,11 @@ fn builder_with_fake_probe_and_temp_ledger_unifies_pledge_and_usable_vram() {
             available_mb: 36_330,
         };
         let profile = t2_gpu_profile(5024, 6144);
-        let mut cfg = Config::default();
-        cfg.vram_budget_mb = Some(5120);
-        cfg.no_mmap = false;
+        let cfg = Config {
+            vram_budget_mb: Some(5120),
+            no_mmap: false,
+            ..Default::default()
+        };
 
         let (pledge, lease) =
             detect_environment_with_ledger(&profile, &cfg, true, &probe, &ledger, 0);
@@ -169,13 +171,17 @@ fn no_mmap_false_applies_page_cache_reserve_while_no_mmap_true_skips_it() {
     };
     let profile = t2_gpu_profile(0, 0);
 
-    let mut cfg_mmap = Config::default();
-    cfg_mmap.no_mmap = false;
+    let cfg_mmap = Config {
+        no_mmap: false,
+        ..Default::default()
+    };
     let (pledge_mmap, lease_mmap) =
         detect_environment_with_ledger(&profile, &cfg_mmap, false, &probe, &ledger_mmap, 16_384);
 
-    let mut cfg_nommap = Config::default();
-    cfg_nommap.no_mmap = true;
+    let cfg_nommap = Config {
+        no_mmap: true,
+        ..Default::default()
+    };
     let (pledge_nommap, lease_nommap) = detect_environment_with_ledger(
         &profile,
         &cfg_nommap,
@@ -214,8 +220,10 @@ fn insufficient_free_vram_falls_back_gracefully_to_zero_vram_pledge() {
             available_mb: 16_384,
         };
         let profile = t2_gpu_profile(200, 2048);
-        let mut cfg = Config::default();
-        cfg.contribute_vram_gb = Some(1.0);
+        let cfg = Config {
+            contribute_vram_gb: Some(1.0),
+            ..Default::default()
+        };
 
         let (pledge, lease) =
             detect_environment_with_ledger(&profile, &cfg, true, &probe, &ledger, 0);
@@ -321,9 +329,11 @@ fn select_gpu_index_and_no_gpu_or_no_backend_branches_degrade_cleanly() {
         });
 
         // Explicit --gpu-index 1 selects the second GPU (7000 - 350 = 6650).
-        let mut cfg = Config::default();
-        cfg.gpu_index = Some(vec![1]);
-        cfg.vram_budget_mb = Some(8000);
+        let mut cfg = Config {
+            gpu_index: Some(vec![1]),
+            vram_budget_mb: Some(8000),
+            ..Default::default()
+        };
         let (pledge, lease) =
             detect_environment_with_ledger(&profile, &cfg, true, &probe, &ledger, 0);
         assert_eq!(pledge.vram_mb, 6650);
@@ -427,8 +437,10 @@ fn topology_resolution_separates_pci_and_visible_cuda_ordinals_and_enriches_tele
             gpus: vec![],
             runtimes: vec![],
         };
-        let mut cfg = Config::default();
-        cfg.gpu_index = Some(vec![1]);
+        let cfg = Config {
+            gpu_index: Some(vec![1]),
+            ..Default::default()
+        };
 
         // CUDA_VISIBLE_DEVICES=1,0 maps PCI 1 -> visible CUDA ordinal 0.
         let swapped_env = crate::gpu_topology::CudaEnvConfig {
@@ -488,8 +500,10 @@ fn topology_resolution_separates_pci_and_visible_cuda_ordinals_and_enriches_tele
         assert!(resolve_gpu_target_from_topology(&profile, &raw_gpus, &cfg, &hidden_env).is_none());
 
         // Auto-selection without --gpu-index picks highest free VRAM (PCI 1).
-        let mut auto_cfg = Config::default();
-        auto_cfg.gpu_index = None;
+        let auto_cfg = Config {
+            gpu_index: None,
+            ..Default::default()
+        };
         let auto_resolved =
             resolve_gpu_target_from_topology(&profile, &raw_gpus, &auto_cfg, &swapped_env)
                 .expect("auto selection should succeed");

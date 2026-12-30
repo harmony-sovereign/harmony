@@ -653,13 +653,15 @@ impl Inner {
         let slice = Slice::load_with_gpu_cutoff(
             &self.cfg,
             self.source.as_ref(),
-            range,
-            gpu_cutoff,
             &self.device,
             &mut loaded,
-            self.early_exit_enabled,
-            cpu_expert_cache_cap,
-            Arc::clone(&gpu_expert_pool),
+            super::model::SliceLoadOptions {
+                range,
+                gpu_cutoff,
+                load_exit_head: self.early_exit_enabled,
+                cpu_expert_cache_cap,
+                gpu_expert_pool: Arc::clone(&gpu_expert_pool),
+            },
         )?;
         self.exit_head_probed = slice.head.is_some() || self.early_exit_enabled;
         self.slice = Some(slice);
@@ -1217,7 +1219,7 @@ impl Inner {
                                 .find(|s| s.layer_idx == global_layer_idx)
                                 .cloned()
                         })
-                        .unwrap_or_else(|| crate::moe::LayerExpertSplit {
+                        .unwrap_or(crate::moe::LayerExpertSplit {
                             layer_idx: global_layer_idx,
                             hot_trunk_on_gpu: true,
                             gpu_resident_experts: 0..cfg.num_experts,
@@ -1239,12 +1241,14 @@ impl Inner {
                 };
                 layer
                     .forward(
-                        cfg,
-                        rope_t,
-                        x,
-                        offset,
-                        prev_dense.as_ref(),
-                        lora_ctx,
+                        super::model::ForwardStep {
+                            cfg,
+                            rope_t,
+                            x,
+                            offset,
+                            prev: prev_dense.as_ref(),
+                            lora: lora_ctx,
+                        },
                         Some(&mut moe_ctx),
                     )
                     .map_err(|err| match err {
@@ -1257,7 +1261,17 @@ impl Inner {
             } else {
                 let layer_t0 = Instant::now();
                 let out = layer
-                        .forward(cfg, rope_t, x, offset, prev_dense.as_ref(), lora_ctx, None)
+                        .forward(
+                            super::model::ForwardStep {
+                                cfg,
+                                rope_t,
+                                x,
+                                offset,
+                                prev: prev_dense.as_ref(),
+                                lora: lora_ctx,
+                            },
+                            None,
+                        )
                         .map_err(|err| match err {
                             super::CandleError::Tensor(t_err) => engine_err(format!(
                                 "layer={global_layer_idx} op=dense_layer_forward device={layer_dev:?} input_device={:?}: {t_err}",

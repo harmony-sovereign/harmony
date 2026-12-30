@@ -325,6 +325,14 @@ fn repeat_kv(x: &Tensor, n_rep: usize) -> CResult<Tensor> {
         .expand((b, h, n_rep, t, d))?
         .reshape((b, h * n_rep, t, d))?)
 }
+pub(super) struct SliceLoadOptions {
+    pub(super) range: LayerRange,
+    pub(super) gpu_cutoff: u16,
+    pub(super) load_exit_head: bool,
+    pub(super) cpu_expert_cache_cap: usize,
+    pub(super) gpu_expert_pool: Arc<Mutex<BoundedGpuExpertPool<Arc<CachedExpertWeights>>>>,
+}
+
 impl Slice {
     pub(super) fn has_embed(&self) -> bool {
         self.embed.is_some() || self.on_demand_embed
@@ -532,18 +540,20 @@ impl Slice {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn load_with_gpu_cutoff(
         cfg: &CandleConfig,
         source: &dyn WeightSource,
-        range: LayerRange,
-        gpu_cutoff: u16,
         device: &Device,
         loaded: &mut Vec<String>,
-        load_exit_head: bool,
-        cpu_expert_cache_cap: usize,
-        gpu_expert_pool: Arc<Mutex<BoundedGpuExpertPool<Arc<CachedExpertWeights>>>>,
+        opts: SliceLoadOptions,
     ) -> CResult<Self> {
+        let SliceLoadOptions {
+            range,
+            gpu_cutoff,
+            load_exit_head,
+            cpu_expert_cache_cap,
+            gpu_expert_pool,
+        } = opts;
         let layout = source.layout();
         let is_first = range.start == 0;
         let is_last = range.end == cfg.n_layers;
@@ -1530,6 +1540,15 @@ impl MoeLayer {
     }
 }
 
+pub(super) struct ForwardStep<'a> {
+    pub(super) cfg: &'a CandleConfig,
+    pub(super) rope_t: &'a RopeTables,
+    pub(super) x: &'a Tensor,
+    pub(super) offset: usize,
+    pub(super) prev: Option<&'a (Tensor, Tensor)>,
+    pub(super) lora: Option<(&'a LoraAdapterRegistry, &'a str, u16)>,
+}
+
 impl Layer {
     /// Because RoPE is a linear orthogonal rotation per position (`R_m(a + b) = R_m(a) + R_m(b)`),
     /// we can rotate the Qwen2 key bias `b_k` separately and add it after `TurboQuant`
@@ -1596,14 +1615,17 @@ impl Layer {
     /// where RoPE is already applied to `q` and `k_nobias_new` before any KV quantization.
     pub(super) fn forward(
         &self,
-        cfg: &CandleConfig,
-        rope_t: &RopeTables,
-        x: &Tensor,
-        offset: usize,
-        prev: Option<&(Tensor, Tensor)>,
-        lora: Option<(&LoraAdapterRegistry, &str, u16)>,
+        step: ForwardStep<'_>,
         moe_ctx: Option<&mut MoeForwardCtx<'_>>,
     ) -> CResult<(Tensor, Tensor, Tensor, Tensor, Tensor)> {
+        let ForwardStep {
+            cfg,
+            rope_t,
+            x,
+            offset,
+            prev,
+            lora,
+        } = step;
         let (b, t, _) = x.dims3()?;
         let eps = cfg.rms_eps as f32;
         let attn_t0 = std::time::Instant::now();

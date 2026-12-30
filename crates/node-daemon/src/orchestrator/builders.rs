@@ -598,8 +598,8 @@ pub(super) fn build_worker_hardware_telemetry_with_topology(
         && pledge.vram_mb > 0
         && (resolved_target.is_some() || selected_gpu.is_some());
     let vram_usable_mb = effective_usable_vram_mb(pledge, config);
-    let ram_total_mb = u32::try_from(profile.total_ram_mb).unwrap_or(u32::MAX);
-    let ram_free_mb = u32::try_from(profile.available_ram_mb).unwrap_or(u32::MAX);
+    let ram_total_mb = profile.total_ram_mb;
+    let ram_free_mb = profile.available_ram_mb;
     let ram_usable_mb = pledge.ram_mb;
     protocol::WorkerHardwareTelemetry {
         backend: if is_cuda || pledge.vram_mb > 0 {

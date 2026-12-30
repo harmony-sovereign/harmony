@@ -40,6 +40,8 @@ async fn test_4_node_speculative_pipeline() {
             specialization: protocol::ComputeSpecialization::default(),
             advertised_adapters: Vec::new(),
             activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+            build_sha: None,
+            compiled_backends: Vec::new(),
         },
         PeerCapability {
             peer_id: "peer-b".into(),
@@ -60,6 +62,8 @@ async fn test_4_node_speculative_pipeline() {
             specialization: protocol::ComputeSpecialization::default(),
             advertised_adapters: Vec::new(),
             activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+            build_sha: None,
+            compiled_backends: Vec::new(),
         },
         PeerCapability {
             peer_id: "peer-c".into(),
@@ -80,6 +84,8 @@ async fn test_4_node_speculative_pipeline() {
             specialization: protocol::ComputeSpecialization::default(),
             advertised_adapters: Vec::new(),
             activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+            build_sha: None,
+            compiled_backends: Vec::new(),
         },
         PeerCapability {
             peer_id: "peer-d".into(),
@@ -100,6 +106,8 @@ async fn test_4_node_speculative_pipeline() {
             specialization: protocol::ComputeSpecialization::default(),
             advertised_adapters: Vec::new(),
             activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+            build_sha: None,
+            compiled_backends: Vec::new(),
         },
     ];
 
@@ -215,6 +223,8 @@ fn test_pipeline_routing_incomplete_coverage() {
         specialization: protocol::ComputeSpecialization::default(),
         advertised_adapters: Vec::new(),
         activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+        build_sha: None,
+        compiled_backends: Vec::new(),
     }];
 
     let router = PipelineRouter::new(peers);

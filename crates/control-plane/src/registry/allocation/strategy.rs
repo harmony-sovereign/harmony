@@ -242,17 +242,29 @@ fn partition_gap_proportionally(gap: LayerRange, weights: &[u64]) -> Vec<(usize,
     out
 }
 
-fn assign_gaps_across_candidates(
+struct GapAssignmentParams<'a> {
     objective: AllocationObjective,
-    model: &ModelLayerProfile,
-    sorted_nodes: &[NodeCapacityProfile],
+    model: &'a ModelLayerProfile,
+    sorted_nodes: &'a [NodeCapacityProfile],
+    candidates: &'a [(&'a NodeCapacityProfile, u64, u64)],
+    gaps: &'a [LayerRange],
+    estimator: &'a dyn LayerCostEstimator,
+}
+
+fn assign_gaps_across_candidates(
+    params: GapAssignmentParams<'_>,
     mut decisions_by_id: BTreeMap<PeerId, NodeDecision>,
-    candidates: &[(&NodeCapacityProfile, u64, u64)],
-    gaps: &[LayerRange],
     manual_slices: Vec<(PeerId, LayerRange)>,
     mut rejected_peers: Vec<(PeerId, String)>,
-    estimator: &dyn LayerCostEstimator,
 ) -> Result<AllocationPlan, AllocationError> {
+    let GapAssignmentParams {
+        objective,
+        model,
+        sorted_nodes,
+        candidates,
+        gaps,
+        estimator,
+    } = params;
     if candidates.is_empty() {
         let remaining_gaps = OverlapDetector::analyze(model.total_layers, &manual_slices).gaps;
         return Ok(AllocationPlan {
@@ -453,15 +465,17 @@ impl AllocationStrategy for LatencyStrategy {
             .collect();
 
         assign_gaps_across_candidates(
-            self.objective(),
-            model,
-            &sorted,
+            GapAssignmentParams {
+                objective: self.objective(),
+                model,
+                sorted_nodes: &sorted,
+                candidates: &candidates,
+                gaps: &gaps,
+                estimator,
+            },
             decisions_by_id,
-            &candidates,
-            &gaps,
             manual_slices,
             rejected_peers,
-            estimator,
         )
     }
 }
@@ -542,15 +556,17 @@ impl AllocationStrategy for ThroughputStrategy {
         }
 
         assign_gaps_across_candidates(
-            self.objective(),
-            model,
-            &sorted,
+            GapAssignmentParams {
+                objective: self.objective(),
+                model,
+                sorted_nodes: &sorted,
+                candidates: &candidates,
+                gaps: &gaps,
+                estimator,
+            },
             decisions_by_id,
-            &candidates,
-            &gaps,
             manual_slices,
             rejected_peers,
-            estimator,
         )
     }
 }
@@ -647,15 +663,17 @@ impl AllocationStrategy for CapacityStrategy {
         }
 
         assign_gaps_across_candidates(
-            self.objective(),
-            model,
-            &sorted,
+            GapAssignmentParams {
+                objective: self.objective(),
+                model,
+                sorted_nodes: &sorted,
+                candidates: &ordered,
+                gaps: &gaps,
+                estimator,
+            },
             decisions_by_id,
-            &ordered,
-            &gaps,
             manual_slices,
             rejected_peers,
-            estimator,
         )
     }
 }

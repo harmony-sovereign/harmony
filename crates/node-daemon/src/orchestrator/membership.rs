@@ -1222,16 +1222,27 @@ pub(crate) fn check_and_warn_peer_build_shas(
     warnings
 }
 
-async fn attempt_bootstrap_reregister(
-    net: &Arc<ControlPlaneNetwork>,
-    bootstrap_specs: &[String],
-    dns_seeds: &[String],
-    range: &Arc<std::sync::RwLock<Option<LayerRange>>>,
+struct BootstrapReregisterTarget<'a> {
+    bootstrap_specs: &'a [String],
+    dns_seeds: &'a [String],
+    range: &'a Arc<std::sync::RwLock<Option<LayerRange>>>,
     has_knowledge: bool,
     rag_private: bool,
+}
+
+async fn attempt_bootstrap_reregister(
+    net: &Arc<ControlPlaneNetwork>,
+    target: BootstrapReregisterTarget<'_>,
     backoff: &mut ReconnectBackoff,
     shutdown: &mut watch::Receiver<bool>,
 ) -> bool {
+    let BootstrapReregisterTarget {
+        bootstrap_specs,
+        dns_seeds,
+        range,
+        has_knowledge,
+        rag_private,
+    } = target;
     loop {
         for spec in bootstrap_specs {
             let _ = net.connect_bootstrap(spec).await;
@@ -1534,11 +1545,13 @@ pub(super) fn spawn_membership_supervisor(
 
             if !attempt_bootstrap_reregister(
                 &net,
-                &bootstrap_specs,
-                &dns_seeds,
-                &range,
-                has_knowledge,
-                rag_private,
+                BootstrapReregisterTarget {
+                    bootstrap_specs: &bootstrap_specs,
+                    dns_seeds: &dns_seeds,
+                    range: &range,
+                    has_knowledge,
+                    rag_private,
+                },
                 &mut backoff,
                 &mut shutdown,
             )

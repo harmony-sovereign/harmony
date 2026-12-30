@@ -124,7 +124,7 @@ async fn qk_norm_applied_before_rope_matches_fp32_reference_and_changes_logits()
     let head_dim = 8usize;
     let eps = 1e-6f32;
     let q = Tensor::from_vec(
-        (0..1 * 2 * 3 * head_dim)
+        (0..2 * 3 * head_dim)
             .map(|i| ((i % 7) as f32 - 3.0) * 0.4)
             .collect::<Vec<_>>(),
         (1, 2, 3, head_dim),

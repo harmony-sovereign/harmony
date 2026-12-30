@@ -209,16 +209,24 @@ fn check_and_warn_peer_build_shas_emits_mismatch_and_reconnect_change_warnings()
         build_sha: Some("deadbeef1111".to_string()),
         compiled_backends: vec!["cuda".to_string(), "cpu".to_string()],
     };
-    let warnings =
-        check_and_warn_peer_build_shas(&mut seen, &[p1.clone()], "gateway-local", "cafebabe2222");
+    let warnings = check_and_warn_peer_build_shas(
+        &mut seen,
+        std::slice::from_ref(&p1),
+        "gateway-local",
+        "cafebabe2222",
+    );
     assert_eq!(warnings.len(), 1);
     assert!(warnings[0].contains("192.168.0.179"));
     assert!(warnings[0].contains("deadbeef1111"));
     assert!(warnings[0].contains("cafebabe2222"));
 
     // Same SHA on next tick emits zero duplicate warnings.
-    let warnings2 =
-        check_and_warn_peer_build_shas(&mut seen, &[p1.clone()], "gateway-local", "cafebabe2222");
+    let warnings2 = check_and_warn_peer_build_shas(
+        &mut seen,
+        std::slice::from_ref(&p1),
+        "gateway-local",
+        "cafebabe2222",
+    );
     assert!(warnings2.is_empty());
 
     // Changed SHA on reconnect emits a warning.
