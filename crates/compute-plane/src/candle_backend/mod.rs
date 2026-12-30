@@ -41,6 +41,8 @@ pub(crate) mod weights;
 #[cfg(test)]
 mod moe_ext_tests;
 #[cfg(test)]
+mod phase_accounting_tests;
+#[cfg(test)]
 mod qwen3_moe_tests;
 #[cfg(test)]
 mod tests;
@@ -456,6 +458,11 @@ impl CandleSliceBackend {
             .moe_ext
             .as_ref()
             .map_or_else(MoeStepTelemetry::default, MoeCandleExtension::telemetry)
+    }
+
+    /// Return the most recent step's exclusive [`crate::telemetry::DecodePhaseMetrics`].
+    pub fn last_phase_metrics(&self) -> Option<crate::telemetry::DecodePhaseMetrics> {
+        lock(&self.inner).last_phase_metrics
     }
 
     /// Return aggregated `(hits, misses, evictions)` across all `MoeLayer::expert_cache` instances.

@@ -166,6 +166,7 @@ pub(super) struct Inner {
     pub(super) moe_plan: Option<crate::moe::RoleAwareMoePlan>,
     pub(super) moe_splitter: Option<crate::moe::RooflineExpertSplitter>,
     pub(super) moe_geometries: Vec<protocol::moe::MoeLayerGeometry>,
+    pub(super) last_phase_metrics: Option<crate::telemetry::DecodePhaseMetrics>,
 }
 impl Inner {
     #[cfg(test)]
@@ -242,6 +243,7 @@ impl Inner {
             moe_plan: None,
             moe_splitter: None,
             moe_geometries: Vec::new(),
+            last_phase_metrics: None,
         }
     }
 
@@ -878,6 +880,9 @@ impl Inner {
             && session != DRAFT_SESSION
             && adapter_id.is_none();
         let mut raw_token_ids: Option<Vec<u32>> = None;
+        let phase_clock = crate::telemetry::MonotonicClock::new();
+        let mut phase_timer = crate::telemetry::StageTimer::new(&phase_clock);
+        let embed_wire_in_t0 = crate::telemetry::Clock::now_nanos(&phase_clock);
 
         let mut x = match (slice.has_embed(), &payload.dtype) {
             (true, DataType::TokenIds) => {
@@ -981,6 +986,7 @@ impl Inner {
                 )))
             }
         };
+        phase_timer.record_embed_wire_in(phase_timer.span_elapsed_ns(embed_wire_in_t0));
 
         let previous = self.sessions.get(&session);
         let mut new_layers = Vec::with_capacity(num_layers);
@@ -1145,33 +1151,23 @@ impl Inner {
                     phase: moe_phase,
                     profile: &mut req_profile,
                 };
-                let layer_t0 = Instant::now();
-                let prev_moe_ms = moe_ctx.profile.moe_router_ms
-                    + moe_ctx.profile.moe_gpu_expert_ms
-                    + moe_ctx.profile.moe_cpu_expert_ms;
-                let out = layer
-                        .forward(
-                            cfg,
-                            rope_t,
-                            x,
-                            offset,
-                            prev_dense.as_ref(),
-                            lora_ctx,
-                            Some(&mut moe_ctx),
-                        )
-                        .map_err(|err| match err {
-                            super::CandleError::Tensor(t_err) => engine_err(format!(
-                                "layer={global_layer_idx} op=moe_layer_forward device={layer_dev:?} input_device={:?}: {t_err}",
-                                x.device()
-                            )),
-                            other => other,
-                        })?;
-                let layer_ms = layer_t0.elapsed().as_secs_f64() * 1000.0;
-                let new_moe_ms = moe_ctx.profile.moe_router_ms
-                    + moe_ctx.profile.moe_gpu_expert_ms
-                    + moe_ctx.profile.moe_cpu_expert_ms;
-                moe_ctx.profile.attn_norm_ms += (layer_ms - (new_moe_ms - prev_moe_ms)).max(0.0);
-                out
+                layer
+                    .forward(
+                        cfg,
+                        rope_t,
+                        x,
+                        offset,
+                        prev_dense.as_ref(),
+                        lora_ctx,
+                        Some(&mut moe_ctx),
+                    )
+                    .map_err(|err| match err {
+                        super::CandleError::Tensor(t_err) => engine_err(format!(
+                            "layer={global_layer_idx} op=moe_layer_forward device={layer_dev:?} input_device={:?}: {t_err}",
+                            x.device()
+                        )),
+                        other => other,
+                    })?
             } else {
                 let layer_t0 = Instant::now();
                 let out = layer
@@ -1405,63 +1401,29 @@ impl Inner {
 
         let output = match &slice.head {
             Some(head) => {
+                let head_t0_ns = crate::telemetry::Clock::now_nanos(&phase_clock);
                 let rows = t.min(MAX_LOGIT_ROWS);
                 let tail = x.narrow(1, t - rows, rows)?.contiguous()?;
                 let normed = rms_norm(&tail, &head.norm, cfg.rms_eps as f32)?;
-                let head_t0 = Instant::now();
                 let logits = head.lm_head.forward_with_context(&normed, "op=lm_head")?;
-                req_profile.embed_head_ms += head_t0.elapsed().as_secs_f64() * 1000.0;
-                tensor_to_wire_payload(&logits, WireDType::F32, (offset + t - rows) as u32)?
-            }
-            None => tensor_to_wire_payload(&x, target_wire_dtype, offset as u32)?,
-        };
-        if self.cfg.is_moe()
-            && self
-                .range
-                .is_some_and(|r| (r.start..r.end).any(|idx| self.cfg.is_moe_layer(idx as usize)))
-        {
-            let total_req_ms = embed_t0.elapsed().as_secs_f64() * 1000.0;
-            if std::env::var_os("HARMONY_PROFILE_MOE").is_some() {
-                tracing::info!(
-                    session,
-                    seq_offset = offset,
-                    tokens = t,
-                    total_ms = total_req_ms,
-                    attn_norm_ms = req_profile.attn_norm_ms,
-                    moe_router_ms = req_profile.moe_router_ms,
-                    moe_gpu_expert_ms = req_profile.moe_gpu_expert_ms,
-                    moe_cpu_expert_ms = req_profile.moe_cpu_expert_ms,
-                    gguf_load_ms = req_profile.gguf_load_ms,
-                    h2d_ms = req_profile.h2d_ms,
-                    d2h_ms = req_profile.d2h_ms,
-                    embed_head_ms = req_profile.embed_head_ms,
-                    cache_hits = req_profile.expert_cache_hits,
-                    cache_misses = req_profile.expert_cache_misses,
-                    cache_evictions = req_profile.expert_cache_evictions,
-                    "MoE forward phase breakdown"
-                );
-            } else {
-                tracing::debug!(
-                    session,
-                    seq_offset = offset,
-                    tokens = t,
-                    total_ms = total_req_ms,
-                    attn_norm_ms = req_profile.attn_norm_ms,
-                    moe_router_ms = req_profile.moe_router_ms,
-                    moe_gpu_expert_ms = req_profile.moe_gpu_expert_ms,
-                    moe_cpu_expert_ms = req_profile.moe_cpu_expert_ms,
-                    gguf_load_ms = req_profile.gguf_load_ms,
-                    h2d_ms = req_profile.h2d_ms,
-                    d2h_ms = req_profile.d2h_ms,
-                    embed_head_ms = req_profile.embed_head_ms,
-                    cache_hits = req_profile.expert_cache_hits,
-                    cache_misses = req_profile.expert_cache_misses,
-                    cache_evictions = req_profile.expert_cache_evictions,
-                    "MoE forward phase breakdown"
-                );
-            }
-        }
+                let head_ns = phase_timer.span_elapsed_ns(head_t0_ns);
+                phase_timer.record_head_lm(head_ns);
+                req_profile.embed_head_ms += head_ns as f64 / 1_000_000.0;
 
+                let wire_t0_ns = crate::telemetry::Clock::now_nanos(&phase_clock);
+                let payload =
+                    tensor_to_wire_payload(&logits, WireDType::F32, (offset + t - rows) as u32)?;
+                phase_timer.record_wire_out(phase_timer.span_elapsed_ns(wire_t0_ns));
+                payload
+            }
+            None => {
+                let wire_t0_ns = crate::telemetry::Clock::now_nanos(&phase_clock);
+                let payload = tensor_to_wire_payload(&x, target_wire_dtype, offset as u32)?;
+                phase_timer.record_wire_out(phase_timer.span_elapsed_ns(wire_t0_ns));
+                payload
+            }
+        };
+        let kv_commit_t0_ns = crate::telemetry::Clock::now_nanos(&phase_clock);
         if let Some(toks) = raw_token_ids {
             let block_sz = self.prefix_cache.block_tokens();
             let full_blocks = toks.len() / block_sz;
@@ -1507,6 +1469,104 @@ impl Inner {
                 last_touched: Instant::now(),
             },
         );
+        phase_timer.record_kv_commit(phase_timer.span_elapsed_ns(kv_commit_t0_ns));
+
+        let ms_to_ns = |ms: f64| -> u64 {
+            if ms.is_finite() && ms > 0.0 {
+                (ms * 1_000_000.0).round() as u64
+            } else {
+                0
+            }
+        };
+        phase_timer.record_kv_attn(ms_to_ns(req_profile.kv_attn_ms));
+        phase_timer.record_router_gate(ms_to_ns(req_profile.moe_router_ms));
+        let cpu_excl_ns = ms_to_ns(req_profile.moe_cpu_compute_exclusive_ms);
+        let gpu_excl_ns = ms_to_ns(req_profile.moe_gpu_compute_exclusive_ms);
+        let gguf_ns = ms_to_ns(req_profile.gguf_load_ms);
+        let h2d_ns = ms_to_ns(req_profile.h2d_ms);
+        let d2h_ns = ms_to_ns(req_profile.d2h_ms);
+        phase_timer.record_expert_exec(
+            crate::moe::ExpertExecBranch::CpuRam,
+            cpu_excl_ns.saturating_add(gguf_ns),
+            gguf_ns,
+            0,
+            0,
+        );
+        phase_timer.record_expert_exec(
+            crate::moe::ExpertExecBranch::ResidentGpu,
+            gpu_excl_ns.saturating_add(h2d_ns).saturating_add(d2h_ns),
+            0,
+            h2d_ns,
+            d2h_ns,
+        );
+        let phase_metrics = phase_timer.finalize_now();
+        self.last_phase_metrics = Some(phase_metrics);
+
+        if self.cfg.is_moe()
+            && self
+                .range
+                .is_some_and(|r| (r.start..r.end).any(|idx| self.cfg.is_moe_layer(idx as usize)))
+        {
+            if let Some(ext) = self.moe_ext.as_mut() {
+                ext.record_phase_metrics(&phase_metrics);
+            }
+            let total_req_ms = embed_t0.elapsed().as_secs_f64() * 1000.0;
+            if std::env::var_os("HARMONY_PROFILE_MOE").is_some() {
+                tracing::info!(
+                    session,
+                    seq_offset = offset,
+                    tokens = t,
+                    total_ms = total_req_ms,
+                    attn_norm_ms = req_profile.attn_norm_ms,
+                    kv_attn_ms = phase_metrics.kv_attn_ms,
+                    moe_router_ms = req_profile.moe_router_ms,
+                    moe_gpu_expert_ms = req_profile.moe_gpu_expert_ms,
+                    moe_cpu_expert_ms = req_profile.moe_cpu_expert_ms,
+                    moe_gpu_compute_exclusive_ms = phase_metrics.moe_gpu_expert_compute_ms,
+                    moe_cpu_compute_exclusive_ms = phase_metrics.moe_cpu_expert_compute_ms,
+                    gguf_load_ms = req_profile.gguf_load_ms,
+                    h2d_ms = req_profile.h2d_ms,
+                    d2h_ms = req_profile.d2h_ms,
+                    embed_head_ms = req_profile.embed_head_ms,
+                    embed_or_wire_in_ms = phase_metrics.embed_or_wire_in_ms,
+                    lm_head_ms = phase_metrics.head_lm_ms,
+                    kv_commit_ms = phase_metrics.kv_commit_ms,
+                    wire_out_ms = phase_metrics.wire_out_ms,
+                    unaccounted_ms = phase_metrics.unaccounted_ms,
+                    cache_hits = req_profile.expert_cache_hits,
+                    cache_misses = req_profile.expert_cache_misses,
+                    cache_evictions = req_profile.expert_cache_evictions,
+                    "MoE forward phase breakdown"
+                );
+            } else {
+                tracing::debug!(
+                    session,
+                    seq_offset = offset,
+                    tokens = t,
+                    total_ms = total_req_ms,
+                    attn_norm_ms = req_profile.attn_norm_ms,
+                    kv_attn_ms = phase_metrics.kv_attn_ms,
+                    moe_router_ms = req_profile.moe_router_ms,
+                    moe_gpu_expert_ms = req_profile.moe_gpu_expert_ms,
+                    moe_cpu_expert_ms = req_profile.moe_cpu_expert_ms,
+                    moe_gpu_compute_exclusive_ms = phase_metrics.moe_gpu_expert_compute_ms,
+                    moe_cpu_compute_exclusive_ms = phase_metrics.moe_cpu_expert_compute_ms,
+                    gguf_load_ms = req_profile.gguf_load_ms,
+                    h2d_ms = req_profile.h2d_ms,
+                    d2h_ms = req_profile.d2h_ms,
+                    embed_head_ms = req_profile.embed_head_ms,
+                    embed_or_wire_in_ms = phase_metrics.embed_or_wire_in_ms,
+                    lm_head_ms = phase_metrics.head_lm_ms,
+                    kv_commit_ms = phase_metrics.kv_commit_ms,
+                    wire_out_ms = phase_metrics.wire_out_ms,
+                    unaccounted_ms = phase_metrics.unaccounted_ms,
+                    cache_hits = req_profile.expert_cache_hits,
+                    cache_misses = req_profile.expert_cache_misses,
+                    cache_evictions = req_profile.expert_cache_evictions,
+                    "MoE forward phase breakdown"
+                );
+            }
+        }
         if let Some((last_ms, total_transfers)) = updated_h2d {
             self.offload_telemetry.last_step_h2d_ms = last_ms;
             self.offload_telemetry.total_h2d_transfers = total_transfers;

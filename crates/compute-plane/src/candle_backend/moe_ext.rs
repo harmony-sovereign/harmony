@@ -117,6 +117,11 @@ impl MoeCandleExtension {
         &mut self.activation_map
     }
 
+    /// Updates the MoE telemetry snapshot with exclusive phase timing metrics.
+    pub fn record_phase_metrics(&mut self, metrics: &crate::telemetry::DecodePhaseMetrics) {
+        metrics.apply_to_snapshot(&mut self.telemetry);
+    }
+
     /// Current MoE telemetry snapshot.
     pub fn telemetry(&self) -> MoeStepTelemetry {
         self.telemetry

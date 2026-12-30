@@ -256,6 +256,54 @@ pub struct MoeTelemetrySnapshot {
     pub moe_branch_imbalance_ms: f64,
     pub moe_migration_bytes: u64,
     pub moe_thrash_fallbacks: u64,
+    /// Exclusive GQA KV-cache attention + attention norm + residual time (ms).
+    #[serde(default)]
+    pub kv_attn_ms: f64,
+    /// Exclusive MoE MLP norm + router gate + top-k selection time (ms).
+    #[serde(default)]
+    pub moe_router_gate_ms: f64,
+    /// Exclusive CPU expert compute time excluding nested GGUF I/O (ms).
+    #[serde(default)]
+    pub moe_cpu_compute_exclusive_ms: f64,
+    /// Exclusive GPU expert compute time excluding nested GGUF/H2D/D2H (ms).
+    #[serde(default)]
+    pub moe_gpu_compute_exclusive_ms: f64,
+    /// Exclusive GGUF expert weight I/O and QTensor parse time (ms).
+    #[serde(default)]
+    pub gguf_load_ms: f64,
+    /// Host-to-device transfer time for offloaded experts (ms).
+    #[serde(default)]
+    pub h2d_ms: f64,
+    /// Device-to-host transfer time for offloaded experts (ms).
+    #[serde(default)]
+    pub d2h_ms: f64,
+    /// Terminal `final_norm` + `lm_head` projection time (ms).
+    #[serde(default)]
+    pub head_lm_ms: f64,
+    /// Session KV-cache commit time (ms).
+    #[serde(default)]
+    pub kv_commit_ms: f64,
+    /// Outbound D2H transfer and wire payload framing time (ms).
+    #[serde(default)]
+    pub wire_out_ms: f64,
+    /// Unattributed step residual `(total_ms - sum_exclusive_ms).max(0.0)` (ms).
+    #[serde(default)]
+    pub unaccounted_ms: f64,
+    /// Resident GPU expert cache hits observed on this stage.
+    #[serde(default)]
+    pub gpu_cache_hits: u64,
+    /// Resident GPU expert cache misses observed on this stage.
+    #[serde(default)]
+    pub gpu_cache_misses: u64,
+    /// Resident GPU expert cache LRU evictions observed on this stage.
+    #[serde(default)]
+    pub gpu_cache_evictions: u64,
+    /// Current resident GPU expert cache footprint in bytes.
+    #[serde(default)]
+    pub gpu_cache_bytes: u64,
+    /// Number of on-OOM LRU eviction + retry recoveries on this stage.
+    #[serde(default)]
+    pub oom_recoveries: u64,
 }
 
 impl MoeTelemetrySnapshot {
@@ -289,6 +337,24 @@ impl MoeTelemetrySnapshot {
         self.moe_thrash_fallbacks = self
             .moe_thrash_fallbacks
             .saturating_add(other.moe_thrash_fallbacks);
+        self.kv_attn_ms += other.kv_attn_ms;
+        self.moe_router_gate_ms += other.moe_router_gate_ms;
+        self.moe_cpu_compute_exclusive_ms += other.moe_cpu_compute_exclusive_ms;
+        self.moe_gpu_compute_exclusive_ms += other.moe_gpu_compute_exclusive_ms;
+        self.gguf_load_ms += other.gguf_load_ms;
+        self.h2d_ms += other.h2d_ms;
+        self.d2h_ms += other.d2h_ms;
+        self.head_lm_ms += other.head_lm_ms;
+        self.kv_commit_ms += other.kv_commit_ms;
+        self.wire_out_ms += other.wire_out_ms;
+        self.unaccounted_ms += other.unaccounted_ms;
+        self.gpu_cache_hits = self.gpu_cache_hits.saturating_add(other.gpu_cache_hits);
+        self.gpu_cache_misses = self.gpu_cache_misses.saturating_add(other.gpu_cache_misses);
+        self.gpu_cache_evictions = self
+            .gpu_cache_evictions
+            .saturating_add(other.gpu_cache_evictions);
+        self.gpu_cache_bytes = self.gpu_cache_bytes.saturating_add(other.gpu_cache_bytes);
+        self.oom_recoveries = self.oom_recoveries.saturating_add(other.oom_recoveries);
     }
 }
 

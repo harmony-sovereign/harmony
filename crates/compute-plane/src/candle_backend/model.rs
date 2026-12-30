@@ -26,9 +26,12 @@ pub(super) const DEFAULT_EXPERT_CACHE_CAP: usize = 16;
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct RequestPhaseProfile {
     pub(super) attn_norm_ms: f64,
+    pub(super) kv_attn_ms: f64,
     pub(super) moe_router_ms: f64,
     pub(super) moe_gpu_expert_ms: f64,
     pub(super) moe_cpu_expert_ms: f64,
+    pub(super) moe_gpu_compute_exclusive_ms: f64,
+    pub(super) moe_cpu_compute_exclusive_ms: f64,
     pub(super) gguf_load_ms: f64,
     pub(super) h2d_ms: f64,
     pub(super) d2h_ms: f64,
@@ -1160,6 +1163,7 @@ impl MoeLayer {
                         .unwrap_or(ExpertExecBranch::CpuRam)
                 };
                 let exp_t0 = std::time::Instant::now();
+                let gguf_before = ctx.profile.gguf_load_ms;
                 let out_vec = if branch == ExpertExecBranch::CpuRam {
                     let tok_slice = h_flat_cpu
                         .as_ref()
@@ -1192,7 +1196,10 @@ impl MoeLayer {
                             &Device::Cpu,
                         )?
                     };
-                    ctx.profile.moe_cpu_expert_ms += exp_t0.elapsed().as_secs_f64() * 1000.0;
+                    let exp_ms = exp_t0.elapsed().as_secs_f64() * 1000.0;
+                    let nested_gguf_ms = (ctx.profile.gguf_load_ms - gguf_before).max(0.0);
+                    ctx.profile.moe_cpu_expert_ms += exp_ms;
+                    ctx.profile.moe_cpu_compute_exclusive_ms += (exp_ms - nested_gguf_ms).max(0.0);
                     v
                 } else {
                     let v = self.exec_expert_linear_profiled(
@@ -1203,7 +1210,10 @@ impl MoeLayer {
                         h.device(),
                         Some(ctx.profile),
                     )?;
-                    ctx.profile.moe_gpu_expert_ms += exp_t0.elapsed().as_secs_f64() * 1000.0;
+                    let exp_ms = exp_t0.elapsed().as_secs_f64() * 1000.0;
+                    let nested_gguf_ms = (ctx.profile.gguf_load_ms - gguf_before).max(0.0);
+                    ctx.profile.moe_gpu_expert_ms += exp_ms;
+                    ctx.profile.moe_gpu_compute_exclusive_ms += (exp_ms - nested_gguf_ms).max(0.0);
                     v
                 };
 
@@ -1320,6 +1330,7 @@ impl Layer {
     ) -> CResult<(Tensor, Tensor, Tensor, Tensor, Tensor)> {
         let (b, t, _) = x.dims3()?;
         let eps = cfg.rms_eps as f32;
+        let attn_t0 = std::time::Instant::now();
         let h = rms_norm(&x.contiguous()?, &self.attn_norm, eps)?;
         let delta =
             |target| lora.and_then(|(reg, id, layer_idx)| reg.peek_delta(id, layer_idx, target));
@@ -1404,8 +1415,11 @@ impl Layer {
             None,
             delta(LoraTarget::O),
         )?)?;
+        let attn_ms = attn_t0.elapsed().as_secs_f64() * 1000.0;
 
+        let mlp_norm_t0 = std::time::Instant::now();
         let h = rms_norm(&x.contiguous()?, &self.mlp_norm, eps)?;
+        let mlp_norm_ms = mlp_norm_t0.elapsed().as_secs_f64() * 1000.0;
         let ffn_out = match &self.ffn {
             Ffn::Dense { gate, up, down } => {
                 let gated = silu(&linear_with_lora(&h, gate, None, delta(LoraTarget::Gate))?)?
@@ -1419,6 +1433,9 @@ impl Layer {
                         moe.layer_idx
                     ))
                 })?;
+                ctx.profile.kv_attn_ms += attn_ms;
+                ctx.profile.attn_norm_ms += attn_ms;
+                ctx.profile.moe_router_ms += mlp_norm_ms;
                 moe.forward(cfg, &h, ctx)?
             }
         };

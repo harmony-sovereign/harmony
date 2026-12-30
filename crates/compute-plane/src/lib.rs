@@ -33,6 +33,7 @@ pub mod prompt_lookup;
 pub mod sizing;
 pub mod speculation;
 pub mod speculative_verifier;
+pub mod telemetry;
 pub mod tokenizer;
 pub mod tokenizer_gguf;
 pub mod turboquant;
