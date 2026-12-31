@@ -914,10 +914,14 @@ pub(super) async fn run_research_for_a2a(
     top_k: u32,
     max_iterations: usize,
     event_tx: Option<mpsc::UnboundedSender<ResearchStreamEvent>>,
-) -> Result<(DeepResearchReport, Vec<String>)> {
+) -> Result<(DeepResearchReport, Vec<String>, Vec<String>)> {
     let (chunks, _query_sig, rag_route_peers) =
         retrieve_federated_chunks(state, query, top_k, None).await?;
     state.record_rag_route_peers(&rag_route_peers);
+    let rag_chunk_blake3: Vec<String> = chunks
+        .iter()
+        .map(|c| protocol::signing::receipt::hash_rag_chunk_blake3(c.text.as_bytes()))
+        .collect();
     let coalesced = coalesce_sub_agent_sections(query, &chunks, state.rag_max_context_tokens);
     let input = PlannerInput::new_isolated(query.to_string(), coalesced);
     let options = RlmOptions {
@@ -947,5 +951,5 @@ pub(super) async fn run_research_for_a2a(
         event_tx,
     )
     .await?;
-    Ok((report, rag_route_peers))
+    Ok((report, rag_route_peers, rag_chunk_blake3))
 }

@@ -173,6 +173,8 @@ pub struct Config {
     pub require_auth_agent_card: bool,
     /// Optional gRPC endpoint URL advertised in A2A `AgentCard.supportedInterfaces[]`.
     pub a2a_grpc_url: Option<String>,
+    /// Allow absent or `0.3` `A2A-Version` on A2A v1.0 routes.
+    pub a2a_compat_v03: bool,
     /// Opt-in cryptographic `InferenceReceipt` (`H-03`) attachment on HTTP endpoints.
     pub inference_receipts: bool,
     /// Opt-in EU AI Act Article 50 provenance metadata inside `InferenceReceipt`.
@@ -440,6 +442,7 @@ impl Default for Config {
             allow_remote_credential_reveal: false,
             require_auth_agent_card: false,
             a2a_grpc_url: None,
+            a2a_compat_v03: false,
             inference_receipts: false,
             eu_ai_act_provenance: false,
             open_dashboard: false,
@@ -1080,6 +1083,7 @@ impl From<CliArgs> for Config {
                         .map(|v| v.trim().to_string())
                         .filter(|v| !v.is_empty())
                 }),
+            a2a_compat_v03: a.a2a_compat_v03 || env_flag_is_true("HARMONY_A2A_COMPAT_V03"),
             inference_receipts: a.inference_receipts
                 || env_flag_is_true("HARMONY_INFERENCE_RECEIPTS"),
             eu_ai_act_provenance: a.eu_ai_act_provenance

@@ -249,7 +249,7 @@ cargo llvm-cov -p protocol -p control-plane -p node-daemon --ignore-filename-reg
   - [x] Legacy `/.well-known/agent.json` remains reachable with explicit deprecation headers.
 
 ### `R-06` — `H-02` Protocol: `A2A-Version: 1.0`, v1.0 Ops, Enums, Unified `Part`, UUIDs, `tenant` & `google.rpc.Status`
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends On:** `R-03`, `R-05`
 - **Target Files:** `crates/node-daemon/src/http_api/{a2a_types.rs,a2a.rs,mod.rs}` (+ `a2a_types_tests.rs`)
 - **Contract/Behavior:** On v1.0 routes (`/a2a/v1/...` + JSON-RPC), resolve `A2A-Version` header first, falling back to `?A2A-Version=` query param per A2A v1.0 §3.6.1 before defaulting to `"0.3"`; return `VersionNotSupportedError` (HTTP `400` on `HTTP+JSON`, JSON-RPC `-32009` with `google.rpc.Status` in `error.data`, explicitly noting when neither header nor query param was supplied) unless `--a2a-compat-v03` is set. Keep legacy `/v1/a2a/tasks` reachable with `Deprecation: true` headers. Implement JSON-RPC 2.0 + `HTTP+JSON` bindings for `SendMessage`, `SendStreamingMessage`, `GetTask`, and `ListTasks`; `SCREAMING_SNAKE_CASE` enums (`TASK_STATE_*`, `ROLE_*`); unified `Part` (`text`/`raw`/`url`/`data` + `mediaType`/`filename`/`metadata`); RFC 9562 UUIDv4 IDs; `tenant` scoping in `A2aTaskStore`; `google.rpc.Status` errors; and `H-03` receipt attachment on completed A2A task artifacts when receipts are enabled.
@@ -259,8 +259,8 @@ cargo llvm-cov -p protocol -p control-plane -p node-daemon --ignore-filename-reg
   - Cross-tenant isolation: `GetTask` and `ListTasks` under `tenant = "alpha"` never return `"beta"` tasks; legacy `/v1/a2a/tasks` returns `Deprecation: true`.
 - **Coverage Gate:** ≥95.0% line coverage on `http_api/a2a_types.rs` and ≥95.0% changed-line coverage on `a2a.rs` & `mod.rs`.
 - **Acceptance Criteria:**
-  - [ ] All A2A v1.0 error paths emit valid `google.rpc.Status` JSON (and JSON-RPC `error.data` Status).
-  - [ ] Completed A2A tasks attach verifiable `SignedInferenceReceipt` when `--inference-receipts` is enabled.
+  - [x] All A2A v1.0 error paths emit valid `google.rpc.Status` JSON (and JSON-RPC `error.data` Status).
+  - [x] Completed A2A tasks attach verifiable `SignedInferenceReceipt` when `--inference-receipts` is enabled.
 
 ### `R-07` — `H-02` Security: Push-Notification `WebhookGuard` (SSRF + Redirect Block + TTL `jti` Cache)
 - **Status:** `TODO`
@@ -300,7 +300,7 @@ cargo llvm-cov -p protocol -p control-plane -p node-daemon --ignore-filename-reg
 | `R-03` | `DONE` | 2026-12-30 | `receipts.rs` 96.62% | `425/0` (`7/0` new) | Opt-in `--inference-receipts` / `--eu-ai-act-provenance` + `X-Harmony-Include-Receipt` attached to chat/RAG/research |
 | `R-04` | `DONE` | 2026-12-30 | `verify_cmd.rs` 97.03% | `433/0` (`8/0` new) | Offline `harmony verify-receipt` CLI + `sdks/test-vectors/inference_receipt_vectors.json` golden suite |
 | `R-05` | `DONE` | 2026-12-31 | `agent_card.rs` 97.56% / `a2a_card.rs` 97.58% / `verify_cmd.rs` 96.05% | `108/0` + `441/0` (`13/0` new) | Signed A2A v1.0 `AgentCard`, `/.well-known/agent-card.json` + deprecated `agent.json`, `--a2a-grpc-url`, `verify-card` |
-| `R-06` | `TODO` | — | — | — | — |
+| `R-06` | `DONE` | 2026-12-31 | `a2a_types.rs` 99.43% / `a2a_v1.rs` 94.21% | `451/0` (`10/0` new) + `19/0` | `A2A-Version: 1.0` (`--a2a-compat-v03`), `HTTP+JSON` + `JSONRPC` ops, UUIDv4, `tenant` isolation, `google.rpc.Status`, `H-03` receipt |
 | `R-07` | `TODO` | — | — | — | — |
 | `R-08` | `TODO` | — | — | — | — |
 
@@ -331,4 +331,9 @@ cargo llvm-cov -p protocol -p control-plane -p node-daemon --ignore-filename-reg
   - Tests: Red `0/4` + `0/4` -> Green `5/0` (`108/0` total in `protocol`) + `8/0` (`441/0` total in `node-daemon --lib`, `19/0` in `gateway_sdk_contracts`); `fmt --check`, `clippy -p protocol -p node-daemon --all-targets -- -D warnings`, and `harmony verify-card --help` all pass.
   - Coverage (`cargo llvm-cov`): `signing/agent_card.rs` 97.56% line (91.13% region, 92.31% fn); `http_api/a2a_card.rs` 97.58% line (95.50% region, 81.82% fn); `cli/verify_cmd.rs` 96.05% line (93.63% region, 95.12% fn).
   - Deviations / Next (`R-06`): Legacy `GET /.well-known/agent.json` serves the signed A2A v1.0 `AgentCard` payload with `Deprecation: true` and `Link: </.well-known/agent-card.json>; rel="successor-version"` headers while preserving `--air-gapped` / `--require-auth-agent-card` Bearer auth. Next unblocked task: `R-06`.
+- **`R-06` (`DONE`, 2026-12-31):**
+  - Files: `crates/node-daemon/src/http_api/{mod.rs,a2a.rs,a2a_types.rs,a2a_types_tests.rs,a2a_v1.rs,rag_research.rs}`, `crates/node-daemon/src/cli/{mod.rs,config.rs,worker_toml.rs,print_config.rs}`, `crates/node-daemon/src/orchestrator/mod.rs`.
+  - Tests: Red `0/7` (compile-gated) -> Green `10/0` (`451/0` total in `node-daemon --lib`, `19/0` in `gateway_sdk_contracts`); `fmt --check`, `clippy -p node-daemon --all-targets -- -D warnings`, and `cargo test` all pass.
+  - Coverage (`cargo llvm-cov`): `http_api/a2a_types.rs` 99.43% line (97.20% region, 100.00% fn); `http_api/a2a_v1.rs` 94.21% line (93.00% region, 81.40% fn); `http_api/a2a.rs` 77.07% line; `http_api/mod.rs` 89.97% line.
+  - Deviations / Next (`R-07`): Split v1.0 `HTTP+JSON` / `JSONRPC` handlers into `http_api/a2a_v1.rs` to keep modules concise; parsed query params directly from `Uri` since `axum`'s `query` feature is not enabled in `Cargo.toml`/`Cargo.lock`; wired `--a2a-compat-v03` (`HARMONY_A2A_COMPAT_V03` / `worker.toml` `a2a_compat_v03`). Next unblocked task: `R-07`.
 

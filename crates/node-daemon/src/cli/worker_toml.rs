@@ -54,6 +54,7 @@ const ALLOWED_KEYS: &[&str] = &[
     "inference_receipts",
     "eu_ai_act_provenance",
     "a2a_grpc_url",
+    "a2a_compat_v03",
 ];
 
 fn as_str(v: &toml::Value, key: &str) -> Result<String> {
@@ -447,6 +448,11 @@ pub fn apply_worker_toml_table(
             if !s.is_empty() {
                 cfg.a2a_grpc_url = Some(s);
             }
+        }
+    }
+    if let Some(v) = table.get("a2a_compat_v03") {
+        if !args.a2a_compat_v03 && !env_flag_is_true("HARMONY_A2A_COMPAT_V03") {
+            cfg.a2a_compat_v03 = as_bool(v, "a2a_compat_v03")?;
         }
     }
     Ok(())

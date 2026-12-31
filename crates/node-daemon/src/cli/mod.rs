@@ -749,6 +749,10 @@ pub struct CliArgs {
     #[arg(long, global = true, value_name = "URL")]
     pub a2a_grpc_url: Option<String>,
 
+    /// Allow absent or `0.3` `A2A-Version` on A2A v1.0 routes (backward-compatibility mode).
+    #[arg(long, action = ArgAction::SetTrue, global = true)]
+    pub a2a_compat_v03: bool,
+
     /// Attach cryptographically signed `InferenceReceipt` (`H-03`) to HTTP completion, RAG, and research responses.
     #[arg(long, action = ArgAction::SetTrue, global = true)]
     pub inference_receipts: bool,

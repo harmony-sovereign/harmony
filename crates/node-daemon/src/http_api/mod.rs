@@ -4,6 +4,8 @@
 
 mod a2a;
 mod a2a_card;
+mod a2a_types;
+mod a2a_v1;
 mod auth;
 mod cache;
 mod chat;
@@ -138,6 +140,7 @@ pub struct HttpApiState {
     pub(super) allow_remote_credential_reveal: bool,
     pub(super) require_auth_agent_card: bool,
     pub(super) a2a_grpc_url: Option<String>,
+    pub(super) a2a_compat_v03: bool,
     pub(super) inference_receipts: bool,
     pub(super) eu_ai_act_provenance: bool,
     pub(super) hf_revision: Option<String>,
@@ -340,6 +343,7 @@ impl HttpApiState {
             allow_remote_credential_reveal: false,
             require_auth_agent_card: false,
             a2a_grpc_url: None,
+            a2a_compat_v03: false,
             inference_receipts: false,
             eu_ai_act_provenance: false,
             hf_revision: None,
@@ -403,6 +407,12 @@ impl HttpApiState {
     /// Configure optional gRPC endpoint URL advertised in A2A `AgentCard.supportedInterfaces[]`.
     pub fn with_a2a_grpc_url(mut self, url: Option<String>) -> Self {
         self.a2a_grpc_url = url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+        self
+    }
+
+    /// Allow absent or `0.3` `A2A-Version` on A2A v1.0 routes (backward-compatibility mode).
+    pub fn with_a2a_compat_v03(mut self, compat: bool) -> Self {
+        self.a2a_compat_v03 = compat;
         self
     }
 
@@ -791,6 +801,14 @@ fn build_http_router(state: HttpApiState) -> Router {
         )
         .route("/v1/a2a/tasks", post(a2a::create_a2a_task))
         .route("/v1/a2a/tasks/{id}", get(a2a::get_a2a_task))
+        .route("/a2a/v1/message:send", post(a2a_v1::send_message_v1))
+        .route(
+            "/a2a/v1/message:stream",
+            post(a2a_v1::send_streaming_message_v1),
+        )
+        .route("/a2a/v1/tasks", get(a2a_v1::list_tasks_v1))
+        .route("/a2a/v1/tasks/{id}", get(a2a_v1::get_task_v1))
+        .route("/a2a/v1/rpc", post(a2a_v1::rpc_v1))
         .layer(axum::extract::DefaultBodyLimit::max(
             DEFAULT_HTTP_BODY_LIMIT_BYTES,
         ));
