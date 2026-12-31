@@ -17,6 +17,7 @@ import type {
   RagQueryParams,
   RagQueryResponse,
   ResearchEvent,
+  SignedInferenceReceipt,
   SwarmMetrics,
   SwarmStageStatus,
   SwarmStatus,
@@ -56,6 +57,22 @@ function parseOptionalString(raw: unknown): string | null {
 
 function parseStringArray(raw: unknown): string[] {
   return Array.isArray(raw) ? raw.map(String) : [];
+}
+
+function parseOptionalInferenceReceipt(raw: unknown): SignedInferenceReceipt | undefined {
+  if (raw === null || raw === undefined || typeof raw !== "object" || Array.isArray(raw)) {
+    return undefined;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj["receipt"] !== "object" ||
+    obj["receipt"] === null ||
+    typeof obj["jws"] !== "object" ||
+    obj["jws"] === null
+  ) {
+    return undefined;
+  }
+  return raw as SignedInferenceReceipt;
 }
 
 function mapRagChunk(raw: Record<string, unknown>): RagChunk {
@@ -129,6 +146,9 @@ function mapResearchEvent(raw: Record<string, unknown>): ResearchEvent {
         queueTier: parseQueueTier(raw["queue_tier"]),
         parametricFallback: Boolean(raw["parametric_fallback"]),
         timelineNotice: parseOptionalString(raw["timeline_notice"]),
+        ...(parseOptionalInferenceReceipt(raw["inference_receipt"])
+          ? { inferenceReceipt: parseOptionalInferenceReceipt(raw["inference_receipt"]) }
+          : {}),
       };
     }
     case "error": {
@@ -184,6 +204,9 @@ export class RagResource {
       queueTier: parseQueueTier(raw["queue_tier"]),
       chunks: rawChunks.map(mapRagChunk),
       answer: typeof raw["answer"] === "string" ? raw["answer"] : null,
+      ...(parseOptionalInferenceReceipt(raw["inference_receipt"])
+        ? { inferenceReceipt: parseOptionalInferenceReceipt(raw["inference_receipt"]) }
+        : {}),
     };
   }
 
@@ -351,6 +374,9 @@ export class ResearchResource {
       queueTier: parseQueueTier(raw["queue_tier"]),
       parametricFallback: Boolean(raw["parametric_fallback"]),
       timelineNotice: parseOptionalString(raw["timeline_notice"]),
+      ...(parseOptionalInferenceReceipt(raw["inference_receipt"])
+        ? { inferenceReceipt: parseOptionalInferenceReceipt(raw["inference_receipt"]) }
+        : {}),
     };
   }
 

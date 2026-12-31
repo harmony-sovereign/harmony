@@ -560,4 +560,100 @@ describe("@harmony-sovereign/mcp-server", () => {
     );
     expect(discoverGatewayFromConfig(tempDir)).toEqual({});
   });
+
+  it("forwards optional _meta.inference_receipt in swarm_search_knowledge and swarm_deep_research", async () => {
+    const sampleReceipt = {
+      receipt: {
+        schema_version: "harmony.receipt.v1",
+        model_ref: "Qwen/Qwen2.5-7B@deadbeef",
+        weight_manifest_hash: "a".repeat(64),
+        peer_ids: ["0".repeat(64)],
+        layer_ranges: [{ start: 0, end: 32 }],
+        quant_mode: "wire:fp16,kv:q8",
+        speculative: false,
+        rag_chunk_blake3: ["b".repeat(64)],
+        task_id: "task-mcp-1",
+        timestamp: 1735600000000,
+        output_sha256: "c".repeat(64),
+      },
+      jws: {
+        protected: "eyJhbGciOiJFZERTQSIsImtpZCI6Imhhcm1vbnk6ZWQyNTUxOTowMDAwIn0",
+        signature: "dGVzdC1zaWduYXR1cmU",
+      },
+    };
+
+    const gatewayUrl = await startMockGateway((req, res) => {
+      if (req.url === "/v1/rag/query" && req.method === "POST") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            query: "receipt test",
+            embedder_id: "hash-v1-256",
+            query_lsh_signature: "0011",
+            top_k: 1,
+            queried_peers: 1,
+            latency_ms: 2.5,
+            chunks: [
+              {
+                peer_id: "peer-1",
+                source_id: "doc.md#0",
+                text: "chunk text",
+                score: 0.9,
+                hamming_distance: 1,
+              },
+            ],
+            answer: "rag answer",
+            inference_receipt: sampleReceipt,
+          }),
+        );
+        return;
+      }
+      if (req.url === "/v1/research/deep" && req.method === "POST") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            query: "deep receipt test",
+            answer: "deep answer",
+            aggregate: "agg",
+            context_chars: 64,
+            context_threshold_chars: 16000,
+            chunks: [],
+            iterations: [],
+            sub_answers: [],
+            peers_used: 1,
+            plan_ticks: 5,
+            plan_time_ms: 0.5,
+            fan_out_wall_ms: 2.0,
+            fan_out_busy_ms: 2.0,
+            inference_receipt: sampleReceipt,
+          }),
+        );
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    const mcpServer = createSwarmMcpServer({ gatewayUrl });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "receipt-mcp-client", version: "1.0.0" });
+    await Promise.all([mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+    cleanupCallbacks.push(async () => {
+      await client.close();
+      await mcpServer.close();
+    });
+
+    const ragCall = await client.callTool({
+      name: "swarm_search_knowledge",
+      arguments: { query: "receipt test" },
+    });
+    expect(ragCall.isError).not.toBe(true);
+    expect(ragCall._meta).toEqual({ inference_receipt: sampleReceipt });
+
+    const deepCall = await client.callTool({
+      name: "swarm_deep_research",
+      arguments: { question: "deep receipt test" },
+    });
+    expect(deepCall.isError).not.toBe(true);
+    expect(deepCall._meta).toEqual({ inference_receipt: sampleReceipt });
+  });
 });

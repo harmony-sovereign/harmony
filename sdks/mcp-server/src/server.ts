@@ -102,6 +102,9 @@ export function createSwarmMcpServer(options: SwarmMcpServerOptions = {}): McpSe
     async ({ query, top_k, document_ids }) => {
       try {
         const res = await sdk.rag.query({ query, topK: top_k, documentIds: document_ids });
+        const meta = res.inferenceReceipt
+          ? { _meta: { inference_receipt: res.inferenceReceipt } }
+          : {};
         if (res.chunks.length === 0) {
           return {
             content: [
@@ -110,6 +113,7 @@ export function createSwarmMcpServer(options: SwarmMcpServerOptions = {}): McpSe
                 text: `No matching chunks found across ${res.queriedPeers} peer(s) for query "${res.query}".`,
               },
             ],
+            ...meta,
           };
         }
 
@@ -129,6 +133,7 @@ export function createSwarmMcpServer(options: SwarmMcpServerOptions = {}): McpSe
                 `in ${res.latencyMs.toFixed(2)}ms (embedder=${res.embedderId}):\n\n${formattedChunks}`,
             },
           ],
+          ...meta,
         };
       } catch (err) {
         return formatToolError("swarm_search_knowledge", err);
@@ -200,6 +205,9 @@ export function createSwarmMcpServer(options: SwarmMcpServerOptions = {}): McpSe
               text: summaryBlock,
             },
           ],
+          ...(report.inferenceReceipt
+            ? { _meta: { inference_receipt: report.inferenceReceipt } }
+            : {}),
         };
       } catch (err) {
         return formatToolError("swarm_deep_research", err);
