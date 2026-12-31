@@ -183,6 +183,8 @@ pub enum CliCommand {
     },
     /// Verify a signed inference receipt offline against output bytes or a JSON response.
     VerifyReceipt(verify_cmd::VerifyReceiptArgs),
+    /// Verify a signed A2A v1.0 AgentCard JSON file offline.
+    VerifyCard(verify_cmd::VerifyCardArgs),
 }
 
 /// Parsed value for `--layers`: either `"auto"` or a half-open `"START-END"` slice.
@@ -738,10 +740,14 @@ pub struct CliArgs {
     #[arg(long, action = ArgAction::SetTrue, global = true)]
     pub allow_remote_credential_reveal: bool,
 
-    /// Require Bearer authentication + rate limiting on `GET /.well-known/agent.json`
+    /// Require Bearer authentication + rate limiting on `GET /.well-known/agent-card.json` and `/.well-known/agent.json`
     /// (also enforced automatically under `--air-gapped` or `HARMONY_REQUIRE_AUTH_AGENT_CARD=1`).
     #[arg(long, action = ArgAction::SetTrue, global = true)]
     pub require_auth_agent_card: bool,
+
+    /// Optional gRPC endpoint URL advertised as a `GRPC` interface in A2A `AgentCard.supportedInterfaces[]`.
+    #[arg(long, global = true, value_name = "URL")]
+    pub a2a_grpc_url: Option<String>,
 
     /// Attach cryptographically signed `InferenceReceipt` (`H-03`) to HTTP completion, RAG, and research responses.
     #[arg(long, action = ArgAction::SetTrue, global = true)]

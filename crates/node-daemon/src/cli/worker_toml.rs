@@ -53,6 +53,7 @@ const ALLOWED_KEYS: &[&str] = &[
     "air_gapped",
     "inference_receipts",
     "eu_ai_act_provenance",
+    "a2a_grpc_url",
 ];
 
 fn as_str(v: &toml::Value, key: &str) -> Result<String> {
@@ -438,6 +439,14 @@ pub fn apply_worker_toml_table(
     if let Some(v) = table.get("eu_ai_act_provenance") {
         if !args.eu_ai_act_provenance && !env_set("HARMONY_EU_AI_ACT_PROVENANCE") {
             cfg.eu_ai_act_provenance = as_bool(v, "eu_ai_act_provenance")?;
+        }
+    }
+    if let Some(v) = table.get("a2a_grpc_url") {
+        if args.a2a_grpc_url.is_none() && !env_set("HARMONY_A2A_GRPC_URL") {
+            let s = as_str(v, "a2a_grpc_url")?;
+            if !s.is_empty() {
+                cfg.a2a_grpc_url = Some(s);
+            }
         }
     }
     Ok(())

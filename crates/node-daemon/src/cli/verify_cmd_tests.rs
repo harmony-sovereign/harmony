@@ -904,3 +904,134 @@ fn verify_additional_keyset_receipt_and_reason_paths() {
         "invalid_json"
     );
 }
+
+#[test]
+fn verify_card_cli_parses_and_verifies_signed_agent_card() {
+    use protocol::signing::agent_card::{
+        sign_agent_card, AgentCapabilities, AgentCard, AgentInterface, AgentSkill,
+    };
+    use protocol::signing::jws::{Ed25519JwsSigner, JwsSigner};
+
+    let dir = TempDir::new().unwrap();
+    let sk = SigningKey::from_bytes(&[9u8; 32]);
+    let kid = "harmony:ed25519:card-cli-test".to_string();
+    let signer = Ed25519JwsSigner::new(kid.clone(), sk);
+    let vk_hex: String = signer
+        .verifying_key()
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+
+    let mut card = AgentCard {
+        name: "Harmony Sovereign Gateway".to_string(),
+        description: "Test card".to_string(),
+        version: "0.1.0".to_string(),
+        supported_interfaces: vec![AgentInterface {
+            url: "http://127.0.0.1:8787/a2a/v1".to_string(),
+            protocol_binding: "HTTP+JSON".to_string(),
+            tenant: None,
+            protocol_version: Some("1.0".to_string()),
+        }],
+        capabilities: AgentCapabilities {
+            streaming: Some(true),
+            ..Default::default()
+        },
+        default_input_modes: vec!["text/plain".to_string()],
+        default_output_modes: vec!["application/json".to_string()],
+        skills: vec![AgentSkill {
+            id: "rag".to_string(),
+            name: "RAG".to_string(),
+            description: "RAG skill".to_string(),
+            tags: Vec::new(),
+            examples: Vec::new(),
+            input_modes: Vec::new(),
+            output_modes: Vec::new(),
+        }],
+        tenant: None,
+        signatures: Vec::new(),
+    };
+    sign_agent_card(&mut card, &signer).unwrap();
+
+    let card_path = dir.path().join("agent-card.json");
+    std::fs::write(&card_path, serde_json::to_vec_pretty(&card).unwrap()).unwrap();
+
+    let cli = CliArgs::try_parse_from([
+        "harmony",
+        "verify-card",
+        "--card",
+        card_path.to_str().unwrap(),
+        "--pubkey",
+        &vk_hex,
+        "--json",
+    ])
+    .unwrap();
+    let vc_args = match cli.command {
+        Some(CliCommand::VerifyCard(vc)) => vc,
+        other => panic!("expected VerifyCard, got {other:?}"),
+    };
+
+    let mut out = Vec::new();
+    let report = run_verify_card_command(&vc_args, &mut out).expect("verify-card succeeds");
+    assert!(report.valid);
+    assert_eq!(report.name.as_deref(), Some("Harmony Sovereign Gateway"));
+    assert_eq!(report.kid.as_deref(), Some(kid.as_str()));
+    assert_eq!(report.interfaces, vec!["HTTP+JSON".to_string()]);
+
+    let json_out: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(json_out["valid"], true);
+
+    // Keyset verification + text output
+    let keyset_path = dir.path().join("keyset.json");
+    std::fs::write(&keyset_path, json!({ kid.clone(): vk_hex }).to_string()).unwrap();
+    out.clear();
+    let rep_ks = run_verify_card_command(
+        &VerifyCardArgs {
+            card: card_path.clone(),
+            pubkey: None,
+            keyset: Some(keyset_path),
+            json: false,
+        },
+        &mut out,
+    )
+    .expect("keyset verify-card");
+    assert!(rep_ks.valid);
+    assert!(String::from_utf8_lossy(&out).contains("VERIFIED:"));
+
+    // Tampered card fails non-zero
+    let mut tampered = card.clone();
+    tampered.name = "Tampered Gateway".to_string();
+    let tampered_path = dir.path().join("tampered-card.json");
+    std::fs::write(&tampered_path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+    out.clear();
+    let err = run_verify_card_command(
+        &VerifyCardArgs {
+            card: tampered_path,
+            pubkey: Some(vk_hex),
+            keyset: None,
+            json: true,
+        },
+        &mut out,
+    );
+    assert!(err.is_err());
+    let fail_json: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(fail_json["valid"], false);
+    assert_eq!(fail_json["reason"], "signature_verification_failed");
+}
+
+#[test]
+fn verify_card_cli_error_paths_text_and_missing_file() {
+    let dir = TempDir::new().unwrap();
+    let mut out = Vec::new();
+    let err = run_verify_card_command(
+        &VerifyCardArgs {
+            card: dir.path().join("missing.json"),
+            pubkey: Some("00".repeat(32)),
+            keyset: None,
+            json: false,
+        },
+        &mut out,
+    );
+    assert!(err.is_err());
+    assert!(String::from_utf8_lossy(&out).contains("FAILED [io_error]"));
+}

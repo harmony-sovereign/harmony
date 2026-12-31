@@ -3,6 +3,7 @@
 //! Prometheus `/metrics`, and a built-in web UI / telemetry dashboard.
 
 mod a2a;
+mod a2a_card;
 mod auth;
 mod cache;
 mod chat;
@@ -136,6 +137,7 @@ pub struct HttpApiState {
     pub(super) http_tls_enabled: bool,
     pub(super) allow_remote_credential_reveal: bool,
     pub(super) require_auth_agent_card: bool,
+    pub(super) a2a_grpc_url: Option<String>,
     pub(super) inference_receipts: bool,
     pub(super) eu_ai_act_provenance: bool,
     pub(super) hf_revision: Option<String>,
@@ -337,6 +339,7 @@ impl HttpApiState {
             http_tls_enabled: false,
             allow_remote_credential_reveal: false,
             require_auth_agent_card: false,
+            a2a_grpc_url: None,
             inference_receipts: false,
             eu_ai_act_provenance: false,
             hf_revision: None,
@@ -391,9 +394,15 @@ impl HttpApiState {
         self
     }
 
-    /// Require Bearer auth + rate limiting on `GET /.well-known/agent.json`.
+    /// Require Bearer auth + rate limiting on `GET /.well-known/agent-card.json` and `/.well-known/agent.json`.
     pub fn with_require_auth_agent_card(mut self, require: bool) -> Self {
         self.require_auth_agent_card = require;
+        self
+    }
+
+    /// Configure optional gRPC endpoint URL advertised in A2A `AgentCard.supportedInterfaces[]`.
+    pub fn with_a2a_grpc_url(mut self, url: Option<String>) -> Self {
+        self.a2a_grpc_url = url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
         self
     }
 
@@ -772,7 +781,14 @@ fn build_http_router(state: HttpApiState) -> Router {
             axum::routing::delete(rag_documents::delete_rag_document),
         )
         .route("/v1/research/deep", post(deep_research_endpoint))
-        .route("/.well-known/agent.json", get(a2a::get_agent_card))
+        .route(
+            "/.well-known/agent-card.json",
+            get(a2a_card::get_agent_card_v1),
+        )
+        .route(
+            "/.well-known/agent.json",
+            get(a2a_card::get_agent_card_legacy),
+        )
         .route("/v1/a2a/tasks", post(a2a::create_a2a_task))
         .route("/v1/a2a/tasks/{id}", get(a2a::get_a2a_task))
         .layer(axum::extract::DefaultBodyLimit::max(

@@ -1825,3 +1825,52 @@ fn inference_receipts_and_eu_ai_act_provenance_precedence_and_print_config() {
     std::env::remove_var("HARMONY_INFERENCE_RECEIPTS");
     std::env::remove_var("HARMONY_EU_AI_ACT_PROVENANCE");
 }
+
+#[test]
+fn a2a_grpc_url_precedence_and_print_config() {
+    let _env = EnvGuard::acquire();
+    std::env::remove_var("HARMONY_A2A_GRPC_URL");
+
+    let defaults: Config = parse(&["serve"]).unwrap().into();
+    assert_eq!(defaults.a2a_grpc_url, None);
+    let printed_default = super::print_config::format_effective_config(&defaults);
+    assert!(printed_default.contains("a2a_grpc_url:          (none)"));
+
+    let dir = std::env::temp_dir().join(format!("harmony-cli-grpc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let toml_path = dir.join("worker.toml");
+    std::fs::write(&toml_path, "a2a_grpc_url = \"https://toml.local:9090\"\n").unwrap();
+    let table = super::worker_toml::parse_worker_toml(
+        &std::fs::read_to_string(&toml_path).unwrap(),
+        &toml_path,
+    )
+    .unwrap();
+    let args_bare = parse(&["serve"]).unwrap();
+    let mut cfg_toml: Config = args_bare.clone().into();
+    super::worker_toml::apply_worker_toml_table(&mut cfg_toml, &args_bare, &table).unwrap();
+    assert_eq!(
+        cfg_toml.a2a_grpc_url.as_deref(),
+        Some("https://toml.local:9090")
+    );
+
+    std::env::set_var("HARMONY_A2A_GRPC_URL", "https://env.local:9090");
+    let mut cfg_env: Config = args_bare.clone().into();
+    super::worker_toml::apply_worker_toml_table(&mut cfg_env, &args_bare, &table).unwrap();
+    assert_eq!(
+        cfg_env.a2a_grpc_url.as_deref(),
+        Some("https://env.local:9090")
+    );
+
+    let cli_cfg: Config = parse(&["--a2a-grpc-url", "https://cli.local:9090", "serve"])
+        .unwrap()
+        .into();
+    assert_eq!(
+        cli_cfg.a2a_grpc_url.as_deref(),
+        Some("https://cli.local:9090")
+    );
+    let printed_on = super::print_config::format_effective_config(&cli_cfg);
+    assert!(printed_on.contains("a2a_grpc_url:          https://cli.local:9090"));
+
+    std::env::remove_var("HARMONY_A2A_GRPC_URL");
+    let _ = std::fs::remove_dir_all(&dir);
+}

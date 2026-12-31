@@ -287,6 +287,11 @@ pub fn format_effective_config(config: &Config) -> String {
         "  eu_ai_act_provenance:  {}",
         config.eu_ai_act_provenance
     );
+    let _ = writeln!(
+        out,
+        "  a2a_grpc_url:          {}",
+        config.a2a_grpc_url.as_deref().unwrap_or("(none)")
+    );
 
     out
 }

@@ -397,67 +397,6 @@ fn sse_stream_for_entry(entry: Arc<A2aTaskEntry>) -> Response {
         .into_response()
 }
 
-pub(super) async fn get_agent_card(
-    State(state): State<HttpApiState>,
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
-) -> Response {
-    if state.air_gapped || state.require_auth_agent_card {
-        let peer_addr = connect_info.map(|Extension(c)| c.0);
-        if let Err(resp) = authorize_and_rate_limit(&state, peer_addr, &headers, false).await {
-            return *resp;
-        }
-    }
-    let host = headers
-        .get(axum::http::header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("127.0.0.1:8000");
-    let auth_schemes = if state.has_api_key() {
-        vec!["Bearer"]
-    } else {
-        Vec::new()
-    };
-    let scheme = if state.http_tls_enabled {
-        "https"
-    } else {
-        "http"
-    };
-    Json(json!({
-        "name": "Harmony Sovereign Gateway",
-        "description": "Decentralized speculative-decoding inference, federated RAG, and Starlark recursive deep-research gateway.",
-        "version": env!("CARGO_PKG_VERSION"),
-        "url": format!("{scheme}://{host}"),
-        "capabilities": {
-            "streaming": true,
-            "stateTransitionHistory": true
-        },
-        "authentication": {
-            "schemes": auth_schemes
-        },
-        "defaultInputModes": ["text"],
-        "defaultOutputModes": ["text", "application/json"],
-        "skills": [
-            {
-                "id": "federated-rag",
-                "name": "Federated RAG Retrieval",
-                "description": "Hybrid BM25 + TurboQuant federated retrieval across mesh knowledge silos."
-            },
-            {
-                "id": "deep-research",
-                "name": "Starlark Deep Research",
-                "description": "Recursive sub-query decomposition and synthesis with sub-agent context isolation."
-            },
-            {
-                "id": "openai-chat-tools",
-                "name": "OpenAI Chat & Grammar-Constrained Tool Calling",
-                "description": "Grammar-masked JSON Schema outputs and OpenAI-compatible function calling."
-            }
-        ]
-    }))
-    .into_response()
-}
-
 pub(super) async fn create_a2a_task(
     State(state): State<HttpApiState>,
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,

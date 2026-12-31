@@ -620,7 +620,7 @@ fn build_endpoint_directory(http_listen_addr: &str) -> EndpointDirectory {
         rag_query_url: format!("{base}/v1/rag/query"),
         deep_research_url: format!("{base}/v1/research/deep"),
         a2a_tasks_url: format!("{base}/v1/a2a/tasks"),
-        a2a_agent_card_url: format!("{base}/.well-known/agent.json"),
+        a2a_agent_card_url: format!("{base}/.well-known/agent-card.json"),
         dashboard_url: format!("{base}/dashboard"),
         http_base_url: base,
         mcp_stdio_command: "npx -y @harmony-sovereign/mcp-server".to_string(),

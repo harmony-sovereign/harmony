@@ -3,6 +3,7 @@
 //! Provides RFC 8785 JSON Canonicalization Scheme (JCS), strict RFC 4648 §5
 //! base64url encoding/decoding, and RFC 7515 / RFC 8037 detached EdDSA JWS.
 
+pub mod agent_card;
 pub mod jcs;
 pub mod jws;
 pub mod receipt;

@@ -235,7 +235,7 @@ cargo llvm-cov -p protocol -p control-plane -p node-daemon --ignore-filename-reg
   - [x] Golden vector suite covers valid, output-tampered, field-tampered, and wrong-key cases.
 
 ### `R-05` — `H-02` Discovery: Signed A2A v1.0 `AgentCard`, `/.well-known/agent-card.json` & `verify-card`
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends On:** `R-01`, `R-04`
 - **Target Files:** `crates/protocol/src/signing/agent_card.rs` (+ `agent_card_tests.rs`), `crates/node-daemon/src/http_api/a2a_card.rs` (+ `a2a_card_tests.rs`), `crates/node-daemon/src/cli/verify_cmd.rs`
 - **Contract/Behavior:** Implement A2A v1.0 `AgentCard` (`name`, `description`, `version`, `supportedInterfaces[]` declaring `HTTP+JSON` and `JSONRPC` by default, plus `GRPC` only when `--a2a-grpc-url` is configured, `capabilities`, `defaultInputModes`, `defaultOutputModes`, `skills`, optional `tenant`, and `signatures[]`). Strip `signatures` and default-valued non-required fields before JCS canonicalization; sign with protected header `{"alg":"EdDSA","kid":...,"typ":"JOSE"}`. Serve `GET /.well-known/agent-card.json`, keep `GET /.well-known/agent.json` with `Deprecation: true` + `Link: </.well-known/agent-card.json>; rel="successor-version"`, update `scanner.rs:623`, and add `harmony verify-card --card <PATH> (--pubkey <HEX_OR_PATH> | --keyset <PATH>)`.
@@ -245,8 +245,8 @@ cargo llvm-cov -p protocol -p control-plane -p node-daemon --ignore-filename-reg
   - Both `/.well-known/agent-card.json` and deprecated `/.well-known/agent.json` enforce Bearer auth under `--air-gapped` or `--require-auth-agent-card`; `harmony verify-card` verifies live card offline.
 - **Coverage Gate:** ≥95.0% line coverage on `signing/agent_card.rs`, `http_api/a2a_card.rs`, and `verify_cmd.rs`.
 - **Acceptance Criteria:**
-  - [ ] `/.well-known/agent-card.json` validates against A2A v1.0 required-field contract and verifies offline.
-  - [ ] Legacy `/.well-known/agent.json` remains reachable with explicit deprecation headers.
+  - [x] `/.well-known/agent-card.json` validates against A2A v1.0 required-field contract and verifies offline.
+  - [x] Legacy `/.well-known/agent.json` remains reachable with explicit deprecation headers.
 
 ### `R-06` — `H-02` Protocol: `A2A-Version: 1.0`, v1.0 Ops, Enums, Unified `Part`, UUIDs, `tenant` & `google.rpc.Status`
 - **Status:** `TODO`
@@ -299,7 +299,7 @@ cargo llvm-cov -p protocol -p control-plane -p node-daemon --ignore-filename-reg
 | `R-02` | `DONE` | 2026-12-30 | `receipt.rs` 95.56% / `jws_identity.rs` 98.67% / `mod.rs` 100.00% | `103/0` + `217/0` (`10/0` new) | `sha2`/`blake3`/`subtle` wired in `protocol`; constant-time `output_sha256` & 64-hex `rag_chunk_blake3` enforced |
 | `R-03` | `DONE` | 2026-12-30 | `receipts.rs` 96.62% | `425/0` (`7/0` new) | Opt-in `--inference-receipts` / `--eu-ai-act-provenance` + `X-Harmony-Include-Receipt` attached to chat/RAG/research |
 | `R-04` | `DONE` | 2026-12-30 | `verify_cmd.rs` 97.03% | `433/0` (`8/0` new) | Offline `harmony verify-receipt` CLI + `sdks/test-vectors/inference_receipt_vectors.json` golden suite |
-| `R-05` | `TODO` | — | — | — | — |
+| `R-05` | `DONE` | 2026-12-31 | `agent_card.rs` 97.56% / `a2a_card.rs` 97.58% / `verify_cmd.rs` 96.05% | `108/0` + `441/0` (`13/0` new) | Signed A2A v1.0 `AgentCard`, `/.well-known/agent-card.json` + deprecated `agent.json`, `--a2a-grpc-url`, `verify-card` |
 | `R-06` | `TODO` | — | — | — | — |
 | `R-07` | `TODO` | — | — | — | — |
 | `R-08` | `TODO` | — | — | — | — |
@@ -326,4 +326,9 @@ cargo llvm-cov -p protocol -p control-plane -p node-daemon --ignore-filename-reg
   - Tests: Red `1/4` -> Green `8/0` (`433/0` total in `node-daemon --lib`, `103/0` in `protocol`); `fmt --check`, `clippy -p protocol -p node-daemon --all-targets -- -D warnings`, and `harmony verify-receipt --help` all pass.
   - Coverage (`cargo llvm-cov`): `cli/verify_cmd.rs` 97.03% line (94.98% region, 94.44% fn).
   - Deviations / Next (`R-05`): Re-exported `ed25519_dalek::VerifyingKey` from `protocol::signing::jws` so `node-daemon` needs no new dependency in `Cargo.toml`/`Cargo.lock`. `main.rs` dispatches `CliCommand::VerifyReceipt` before `resolve_data_dir` or `Orchestrator::start` for strict air-gapped offline execution. Next unblocked task: `R-05`.
+- **`R-05` (`DONE`, 2026-12-31):**
+  - Files: `crates/protocol/src/signing/{mod.rs,agent_card.rs,agent_card_tests.rs}`, `crates/node-daemon/src/http_api/{mod.rs,a2a.rs,a2a_card.rs,a2a_card_tests.rs}`, `crates/node-daemon/src/cli/{mod.rs,config.rs,worker_toml.rs,print_config.rs,verify_cmd.rs,verify_cmd_tests.rs,tests.rs}`, `crates/node-daemon/src/orchestrator/{mod.rs,scanner.rs}`, `crates/node-daemon/src/main.rs`.
+  - Tests: Red `0/4` + `0/4` -> Green `5/0` (`108/0` total in `protocol`) + `8/0` (`441/0` total in `node-daemon --lib`, `19/0` in `gateway_sdk_contracts`); `fmt --check`, `clippy -p protocol -p node-daemon --all-targets -- -D warnings`, and `harmony verify-card --help` all pass.
+  - Coverage (`cargo llvm-cov`): `signing/agent_card.rs` 97.56% line (91.13% region, 92.31% fn); `http_api/a2a_card.rs` 97.58% line (95.50% region, 81.82% fn); `cli/verify_cmd.rs` 96.05% line (93.63% region, 95.12% fn).
+  - Deviations / Next (`R-06`): Legacy `GET /.well-known/agent.json` serves the signed A2A v1.0 `AgentCard` payload with `Deprecation: true` and `Link: </.well-known/agent-card.json>; rel="successor-version"` headers while preserving `--air-gapped` / `--require-auth-agent-card` Bearer auth. Next unblocked task: `R-06`.
 

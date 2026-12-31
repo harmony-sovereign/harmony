@@ -1,6 +1,7 @@
 //! Offline CLI verification for `InferenceReceipt` (`H-03`).
 
 use clap::{ArgAction, ArgGroup, Args};
+use protocol::signing::agent_card::verify_agent_card_raw_json;
 use protocol::signing::jcs::{canonicalize_jcs, parse_json_no_duplicates};
 use protocol::signing::jws::{KeyResolver, ResolvedVerifyingKey, StaticKeyResolver, VerifyingKey};
 use protocol::signing::receipt::{verify_inference_receipt, SignedInferenceReceipt};
@@ -425,6 +426,153 @@ pub fn run_verify_receipt_command(
                 error: Some(failure.message.clone()),
             };
             let _ = write_report(&report, args.json, out);
+            anyhow::bail!("[{}] {}", failure.reason, failure.message)
+        }
+    }
+}
+
+/// Arguments for `harmony verify-card`.
+#[derive(Debug, Clone, Args)]
+#[command(group(
+    ArgGroup::new("card_key_source")
+        .args(["pubkey", "keyset"])
+        .required(true)
+        .multiple(false)
+))]
+pub struct VerifyCardArgs {
+    /// Path to the JSON file containing the signed A2A v1.0 `AgentCard`.
+    #[arg(long, value_name = "PATH")]
+    pub card: PathBuf,
+
+    /// Ed25519 verifying key as 64-char hex or a path to a file containing it.
+    #[arg(long, value_name = "HEX_OR_PATH")]
+    pub pubkey: Option<String>,
+
+    /// Path to a JSON keyset file mapping `kid` entries to Ed25519 verifying keys.
+    #[arg(long, value_name = "PATH")]
+    pub keyset: Option<PathBuf>,
+
+    /// Emit a machine-readable JSON verification report.
+    #[arg(long, action = ArgAction::SetTrue)]
+    pub json: bool,
+}
+
+/// Structured verification report emitted by `verify-card`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyCardReport {
+    /// Whether the `AgentCard` schema and JWS signature verification succeeded.
+    pub valid: bool,
+    /// Card `name` when parsed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Card `version` when parsed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Key identifier from the JWS protected header when resolved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kid: Option<String>,
+    /// Supported protocol bindings advertised by the card.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interfaces: Vec<String>,
+    /// Machine-readable diagnostic reason code on failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Human-readable diagnostic error message on failure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+fn write_card_report(
+    report: &VerifyCardReport,
+    json_mode: bool,
+    out: &mut dyn Write,
+) -> anyhow::Result<()> {
+    if json_mode {
+        serde_json::to_writer(&mut *out, report)?;
+        writeln!(out)?;
+    } else if report.valid {
+        writeln!(
+            out,
+            "VERIFIED: AgentCard signature is valid (kid={}, name={}, version={})",
+            report.kid.as_deref().unwrap_or("<unknown>"),
+            report.name.as_deref().unwrap_or("<unknown>"),
+            report.version.as_deref().unwrap_or("<unknown>")
+        )?;
+    } else {
+        writeln!(
+            out,
+            "FAILED [{}]: {}",
+            report.reason.as_deref().unwrap_or("verification_failed"),
+            report.error.as_deref().unwrap_or("unknown error")
+        )?;
+    }
+    Ok(())
+}
+
+fn run_verify_card_inner(args: &VerifyCardArgs) -> Result<VerifyCardReport, VerifyFailure> {
+    let raw_card = std::fs::read(&args.card).map_err(|e| {
+        VerifyFailure::new(
+            "io_error",
+            format!("failed to read card {}: {e}", args.card.display()),
+        )
+    })?;
+
+    let resolved = if let Some(ref pubkey_arg) = args.pubkey {
+        let vk = resolve_pubkey_input(pubkey_arg)?;
+        let resolver = SinglePubkeyResolver { verifying_key: vk };
+        verify_agent_card_raw_json(&raw_card, &resolver, Some(unix_now_ms()))
+    } else if let Some(ref keyset_path) = args.keyset {
+        let resolver = load_keyset_resolver(keyset_path)?;
+        verify_agent_card_raw_json(&raw_card, &resolver, Some(unix_now_ms()))
+    } else {
+        return Err(VerifyFailure::new(
+            "missing_key",
+            "either --pubkey or --keyset is required",
+        ));
+    };
+
+    match resolved {
+        Ok((card, key)) => Ok(VerifyCardReport {
+            valid: true,
+            name: Some(card.name),
+            version: Some(card.version),
+            kid: Some(key.kid),
+            interfaces: card
+                .supported_interfaces
+                .into_iter()
+                .map(|i| i.protocol_binding)
+                .collect(),
+            reason: None,
+            error: None,
+        }),
+        Err(err) => Err(VerifyFailure::new(
+            signing_error_reason(&err),
+            err.to_string(),
+        )),
+    }
+}
+
+/// Execute `harmony verify-card` completely offline and write output to `out`.
+pub fn run_verify_card_command(
+    args: &VerifyCardArgs,
+    out: &mut dyn Write,
+) -> anyhow::Result<VerifyCardReport> {
+    match run_verify_card_inner(args) {
+        Ok(report) => {
+            write_card_report(&report, args.json, out)?;
+            Ok(report)
+        }
+        Err(failure) => {
+            let report = VerifyCardReport {
+                valid: false,
+                name: None,
+                version: None,
+                kid: None,
+                interfaces: Vec::new(),
+                reason: Some(failure.reason.to_string()),
+                error: Some(failure.message.clone()),
+            };
+            let _ = write_card_report(&report, args.json, out);
             anyhow::bail!("[{}] {}", failure.reason, failure.message)
         }
     }

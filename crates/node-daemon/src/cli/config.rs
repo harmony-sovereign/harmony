@@ -169,8 +169,10 @@ pub struct Config {
     pub http_tls_key: Option<PathBuf>,
     /// Explicitly allow `/v1/swarm/credentials/reveal` and `/v1/swarm/token/rotate` over cleartext non-loopback HTTP.
     pub allow_remote_credential_reveal: bool,
-    /// Require Bearer auth + rate limiting on `GET /.well-known/agent.json`.
+    /// Require Bearer auth + rate limiting on `GET /.well-known/agent-card.json` and `/.well-known/agent.json`.
     pub require_auth_agent_card: bool,
+    /// Optional gRPC endpoint URL advertised in A2A `AgentCard.supportedInterfaces[]`.
+    pub a2a_grpc_url: Option<String>,
     /// Opt-in cryptographic `InferenceReceipt` (`H-03`) attachment on HTTP endpoints.
     pub inference_receipts: bool,
     /// Opt-in EU AI Act Article 50 provenance metadata inside `InferenceReceipt`.
@@ -437,6 +439,7 @@ impl Default for Config {
             http_tls_key: None,
             allow_remote_credential_reveal: false,
             require_auth_agent_card: false,
+            a2a_grpc_url: None,
             inference_receipts: false,
             eu_ai_act_provenance: false,
             open_dashboard: false,
@@ -519,7 +522,8 @@ impl From<CliArgs> for Config {
                 CliCommand::Scan { .. }
                 | CliCommand::Setup { .. }
                 | CliCommand::Invite { .. }
-                | CliCommand::VerifyReceipt(_) => {}
+                | CliCommand::VerifyReceipt(_)
+                | CliCommand::VerifyCard(_) => {}
             }
         }
         if !auto_assign_layers
@@ -1066,6 +1070,16 @@ impl From<CliArgs> for Config {
             allow_remote_credential_reveal: a.allow_remote_credential_reveal,
             require_auth_agent_card: a.require_auth_agent_card
                 || env_flag_is_true("HARMONY_REQUIRE_AUTH_AGENT_CARD"),
+            a2a_grpc_url: a
+                .a2a_grpc_url
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .or_else(|| {
+                    std::env::var("HARMONY_A2A_GRPC_URL")
+                        .ok()
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                }),
             inference_receipts: a.inference_receipts
                 || env_flag_is_true("HARMONY_INFERENCE_RECEIPTS"),
             eu_ai_act_provenance: a.eu_ai_act_provenance
