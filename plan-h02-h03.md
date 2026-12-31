@@ -222,7 +222,7 @@ cargo llvm-cov -p protocol -p control-plane -p node-daemon --ignore-filename-reg
   - [x] Cached (`Exact`/`Semantic`) and live completions produce valid receipts bound to pinned `output_bytes`.
 
 ### `R-04` — `H-03` CLI: Offline `harmony verify-receipt` Subcommand & Golden Vectors
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends On:** `R-02`, `R-03`
 - **Target Files:** `crates/node-daemon/src/cli/{verify_cmd.rs,mod.rs}` (+ `verify_cmd_tests.rs`), `crates/node-daemon/src/main.rs`, `sdks/test-vectors/inference_receipt_vectors.json`
 - **Contract/Behavior:** Add `harmony verify-receipt --receipt <PATH> [--output <PATH> | --response-json <PATH>] (--pubkey <HEX_OR_PATH> | --keyset <PATH>) [--json]` running completely offline without starting `Orchestrator` or network listeners. Extract canonical `output_bytes` from `--response-json` using the exact `R-03` rule (`choices[0].message` / `answer`). Exit `0` on valid signature + SHA-256 output match; non-zero with structured diagnostic reason on tamper/mismatch. Commit golden positive + negative vectors in `sdks/test-vectors/inference_receipt_vectors.json`.
@@ -231,8 +231,8 @@ cargo llvm-cov -p protocol -p control-plane -p node-daemon --ignore-filename-reg
   - Exits non-zero when 1 byte of output file, `model_ref`, `rag_chunk_blake3`, or JWS signature is altered, or when `--pubkey` / `kid` mismatches.
 - **Coverage Gate:** ≥95.0% line coverage on `cli/verify_cmd.rs` and modified `main.rs` lines.
 - **Acceptance Criteria:**
-  - [ ] Works air-gapped with zero socket binds or filesystem mutations.
-  - [ ] Golden vector suite covers valid, output-tampered, field-tampered, and wrong-key cases.
+  - [x] Works air-gapped with zero socket binds or filesystem mutations.
+  - [x] Golden vector suite covers valid, output-tampered, field-tampered, and wrong-key cases.
 
 ### `R-05` — `H-02` Discovery: Signed A2A v1.0 `AgentCard`, `/.well-known/agent-card.json` & `verify-card`
 - **Status:** `TODO`
@@ -298,7 +298,7 @@ cargo llvm-cov -p protocol -p control-plane -p node-daemon --ignore-filename-reg
 | `R-01` | `DONE` | 2026-12-30 | `jcs.rs` 95.68% / `jws.rs` 98.21% / `mod.rs` 100.00% | `97/0` (`13/0` new) | Updated for optional `typ`, `DetachedJws.header`, & duplicate-key rejection; `sha2`/`blake3`/`subtle` deferred to `R-02` |
 | `R-02` | `DONE` | 2026-12-30 | `receipt.rs` 95.56% / `jws_identity.rs` 98.67% / `mod.rs` 100.00% | `103/0` + `217/0` (`10/0` new) | `sha2`/`blake3`/`subtle` wired in `protocol`; constant-time `output_sha256` & 64-hex `rag_chunk_blake3` enforced |
 | `R-03` | `DONE` | 2026-12-30 | `receipts.rs` 96.62% | `425/0` (`7/0` new) | Opt-in `--inference-receipts` / `--eu-ai-act-provenance` + `X-Harmony-Include-Receipt` attached to chat/RAG/research |
-| `R-04` | `TODO` | — | — | — | — |
+| `R-04` | `DONE` | 2026-12-30 | `verify_cmd.rs` 97.03% | `433/0` (`8/0` new) | Offline `harmony verify-receipt` CLI + `sdks/test-vectors/inference_receipt_vectors.json` golden suite |
 | `R-05` | `TODO` | — | — | — | — |
 | `R-06` | `TODO` | — | — | — | — |
 | `R-07` | `TODO` | — | — | — | — |
@@ -321,4 +321,9 @@ cargo llvm-cov -p protocol -p control-plane -p node-daemon --ignore-filename-reg
   - Tests: Red `0/7` (compile-gated) -> Green `7/0` (`425/0` total in `node-daemon --lib`); `fmt --check`, `clippy -p node-daemon --all-targets -- -D warnings`, and `cargo test -p node-daemon --lib` all pass.
   - Coverage (`cargo llvm-cov`): `http_api/receipts.rs` 96.62% line (93.70% region, 95.83% fn).
   - Deviations / Next (`R-04`): `output_bytes` rules pinned in `http_api/receipts.rs` (`canonical_chat_output_bytes` and `canonical_answer_output_bytes`); pre-existing `orchestrator::tests::test_standalone_seed_auto_layers_claims_local_slice_without_bootstrap_peers` timed out once under full parallel load and passed on re-run (`--test-threads=8`). Next unblocked task: `R-04`.
+- **`R-04` (`DONE`, 2026-12-30):**
+  - Files: `crates/protocol/src/signing/jws.rs`, `crates/node-daemon/src/cli/{mod.rs,config.rs,verify_cmd.rs,verify_cmd_tests.rs}`, `crates/node-daemon/src/main.rs`, `sdks/test-vectors/inference_receipt_vectors.json`.
+  - Tests: Red `1/4` -> Green `8/0` (`433/0` total in `node-daemon --lib`, `103/0` in `protocol`); `fmt --check`, `clippy -p protocol -p node-daemon --all-targets -- -D warnings`, and `harmony verify-receipt --help` all pass.
+  - Coverage (`cargo llvm-cov`): `cli/verify_cmd.rs` 97.03% line (94.98% region, 94.44% fn).
+  - Deviations / Next (`R-05`): Re-exported `ed25519_dalek::VerifyingKey` from `protocol::signing::jws` so `node-daemon` needs no new dependency in `Cargo.toml`/`Cargo.lock`. `main.rs` dispatches `CliCommand::VerifyReceipt` before `resolve_data_dir` or `Orchestrator::start` for strict air-gapped offline execution. Next unblocked task: `R-05`.
 

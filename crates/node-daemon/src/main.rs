@@ -130,6 +130,11 @@ async fn main() -> Result<()> {
         .init();
 
     let cli_args = CliArgs::parse();
+    if let Some(CliCommand::VerifyReceipt(ref vr_args)) = cli_args.command {
+        let mut stdout = std::io::stdout().lock();
+        node_daemon::cli::verify_cmd::run_verify_receipt_command(vr_args, &mut stdout)?;
+        return Ok(());
+    }
     let raw_args: Vec<String> = std::env::args().collect();
     warn_if_cli_secret_args(&raw_args);
     let _ = dotenvy::dotenv();

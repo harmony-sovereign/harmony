@@ -516,7 +516,10 @@ impl From<CliArgs> for Config {
                     bench_prompts = prompts;
                     bench_max_tokens = max_tokens;
                 }
-                CliCommand::Scan { .. } | CliCommand::Setup { .. } | CliCommand::Invite { .. } => {}
+                CliCommand::Scan { .. }
+                | CliCommand::Setup { .. }
+                | CliCommand::Invite { .. }
+                | CliCommand::VerifyReceipt(_) => {}
             }
         }
         if !auto_assign_layers

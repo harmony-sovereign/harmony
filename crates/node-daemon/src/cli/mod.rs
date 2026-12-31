@@ -8,6 +8,7 @@ pub mod moe_args;
 pub mod print_config;
 pub mod runtime_schema;
 pub mod swarm_config;
+pub mod verify_cmd;
 pub mod wizard;
 pub mod worker_toml;
 
@@ -180,6 +181,8 @@ pub enum CliCommand {
         #[arg(long, value_name = "PORT")]
         port: Option<u16>,
     },
+    /// Verify a signed inference receipt offline against output bytes or a JSON response.
+    VerifyReceipt(verify_cmd::VerifyReceiptArgs),
 }
 
 /// Parsed value for `--layers`: either `"auto"` or a half-open `"START-END"` slice.
