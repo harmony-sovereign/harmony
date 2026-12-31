@@ -724,3 +724,46 @@ async fn jsonrpc_error_paths_and_list_tasks() {
         .unwrap();
     assert!(ok_list["result"]["tasks"].is_array());
 }
+
+#[tokio::test]
+async fn send_message_rejects_push_notification_when_webhooks_disabled_or_air_gapped() {
+    let state = test_state(None).await.with_a2a_webhooks(false);
+    let (base, _srv) = spawn_test_server(state).await;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .post(format!("{base}/a2a/v1/message:send"))
+        .header("A2A-Version", "1.0")
+        .json(&json!({
+            "message": { "role": "ROLE_USER", "parts": [{ "text": "hello" }] },
+            "configuration": {
+                "pushNotificationConfig": {
+                    "url": "https://hooks.example.com/cb",
+                    "token": "tok-1"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let air_state = test_state(None)
+        .await
+        .with_a2a_webhooks(true)
+        .with_air_gapped(true);
+    let (air_base, _air_srv) = spawn_test_server(air_state).await;
+    let air_resp = client
+        .post(format!("{air_base}/a2a/v1/message:send"))
+        .header("A2A-Version", "1.0")
+        .json(&json!({
+            "message": { "role": "ROLE_USER", "parts": [{ "text": "hello" }] },
+            "configuration": {
+                "pushNotificationConfig": { "url": "https://hooks.example.com/cb" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(air_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+}

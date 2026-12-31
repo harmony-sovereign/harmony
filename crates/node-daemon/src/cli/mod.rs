@@ -753,6 +753,10 @@ pub struct CliArgs {
     #[arg(long, action = ArgAction::SetTrue, global = true)]
     pub a2a_compat_v03: bool,
 
+    /// Enable opt-in outbound A2A push-notification webhooks (hard-blocked under `--air-gapped`).
+    #[arg(long, action = ArgAction::SetTrue, global = true)]
+    pub a2a_webhooks: bool,
+
     /// Attach cryptographically signed `InferenceReceipt` (`H-03`) to HTTP completion, RAG, and research responses.
     #[arg(long, action = ArgAction::SetTrue, global = true)]
     pub inference_receipts: bool,

@@ -5,6 +5,7 @@
 use super::a2a_types::{
     format_unix_ms_rfc3339, generate_uuid_v4, A2aMessage, A2aPart, A2aRole, A2aV1Artifact,
     A2aV1Task, A2aV1TaskState, A2aV1TaskStatus, ListTasksParams, ListTasksResponse,
+    PushNotificationConfig,
 };
 use super::auth::{authorize_and_rate_limit, error_response, resolve_caller_queue_tier};
 use super::rag_research::run_research_for_a2a;
@@ -77,6 +78,7 @@ pub(super) struct A2aTaskEntry {
     snapshot: StdMutex<A2aTaskSnapshot>,
     events: StdMutex<Vec<String>>,
     v1_events: StdMutex<Vec<String>>,
+    push_notification: StdMutex<Option<PushNotificationConfig>>,
     closed: AtomicBool,
     tx: broadcast::Sender<(usize, String)>,
     v1_tx: broadcast::Sender<(usize, String)>,
@@ -147,10 +149,25 @@ impl A2aTaskEntry {
             snapshot: StdMutex::new(snapshot),
             events: StdMutex::new(vec![init_event]),
             v1_events: StdMutex::new(vec![init_v1_event]),
+            push_notification: StdMutex::new(None),
             closed: AtomicBool::new(false),
             tx,
             v1_tx,
         })
+    }
+
+    pub(super) fn set_push_notification(&self, cfg: PushNotificationConfig) {
+        *self
+            .push_notification
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cfg);
+    }
+
+    fn take_push_notification(&self) -> Option<PushNotificationConfig> {
+        self.push_notification
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     fn push_event(&self, payload: String, v1_payload: String) {
@@ -751,7 +768,7 @@ pub(super) fn spawn_a2a_research_task(
 
         let result = run_research_for_a2a(&state, &query, top_k, max_iterations, Some(ev_tx)).await;
         let _ = forwarder.await;
-        match result {
+        let terminal_state = match result {
             Ok((report, rag_route_peers, rag_chunk_blake3)) => {
                 let task_id = entry.snapshot().id;
                 let model = state
@@ -789,9 +806,30 @@ pub(super) fn spawn_a2a_research_task(
                     A2aTaskState::Completed,
                     Some("Deep research completed".to_string()),
                 );
+                A2aV1TaskState::Completed
             }
             Err(e) => {
                 entry.transition(A2aTaskState::Failed, Some(format!("{e:#}")));
+                A2aV1TaskState::Failed
+            }
+        };
+        if let Some(cfg) = entry.take_push_notification() {
+            if state.webhook_guard.is_enabled() {
+                let task_id = entry.snapshot().id;
+                let signer = state.net.jws_signer();
+                if let Err(err) = state
+                    .webhook_guard
+                    .deliver_task_update(
+                        &signer,
+                        &cfg.url,
+                        &task_id,
+                        terminal_state,
+                        cfg.token.as_deref(),
+                    )
+                    .await
+                {
+                    tracing::warn!(task_id = %task_id, error = %err, "A2A push-notification webhook delivery failed");
+                }
             }
         }
     });

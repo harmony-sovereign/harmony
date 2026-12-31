@@ -263,7 +263,7 @@ cargo llvm-cov -p protocol -p control-plane -p node-daemon --ignore-filename-reg
   - [x] Completed A2A tasks attach verifiable `SignedInferenceReceipt` when `--inference-receipts` is enabled.
 
 ### `R-07` — `H-02` Security: Push-Notification `WebhookGuard` (SSRF + Redirect Block + TTL `jti` Cache)
-- **Status:** `TODO`
+- **Status:** `DONE`
 - **Depends On:** `R-06`
 - **Target Files:** `crates/node-daemon/src/http_api/{a2a_webhook.rs,a2a.rs}` (+ `a2a_webhook_tests.rs`), `crates/node-daemon/src/cli/{config.rs,worker_toml.rs}`
 - **Contract/Behavior:** Gate outbound A2A push notifications behind opt-in `--a2a-webhooks` (`worker.toml` `a2a_webhooks`, default `false`, hard-blocked when `--air-gapped` is true). Implement `WebhookGuard` with injectable `DnsResolver` + `Clock`: require HTTPS, reject URL userinfo (`user:pass@`), block `localhost` / `*.localhost`, RFC 1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), `127.0.0.0/8`, `169.254.0.0/16`, `0.0.0.0/8`, `100.64.0.0/10`, `192.0.0.0/24`, `240.0.0.0/4`, multicast, IPv6 `::1`, `::`, `fc00::/7`, `fe80::/10`, `ff00::/8`, `64:ff9b::/96`, and IPv4-mapped `::ffff:0:0/96`; verify **all** DNS-resolved IPs and build the `reqwest::Client` with `.no_proxy()`, `.redirect(redirect::Policy::none())`, and `.resolve_to_addrs(host, &validated_addrs)` (preserving TLS SNI). Outbound webhook JWTs mint a fresh RFC 9562 UUIDv4 `jti` per delivery; bounded max-entries TTL `JtiReplayCache` (capacity-capped + expired-entry sweep) validates inbound/callback `jti` tokens against replay.
@@ -273,8 +273,8 @@ cargo llvm-cov -p protocol -p control-plane -p node-daemon --ignore-filename-reg
   - Outbound delivery emits unique UUIDv4 `jti` per attempt; inbound `JtiReplayCache` rejects duplicate `jti` within TTL, evicts oldest at max-entries cap, and accepts after `Clock` advances past TTL.
 - **Coverage Gate:** ≥95.0% line coverage on `http_api/a2a_webhook.rs`.
 - **Acceptance Criteria:**
-  - [ ] Zero DNS-rebinding TOCTOU gap (`resolve_to_addrs` pins validated IPs while preserving TLS SNI).
-  - [ ] Zero outbound webhook calls possible when `--air-gapped` is active or `--a2a-webhooks` is false.
+  - [x] Zero DNS-rebinding TOCTOU gap (`resolve_to_addrs` pins validated IPs while preserving TLS SNI).
+  - [x] Zero outbound webhook calls possible when `--air-gapped` is active or `--a2a-webhooks` is false.
 
 ### `R-08` — Conformance: A2A v1.0 TCK, MCP Receipt Passthrough & E2E Tamper Matrix
 - **Status:** `TODO`
@@ -301,7 +301,7 @@ cargo llvm-cov -p protocol -p control-plane -p node-daemon --ignore-filename-reg
 | `R-04` | `DONE` | 2026-12-30 | `verify_cmd.rs` 97.03% | `433/0` (`8/0` new) | Offline `harmony verify-receipt` CLI + `sdks/test-vectors/inference_receipt_vectors.json` golden suite |
 | `R-05` | `DONE` | 2026-12-31 | `agent_card.rs` 97.56% / `a2a_card.rs` 97.58% / `verify_cmd.rs` 96.05% | `108/0` + `441/0` (`13/0` new) | Signed A2A v1.0 `AgentCard`, `/.well-known/agent-card.json` + deprecated `agent.json`, `--a2a-grpc-url`, `verify-card` |
 | `R-06` | `DONE` | 2026-12-31 | `a2a_types.rs` 99.43% / `a2a_v1.rs` 94.21% | `451/0` (`10/0` new) + `19/0` | `A2A-Version: 1.0` (`--a2a-compat-v03`), `HTTP+JSON` + `JSONRPC` ops, UUIDv4, `tenant` isolation, `google.rpc.Status`, `H-03` receipt |
-| `R-07` | `TODO` | — | — | — | — |
+| `R-07` | `DONE` | 2026-12-31 | `a2a_webhook.rs` 95.28% | `459/0` (`8/0` new) + `19/0` | `WebhookGuard` SSRF IPv4/IPv6 CIDR block, `Policy::none()` redirect block, `resolve_to_addrs` DNS pin, TTL `jti` cache, `--a2a-webhooks` |
 | `R-08` | `TODO` | — | — | — | — |
 
 **Entry Template (append <=5 bullets per completed task):**
@@ -336,4 +336,9 @@ cargo llvm-cov -p protocol -p control-plane -p node-daemon --ignore-filename-reg
   - Tests: Red `0/7` (compile-gated) -> Green `10/0` (`451/0` total in `node-daemon --lib`, `19/0` in `gateway_sdk_contracts`); `fmt --check`, `clippy -p node-daemon --all-targets -- -D warnings`, and `cargo test` all pass.
   - Coverage (`cargo llvm-cov`): `http_api/a2a_types.rs` 99.43% line (97.20% region, 100.00% fn); `http_api/a2a_v1.rs` 94.21% line (93.00% region, 81.40% fn); `http_api/a2a.rs` 77.07% line; `http_api/mod.rs` 89.97% line.
   - Deviations / Next (`R-07`): Split v1.0 `HTTP+JSON` / `JSONRPC` handlers into `http_api/a2a_v1.rs` to keep modules concise; parsed query params directly from `Uri` since `axum`'s `query` feature is not enabled in `Cargo.toml`/`Cargo.lock`; wired `--a2a-compat-v03` (`HARMONY_A2A_COMPAT_V03` / `worker.toml` `a2a_compat_v03`). Next unblocked task: `R-07`.
+- **`R-07` (`DONE`, 2026-12-31):**
+  - Files: `crates/node-daemon/src/http_api/{a2a_webhook.rs,a2a_webhook_tests.rs,a2a.rs,a2a_card.rs,a2a_types.rs,a2a_types_tests.rs,a2a_v1.rs,mod.rs}`, `crates/node-daemon/src/cli/{config.rs,mod.rs,worker_toml.rs,print_config.rs}`, `crates/node-daemon/src/orchestrator/mod.rs`.
+  - Tests: Red `0/5` (compile-gated) -> Green `8/0` (`459/0` total in `node-daemon --lib`, `19/0` in `gateway_sdk_contracts`); `fmt --check`, `clippy -p node-daemon --all-targets -- -D warnings`, and tests all pass.
+  - Coverage (`cargo llvm-cov`): `http_api/a2a_webhook.rs` 95.28% line (91.30% region, 87.50% fn); `http_api/a2a_types.rs` 96.86% line; `http_api/a2a_card.rs` 96.69% line.
+  - Deviations / Next (`R-08`): Exposed `pub mod a2a_webhook` under `http_api` so `R-08` integration tests can reuse `WebhookGuard`/`JtiReplayCache`/`DnsResolver`/`Clock`; `SendMessage` validates `configuration.pushNotificationConfig` up-front and hard-blocks when `--a2a-webhooks` is false or `--air-gapped` is true. Next unblocked task: `R-08`.
 

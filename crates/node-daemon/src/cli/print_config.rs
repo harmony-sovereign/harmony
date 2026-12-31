@@ -293,6 +293,7 @@ pub fn format_effective_config(config: &Config) -> String {
         config.a2a_grpc_url.as_deref().unwrap_or("(none)")
     );
     let _ = writeln!(out, "  a2a_compat_v03:        {}", config.a2a_compat_v03);
+    let _ = writeln!(out, "  a2a_webhooks:          {}", config.a2a_webhooks);
 
     out
 }

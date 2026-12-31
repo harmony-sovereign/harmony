@@ -142,6 +142,38 @@ pub struct A2aV1Task {
     pub tenant: Option<String>,
 }
 
+/// Push notification webhook configuration attached to an A2A v1.0 `SendMessage` request.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushNotificationConfig {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+/// Extract `configuration.pushNotificationConfig` from a `SendMessage` request if present.
+pub fn extract_push_notification_config(
+    configuration: Option<&Value>,
+) -> Result<Option<PushNotificationConfig>, A2aProtocolError> {
+    let Some(cfg) = configuration else {
+        return Ok(None);
+    };
+    let Some(raw_push) = cfg
+        .get("pushNotificationConfig")
+        .or_else(|| cfg.get("pushNotification"))
+    else {
+        return Ok(None);
+    };
+    if raw_push.is_null() {
+        return Ok(None);
+    }
+    serde_json::from_value::<PushNotificationConfig>(raw_push.clone())
+        .map(Some)
+        .map_err(|e| A2aProtocolError::InvalidRequest {
+            message: format!("invalid pushNotificationConfig: {e}"),
+        })
+}
+
 /// Request payload for `SendMessage` / `SendStreamingMessage`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -150,7 +182,6 @@ pub struct SendMessageRequest {
     #[serde(default)]
     pub tenant: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
     pub configuration: Option<Value>,
     #[serde(default)]
     #[allow(dead_code)]

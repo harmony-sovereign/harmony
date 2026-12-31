@@ -1314,6 +1314,7 @@ impl Orchestrator {
         .with_require_auth_agent_card(self.config.require_auth_agent_card)
         .with_a2a_grpc_url(self.config.a2a_grpc_url.clone())
         .with_a2a_compat_v03(self.config.a2a_compat_v03)
+        .with_a2a_webhooks(self.config.a2a_webhooks)
         .with_inference_receipts(
             self.config.inference_receipts,
             self.config.eu_ai_act_provenance,

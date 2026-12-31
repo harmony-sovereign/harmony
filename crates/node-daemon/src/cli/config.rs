@@ -175,6 +175,8 @@ pub struct Config {
     pub a2a_grpc_url: Option<String>,
     /// Allow absent or `0.3` `A2A-Version` on A2A v1.0 routes.
     pub a2a_compat_v03: bool,
+    /// Enable opt-in outbound A2A push-notification webhooks (hard-blocked when `air_gapped`).
+    pub a2a_webhooks: bool,
     /// Opt-in cryptographic `InferenceReceipt` (`H-03`) attachment on HTTP endpoints.
     pub inference_receipts: bool,
     /// Opt-in EU AI Act Article 50 provenance metadata inside `InferenceReceipt`.
@@ -443,6 +445,7 @@ impl Default for Config {
             require_auth_agent_card: false,
             a2a_grpc_url: None,
             a2a_compat_v03: false,
+            a2a_webhooks: false,
             inference_receipts: false,
             eu_ai_act_provenance: false,
             open_dashboard: false,
@@ -1084,6 +1087,7 @@ impl From<CliArgs> for Config {
                         .filter(|v| !v.is_empty())
                 }),
             a2a_compat_v03: a.a2a_compat_v03 || env_flag_is_true("HARMONY_A2A_COMPAT_V03"),
+            a2a_webhooks: a.a2a_webhooks || env_flag_is_true("HARMONY_A2A_WEBHOOKS"),
             inference_receipts: a.inference_receipts
                 || env_flag_is_true("HARMONY_INFERENCE_RECEIPTS"),
             eu_ai_act_provenance: a.eu_ai_act_provenance

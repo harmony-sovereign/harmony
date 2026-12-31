@@ -3,8 +3,9 @@
 
 use super::a2a::{spawn_a2a_research_task, A2aTaskEntry};
 use super::a2a_types::{
-    generate_uuid_v4, negotiate_a2a_version, A2aProtocolError, A2aV1TaskState, GetTaskParams,
-    JsonRpcRequest, JsonRpcResponse, ListTasksParams, SendMessageRequest, SendMessageResponse,
+    extract_push_notification_config, generate_uuid_v4, negotiate_a2a_version, A2aProtocolError,
+    A2aV1TaskState, GetTaskParams, JsonRpcRequest, JsonRpcResponse, ListTasksParams,
+    SendMessageRequest, SendMessageResponse,
 };
 use super::auth::{authorize_and_rate_limit, resolve_caller_queue_tier};
 use super::receipts::extract_receipt_context;
@@ -165,6 +166,17 @@ async fn create_v1_task_entry(
         receipt_ctx.caller_tenant = tenant.clone();
     }
 
+    let push_cfg = extract_push_notification_config(req.configuration.as_ref())?;
+    if let Some(ref cfg) = push_cfg {
+        state
+            .webhook_guard
+            .validate_url(&cfg.url)
+            .await
+            .map_err(|e| A2aProtocolError::InvalidRequest {
+                message: e.to_string(),
+            })?;
+    }
+
     let entry = state
         .a2a_tasks
         .create_scoped(task_id.clone(), context_id, tenant, Some(req.message))
@@ -172,6 +184,9 @@ async fn create_v1_task_entry(
         .ok_or_else(|| A2aProtocolError::Conflict {
             message: format!("A2A task '{task_id}' already exists"),
         })?;
+    if let Some(cfg) = push_cfg {
+        entry.set_push_notification(cfg);
+    }
 
     let queue_tier = resolve_caller_queue_tier(state, headers);
     state.record_queue_tier(queue_tier);

@@ -6,6 +6,7 @@ mod a2a;
 mod a2a_card;
 mod a2a_types;
 mod a2a_v1;
+pub mod a2a_webhook;
 mod auth;
 mod cache;
 mod chat;
@@ -141,6 +142,9 @@ pub struct HttpApiState {
     pub(super) require_auth_agent_card: bool,
     pub(super) a2a_grpc_url: Option<String>,
     pub(super) a2a_compat_v03: bool,
+    pub(super) a2a_webhooks: bool,
+    pub(super) webhook_guard:
+        Arc<a2a_webhook::WebhookGuard<a2a_webhook::TokioDnsResolver, a2a_webhook::SystemClock>>,
     pub(super) inference_receipts: bool,
     pub(super) eu_ai_act_provenance: bool,
     pub(super) hf_revision: Option<String>,
@@ -344,6 +348,13 @@ impl HttpApiState {
             require_auth_agent_card: false,
             a2a_grpc_url: None,
             a2a_compat_v03: false,
+            a2a_webhooks: false,
+            webhook_guard: Arc::new(a2a_webhook::WebhookGuard::new(
+                false,
+                false,
+                Arc::new(a2a_webhook::TokioDnsResolver),
+                Arc::new(a2a_webhook::SystemClock),
+            )),
             inference_receipts: false,
             eu_ai_act_provenance: false,
             hf_revision: None,
@@ -358,6 +369,12 @@ impl HttpApiState {
             self.trusted_providers =
                 crate::cli::config::sanitize_air_gapped_providers(&self.trusted_providers);
         }
+        self.webhook_guard = Arc::new(a2a_webhook::WebhookGuard::new(
+            self.a2a_webhooks,
+            self.air_gapped,
+            Arc::new(a2a_webhook::TokioDnsResolver),
+            Arc::new(a2a_webhook::SystemClock),
+        ));
         self
     }
 
@@ -413,6 +430,18 @@ impl HttpApiState {
     /// Allow absent or `0.3` `A2A-Version` on A2A v1.0 routes (backward-compatibility mode).
     pub fn with_a2a_compat_v03(mut self, compat: bool) -> Self {
         self.a2a_compat_v03 = compat;
+        self
+    }
+
+    /// Enable opt-in outbound A2A push-notification webhooks (hard-blocked under `--air-gapped`).
+    pub fn with_a2a_webhooks(mut self, enabled: bool) -> Self {
+        self.a2a_webhooks = enabled;
+        self.webhook_guard = Arc::new(a2a_webhook::WebhookGuard::new(
+            self.a2a_webhooks,
+            self.air_gapped,
+            Arc::new(a2a_webhook::TokioDnsResolver),
+            Arc::new(a2a_webhook::SystemClock),
+        ));
         self
     }
 

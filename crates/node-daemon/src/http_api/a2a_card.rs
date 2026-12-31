@@ -54,7 +54,11 @@ fn build_signed_agent_card(state: &HttpApiState, headers: &HeaderMap) -> Result<
         supported_interfaces,
         capabilities: AgentCapabilities {
             streaming: Some(true),
-            push_notifications: None,
+            push_notifications: if state.webhook_guard.is_enabled() {
+                Some(true)
+            } else {
+                None
+            },
             state_transition_history: Some(true),
             extended_agent_card: None,
         },
