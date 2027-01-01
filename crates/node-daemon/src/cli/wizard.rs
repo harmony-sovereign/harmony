@@ -32,23 +32,43 @@ pub struct WizardHardwareSummary {
     pub total_ram_mb: u32,
     pub gpu_names: Vec<String>,
     pub usable_vram_mb: u32,
+    pub gpu_backend_compiled: bool,
+    pub nvidia_gpu_detected: bool,
 }
 
 impl WizardHardwareSummary {
     /// Build a wizard hardware summary from a probed [`HardwareProfile`],
-    /// reserving [`GPU_DISPLAY_RESERVE_MB`] (`350 MB`) per discrete GPU.
+    /// reserving [`GPU_DISPLAY_RESERVE_MB`] (`350 MB`) per discrete GPU when a
+    /// GPU backend (`cuda` or `metal`) is compiled into this binary.
     pub fn from_hardware_profile(hw: &HardwareProfile) -> Self {
+        Self::from_hardware_profile_with_backend(hw, cfg!(any(feature = "cuda", feature = "metal")))
+    }
+
+    /// Testable constructor accepting `gpu_backend_compiled` explicitly.
+    pub fn from_hardware_profile_with_backend(
+        hw: &HardwareProfile,
+        gpu_backend_compiled: bool,
+    ) -> Self {
         let mut usable_vram_mb = 0u32;
         let mut gpu_names = Vec::new();
+        let mut nvidia_gpu_detected = false;
         for g in &hw.gpus {
+            if g.vendor == profiler::GpuVendor::Nvidia {
+                nvidia_gpu_detected = true;
+            }
             if g.unified_memory {
                 gpu_names.push(format!("{} (unified memory)", g.name));
-            } else {
+            } else if gpu_backend_compiled {
                 let usable = g.vram_free_mb.saturating_sub(GPU_DISPLAY_RESERVE_MB);
                 usable_vram_mb = usable_vram_mb.saturating_add(usable);
                 gpu_names.push(format!(
                     "{} ({} MB usable / {} MB total)",
                     g.name, usable, g.vram_total_mb
+                ));
+            } else {
+                gpu_names.push(format!(
+                    "{} ({} MB total — CPU-only build, GPU disabled)",
+                    g.name, g.vram_total_mb
                 ));
             }
         }
@@ -58,6 +78,8 @@ impl WizardHardwareSummary {
             total_ram_mb: hw.total_ram_mb,
             gpu_names,
             usable_vram_mb,
+            gpu_backend_compiled,
+            nvidia_gpu_detected,
         }
     }
 }
@@ -244,6 +266,12 @@ fn print_hardware_summary<W: Write>(writer: &mut W, hw: &WizardHardwareSummary) 
         writeln!(writer, "GPUs: none detected (CPU TurboQuant mode)")?;
     } else {
         writeln!(writer, "GPUs: {}", hw.gpu_names.join(", "))?;
+        if !hw.gpu_backend_compiled && hw.nvidia_gpu_detected {
+            writeln!(
+                writer,
+                "Hint: NVIDIA GPU detected on a CPU-only build. Download the '-cuda' release binary (or rebuild with --features cuda) to enable GPU VRAM offloading."
+            )?;
+        }
     }
     Ok(())
 }
@@ -448,19 +476,33 @@ fn prompt_resources<R: BufRead, W: Write>(
     writer: &mut W,
 ) -> Result<(WizardResourcePreset, f64, f64)> {
     let bal_ram = round_1dp(f64::from(hw.available_ram_mb) * 0.50 / 1024.0).max(0.5);
-    let bal_vram = round_1dp(f64::from(hw.usable_vram_mb) * 0.80 / 1024.0);
     let max_ram = round_1dp(f64::from(hw.available_ram_mb) * 0.75 / 1024.0).max(0.5);
-    let max_vram = round_1dp(f64::from(hw.usable_vram_mb) * 0.90 / 1024.0);
+    let (bal_vram, max_vram) = if hw.gpu_backend_compiled {
+        (
+            round_1dp(f64::from(hw.usable_vram_mb) * 0.80 / 1024.0),
+            round_1dp(f64::from(hw.usable_vram_mb) * 0.90 / 1024.0),
+        )
+    } else {
+        (0.0, 0.0)
+    };
 
     writeln!(writer, "\n[Step 3/3] Resource Allocation")?;
-    writeln!(
-        writer,
-        "  [1] Balanced ({bal_ram:.1} GB RAM, {bal_vram:.1} GB VRAM)  [default]"
-    )?;
-    writeln!(
-        writer,
-        "  [2] Maximum  ({max_ram:.1} GB RAM, {max_vram:.1} GB VRAM)"
-    )?;
+    if hw.gpu_backend_compiled {
+        writeln!(
+            writer,
+            "  [1] Balanced ({bal_ram:.1} GB RAM, {bal_vram:.1} GB VRAM)  [default]"
+        )?;
+        writeln!(
+            writer,
+            "  [2] Maximum  ({max_ram:.1} GB RAM, {max_vram:.1} GB VRAM)"
+        )?;
+    } else {
+        writeln!(
+            writer,
+            "  [1] Balanced ({bal_ram:.1} GB RAM, CPU-only)  [default]"
+        )?;
+        writeln!(writer, "  [2] Maximum  ({max_ram:.1} GB RAM, CPU-only)")?;
+    }
     writeln!(writer, "  [3] Custom GB limits")?;
 
     loop {
@@ -483,25 +525,171 @@ fn prompt_resources<R: BufRead, W: Write>(
                         _ => writeln!(writer, "Please enter a non-negative number.")?,
                     }
                 };
-                let vram = loop {
-                    let raw = prompt_line(
-                        reader,
-                        writer,
-                        &format!("VRAM to donate in GB (default: {bal_vram:.1}) > "),
-                    )?;
-                    if raw.is_empty() {
-                        break bal_vram;
+                let vram = if hw.gpu_backend_compiled {
+                    loop {
+                        let raw = prompt_line(
+                            reader,
+                            writer,
+                            &format!("VRAM to donate in GB (default: {bal_vram:.1}) > "),
+                        )?;
+                        if raw.is_empty() {
+                            break bal_vram;
+                        }
+                        match raw.parse::<f64>() {
+                            Ok(v) if v.is_finite() && v >= 0.0 => break round_1dp(v),
+                            _ => writeln!(writer, "Please enter a non-negative number.")?,
+                        }
                     }
-                    match raw.parse::<f64>() {
-                        Ok(v) if v.is_finite() && v >= 0.0 => break round_1dp(v),
-                        _ => writeln!(writer, "Please enter a non-negative number.")?,
-                    }
+                } else {
+                    0.0
                 };
                 return Ok((WizardResourcePreset::Custom, ram, vram));
             }
             _ => writeln!(writer, "Please enter 1, 2, or 3.")?,
         }
     }
+}
+
+fn prompt_optional_line<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    prompt: &str,
+) -> Result<Option<String>> {
+    write!(writer, "{prompt}")?;
+    writer.flush()?;
+    let mut line = String::new();
+    let n = reader.read_line(&mut line)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    Ok(Some(line.trim().to_string()))
+}
+
+#[derive(Debug, Clone, Default)]
+struct AdvancedPerfChoices {
+    kv_quant: Option<protocol::KvQuantMode>,
+    wire_quant: Option<protocol::WireQuantMode>,
+    spillover_policy: Option<protocol::SpilloverPolicy>,
+    vram_budget_mb: Option<u32>,
+    moe_cpu_repack: Option<protocol::moe::CpuRepackMode>,
+    gpu_keepalive: Option<crate::gpu_power::GpuKeepaliveMode>,
+}
+
+fn prompt_advanced_performance<R: BufRead, W: Write>(
+    base_args: &CliArgs,
+    reader: &mut R,
+    writer: &mut W,
+) -> Result<AdvancedPerfChoices> {
+    let mut choices = AdvancedPerfChoices {
+        wire_quant: base_args.wire_quant,
+        spillover_policy: base_args.spillover_policy,
+        vram_budget_mb: base_args.vram_budget_mb,
+        moe_cpu_repack: base_args.moe_cpu_repack,
+        gpu_keepalive: base_args.gpu_keepalive,
+        ..Default::default()
+    };
+
+    let Some(ans) = prompt_optional_line(
+        reader,
+        writer,
+        "\nCustomize advanced performance settings? [y/N] > ",
+    )?
+    else {
+        return Ok(choices);
+    };
+    if !matches!(ans.to_ascii_lowercase().as_str(), "y" | "yes") {
+        return Ok(choices);
+    }
+
+    writeln!(
+        writer,
+        "\n[Advanced Performance Settings] (press Enter to keep default)"
+    )?;
+    choices.kv_quant = loop {
+        let raw = prompt_line(
+            reader,
+            writer,
+            "  kv_quant [auto/turboquant/int8/fp16/off] (default: auto) > ",
+        )?;
+        if raw.is_empty() {
+            break None;
+        }
+        match raw.parse::<protocol::KvQuantMode>() {
+            Ok(v) => break Some(v),
+            Err(err) => writeln!(writer, "  Invalid kv_quant: {err}")?,
+        }
+    };
+    choices.wire_quant = loop {
+        let raw = prompt_line(
+            reader,
+            writer,
+            "  wire_quant [fp16/aswt-int8/auto] (default: fp16) > ",
+        )?;
+        if raw.is_empty() {
+            break choices.wire_quant;
+        }
+        match raw.parse::<protocol::WireQuantMode>() {
+            Ok(v) => break Some(v),
+            Err(err) => writeln!(writer, "  Invalid wire_quant: {err}")?,
+        }
+    };
+    choices.spillover_policy = loop {
+        let raw = prompt_line(
+            reader,
+            writer,
+            "  spillover_policy [gpu-preferred/gpu-only/allow-cpu-hot-path] (default: gpu-preferred) > ",
+        )?;
+        if raw.is_empty() {
+            break choices.spillover_policy;
+        }
+        match raw.parse::<protocol::SpilloverPolicy>() {
+            Ok(v) => break Some(v),
+            Err(err) => writeln!(writer, "  Invalid spillover_policy: {err}")?,
+        }
+    };
+    choices.vram_budget_mb = loop {
+        let raw = prompt_line(
+            reader,
+            writer,
+            "  vram_budget_mb (positive MiB, default: auto) > ",
+        )?;
+        if raw.is_empty() {
+            break choices.vram_budget_mb;
+        }
+        match raw.parse::<u32>() {
+            Ok(v) if v >= 1 => break Some(v),
+            _ => writeln!(writer, "  Please enter a positive integer >= 1.")?,
+        }
+    };
+    choices.moe_cpu_repack = loop {
+        let raw = prompt_line(
+            reader,
+            writer,
+            "  moe_cpu_repack [auto/force/off] (default: auto) > ",
+        )?;
+        if raw.is_empty() {
+            break choices.moe_cpu_repack;
+        }
+        match super::moe_args::parse_moe_cpu_repack(&raw) {
+            Ok(v) => break Some(v),
+            Err(err) => writeln!(writer, "  Invalid moe_cpu_repack: {err}")?,
+        }
+    };
+    choices.gpu_keepalive = loop {
+        let raw = prompt_line(
+            reader,
+            writer,
+            "  gpu_keepalive [off/auto/on] (default: off) > ",
+        )?;
+        if raw.is_empty() {
+            break choices.gpu_keepalive;
+        }
+        match raw.parse::<crate::gpu_power::GpuKeepaliveMode>() {
+            Ok(v) => break Some(v),
+            Err(err) => writeln!(writer, "  Invalid gpu_keepalive: {err}")?,
+        }
+    };
+    Ok(choices)
 }
 
 /// Run the interactive saved-config / 4-step wizard flow over generic `BufRead` + `Write` streams.
@@ -549,6 +737,10 @@ pub fn run_wizard_with_opts<R: BufRead, W: Write>(
                             spillover_policy: base_args
                                 .spillover_policy
                                 .or(existing.spillover_policy),
+                            kv_quant: None,
+                            vram_budget_mb: None,
+                            moe_cpu_repack: None,
+                            gpu_keepalive: None,
                             updated_at_unix_ms: now_unix_ms(),
                         };
                         save_swarm_config(&isolated_dir, &secondary_saved)?;
@@ -602,6 +794,7 @@ pub fn run_wizard_with_opts<R: BufRead, W: Write>(
     let (model_source, layers) = prompt_model_and_layers(reader, writer)?;
     let (resource_preset, contribute_ram_gb, contribute_vram_gb) =
         prompt_resources(&opts.hardware, reader, writer)?;
+    let adv = prompt_advanced_performance(base_args, reader, writer)?;
 
     let port = probe_available_udp_port(IpAddr::V4(Ipv4Addr::UNSPECIFIED), opts.base_port, 32)?;
     let (identity_file, peer_id) = resolve_identity_for_port(&opts.data_dir, port)?;
@@ -621,9 +814,13 @@ pub fn run_wizard_with_opts<R: BufRead, W: Write>(
         contribute_ram_gb,
         contribute_vram_gb,
         air_gapped: base_args.effective_air_gapped(),
-        wire_quant: base_args.wire_quant,
+        wire_quant: adv.wire_quant,
         mtu_upper_bound: base_args.mtu_upper_bound,
-        spillover_policy: base_args.spillover_policy,
+        spillover_policy: adv.spillover_policy,
+        kv_quant: adv.kv_quant,
+        vram_budget_mb: adv.vram_budget_mb,
+        moe_cpu_repack: adv.moe_cpu_repack,
+        gpu_keepalive: adv.gpu_keepalive,
         updated_at_unix_ms: now_unix_ms(),
     };
     save_swarm_config(&opts.data_dir, &saved)?;

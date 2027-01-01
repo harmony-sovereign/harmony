@@ -316,7 +316,7 @@ pub(super) fn detect_environment_with_ledger(
         no_mmap: config.no_mmap,
         model_file_mb,
         os_reserve_mb: 2048,
-        mmap_page_cache_reserve_mb_override: None,
+        mmap_page_cache_reserve_mb_override: config.ram_page_cache_reserve_mb,
         requested_ram_mb: config
             .contribute_ram_gb
             .map(|gb| (gb * 1024.0).round().max(0.0) as u64),

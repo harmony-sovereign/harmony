@@ -840,6 +840,7 @@ async fn handler_negotiates_aswt_int8_with_v1_peer_and_falls_back_to_fp16_for_le
                 allocation_request: protocol::AllocationRequest::Auto,
                 hardware: None,
                 link_rtt_ms: None,
+                wire_quant: None,
             },
         )
         .unwrap();
@@ -868,6 +869,7 @@ async fn handler_negotiates_aswt_int8_with_v1_peer_and_falls_back_to_fp16_for_le
                 allocation_request: protocol::AllocationRequest::Auto,
                 hardware: None,
                 link_rtt_ms: None,
+                wire_quant: None,
             },
         )
         .unwrap();
@@ -895,6 +897,7 @@ async fn handler_negotiates_aswt_int8_with_v1_peer_and_falls_back_to_fp16_for_le
                 allocation_request: protocol::AllocationRequest::Auto,
                 hardware: None,
                 link_rtt_ms: None,
+                wire_quant: None,
             },
         )
         .unwrap();
@@ -948,6 +951,7 @@ async fn handler_negotiates_aswt_int8_with_v1_peer_and_falls_back_to_fp16_for_le
                 allocation_request: protocol::AllocationRequest::Auto,
                 hardware: None,
                 link_rtt_ms: None,
+                wire_quant: None,
             },
         )
         .unwrap();
@@ -972,6 +976,7 @@ async fn handler_negotiates_aswt_int8_with_v1_peer_and_falls_back_to_fp16_for_le
                 allocation_request: protocol::AllocationRequest::Auto,
                 hardware: None,
                 link_rtt_ms: None,
+                wire_quant: None,
             },
         )
         .unwrap();
@@ -1083,6 +1088,7 @@ async fn chained_two_stage_forward_reports_both_stages_compute_micros_network_mi
                 allocation_request: protocol::AllocationRequest::Auto,
                 hardware: None,
                 link_rtt_ms: None,
+                wire_quant: None,
             },
         )
         .unwrap();
@@ -1232,6 +1238,7 @@ async fn forward_respects_negotiated_target_wire_dtype_when_wire_dtype_is_none_a
                 allocation_request: protocol::AllocationRequest::Auto,
                 hardware: None,
                 link_rtt_ms: None,
+                wire_quant: None,
             },
         )
         .unwrap();

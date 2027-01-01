@@ -152,6 +152,7 @@ async fn kv_compass_optimize_target_prefers_cached_stage_zero_replica() {
                 allocation_request: protocol::AllocationRequest::Auto,
                 hardware: None,
                 link_rtt_ms: None,
+                wire_quant: None,
             },
         )
         .unwrap();
@@ -174,6 +175,7 @@ async fn kv_compass_optimize_target_prefers_cached_stage_zero_replica() {
                 allocation_request: protocol::AllocationRequest::Auto,
                 hardware: None,
                 link_rtt_ms: None,
+                wire_quant: None,
             },
         )
         .unwrap();
@@ -617,6 +619,7 @@ async fn prefill_failure_with_zero_committed_tokens_allocates_fresh_session_with
                 allocation_request: protocol::AllocationRequest::Auto,
                 hardware: None,
                 link_rtt_ms: None,
+                wire_quant: None,
             },
         )
         .unwrap();
@@ -768,6 +771,7 @@ async fn generation_report_separates_per_stage_compute_ms_from_network_rtt_ms_an
                 allocation_request: protocol::AllocationRequest::Auto,
                 hardware: None,
                 link_rtt_ms: None,
+                wire_quant: None,
             },
         )
         .unwrap();

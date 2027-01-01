@@ -499,6 +499,7 @@ async fn prefix_session_cache_reuses_exact_pinned_route_preventing_offset_mismat
                     allocation_request: protocol::AllocationRequest::Auto,
                     hardware: None,
                     link_rtt_ms: None,
+                    wire_quant: None,
                 },
             )
             .unwrap();
@@ -572,6 +573,7 @@ async fn models_and_chat_completions_merge_peer_advertised_models() {
                 allocation_request: protocol::AllocationRequest::Auto,
                 hardware: None,
                 link_rtt_ms: None,
+                wire_quant: None,
             },
         )
         .unwrap();
@@ -1243,6 +1245,7 @@ async fn test_swarm_status_exposes_stage_forward_steps_rag_silos_and_governance_
         allocation_request: protocol::AllocationRequest::Auto,
         hardware: None,
         link_rtt_ms: None,
+        wire_quant: None,
     };
     net.registry().register("w0", reg0).unwrap();
     net.registry().record_stage_forward("w0", 7);
@@ -2011,6 +2014,7 @@ async fn test_status_marks_is_local_and_throughput_smooths_across_concurrent_pol
                 allocation_request: protocol::AllocationRequest::Auto,
                 hardware: None,
                 link_rtt_ms: None,
+                wire_quant: None,
             },
         )
         .unwrap();
@@ -2840,6 +2844,7 @@ async fn test_swarm_status_exposes_planner_rss_standby_and_hop_wire_dtypes() {
                     ..Default::default()
                 }),
                 link_rtt_ms: Some(4.0),
+                wire_quant: None,
             },
         )
         .unwrap();

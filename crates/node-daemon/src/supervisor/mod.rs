@@ -37,15 +37,52 @@ use tracing::{info, warn};
 /// Returns `Ok(true)` if supervision ran and completed, or `Ok(false)` to fall
 /// through to normal single-process `Orchestrator::start`.
 pub async fn maybe_run_multi_gpu_supervisor(config: &Config) -> Result<bool> {
+    const GPU_BACKEND_COMPILED: bool = cfg!(any(feature = "cuda", feature = "metal"));
+    maybe_run_multi_gpu_supervisor_with_backend(config, GPU_BACKEND_COMPILED).await
+}
+
+/// Testable helper deciding whether a CPU-only build should skip multi-GPU spawning
+/// and emit a `-cuda` binary hint when NVIDIA GPUs are present.
+pub(crate) fn gate_cpu_only_multi_gpu(
+    discovered: &[gpu_discovery::DiscoveredGpu],
+    gpu_backend_compiled: bool,
+) -> bool {
+    if gpu_backend_compiled {
+        return true;
+    }
+    if !discovered.is_empty() {
+        warn!(
+            gpu_count = discovered.len(),
+            "NVIDIA GPU(s) detected, but this binary was compiled without CUDA/Metal support; skipping multi-GPU fan-out to avoid duplicate CPU workers. Download the '-cuda' release binary (or rebuild with --features cuda) to enable GPU acceleration."
+        );
+        eprintln!(
+            "Note: {} NVIDIA GPU(s) detected on a CPU-only build; skipping multi-GPU fan-out. Use the '-cuda' release binary to enable GPU acceleration.",
+            discovered.len()
+        );
+    }
+    false
+}
+
+/// Testable entry point for multi-GPU supervision accepting `gpu_backend_compiled`.
+pub async fn maybe_run_multi_gpu_supervisor_with_backend(
+    config: &Config,
+    gpu_backend_compiled: bool,
+) -> Result<bool> {
     if config.supervisor_child
         || config.no_multi_gpu
-        || config.mode != crate::cli::NodeMode::SwarmNode
+        || !matches!(
+            config.mode,
+            crate::cli::NodeMode::SwarmNode | crate::cli::NodeMode::Hybrid
+        )
     {
         return Ok(false);
     }
 
     let discovered = NvidiaSmiDiscoveryProvider.discover_nvidia_gpus().await;
     if discovered.is_empty() {
+        return Ok(false);
+    }
+    if !gate_cpu_only_multi_gpu(&discovered, gpu_backend_compiled) {
         return Ok(false);
     }
 
@@ -110,10 +147,30 @@ pub async fn maybe_run_multi_gpu_supervisor(config: &Config) -> Result<bool> {
         assignments.len()
     );
     let mut specs = Vec::with_capacity(assignments.len());
+    let mut gpu0_bootstrap: Option<String> = None;
     for (idx, (assignment, listen_addr)) in assignments.iter().zip(listen_addrs).enumerate() {
-        let spec =
+        let mut spec =
             build_child_command_spec(config, assignment, listen_addr, &base_data_dir, idx > 0);
         let peer_id = control_plane::load_or_create_identity_dir(&spec.data_dir)?;
+        if idx == 0
+            && config.mode == crate::cli::NodeMode::Hybrid
+            && config.bootstrap_peers.is_empty()
+        {
+            let dial_ip = if listen_addr.ip().is_unspecified() {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            } else {
+                listen_addr.ip()
+            };
+            gpu0_bootstrap = Some(format!("{peer_id}@{dial_ip}:{}", listen_addr.port()));
+        } else if idx > 0 {
+            if let Some(ref boot) = gpu0_bootstrap {
+                // Insert --bootstrap-peers before the trailing subcommand (`contribute`).
+                let insert_pos = spec.args.len().saturating_sub(1);
+                spec.args.insert(insert_pos, boot.clone());
+                spec.args
+                    .insert(insert_pos, "--bootstrap-peers".to_string());
+            }
+        }
         println!(
             "  gpu-{} ({}, sm_{}): sha256:{} -> {}",
             assignment.gpu.pci_ordinal,

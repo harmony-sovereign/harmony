@@ -121,6 +121,8 @@ pub struct NetworkConfig {
     pub advertise_addr: Option<SocketAddr>,
     /// Bounded dial timeout for direct Stage `i -> i+1` hops.
     pub hop_dial_timeout: Duration,
+    /// Cluster wire quantization policy enforced on join (`None` = unspecified/legacy).
+    pub wire_quant: Option<protocol::WireQuantMode>,
 }
 
 impl Default for NetworkConfig {
@@ -144,6 +146,7 @@ impl Default for NetworkConfig {
             dns_discovery_interval: Duration::from_secs(5),
             advertise_addr: None,
             hop_dial_timeout: DEFAULT_HOP_DIAL_TIMEOUT,
+            wire_quant: None,
         }
     }
 }
@@ -640,6 +643,7 @@ impl ControlPlaneNetwork {
             allocation_request: protocol::AllocationRequest::Auto,
             hardware: None,
             link_rtt_ms: None,
+            wire_quant: self.cfg.wire_quant,
         };
         let request_nonce = pre_reg.admission.as_ref().map_or(0, |a| a.nonce);
         match self
@@ -653,6 +657,17 @@ impl ControlPlaneNetwork {
                 {
                     self.transport.disconnect(peer);
                     return Err(DiscoveryError::Rejected(reason));
+                }
+                if let (Some(local), Some(remote)) = (self.cfg.wire_quant, ack.wire_quant) {
+                    if local != remote {
+                        self.transport.disconnect(peer);
+                        return Err(DiscoveryError::Rejected(format!(
+                            "wire_quant policy mismatch: cluster uses '{}', but this node requested '{}'. Restart with `--wire-quant {}`.",
+                            remote.canonical_wire_label(),
+                            local.canonical_wire_label(),
+                            remote.canonical_wire_label(),
+                        )));
+                    }
                 }
                 self.mark_peer_admitted(peer);
                 Ok(())
@@ -774,6 +789,7 @@ impl ControlPlaneNetwork {
             allocation_request: protocol::AllocationRequest::Auto,
             hardware: None,
             link_rtt_ms: None,
+            wire_quant: self.cfg.wire_quant,
         })
     }
 
@@ -821,6 +837,18 @@ impl ControlPlaneNetwork {
                     self.revoke_peer_admission(peer);
                     self.transport.disconnect(peer);
                     return Err(DiscoveryError::Rejected(reason));
+                }
+                if let (Some(local), Some(remote)) = (self.cfg.wire_quant, ack.wire_quant) {
+                    if local != remote {
+                        self.revoke_peer_admission(peer);
+                        self.transport.disconnect(peer);
+                        return Err(DiscoveryError::Rejected(format!(
+                            "wire_quant policy mismatch: cluster uses '{}', but this node requested '{}'. Restart with `--wire-quant {}`.",
+                            remote.canonical_wire_label(),
+                            local.canonical_wire_label(),
+                            remote.canonical_wire_label(),
+                        )));
+                    }
                 }
                 self.mark_peer_admitted(peer);
                 lock(&self.mesh).insert(peer.to_string());
@@ -923,6 +951,7 @@ impl ControlPlaneNetwork {
                     allocation_request: protocol::AllocationRequest::Auto,
                     hardware: None,
                     link_rtt_ms: None,
+                    wire_quant: None,
                 };
                 if let Err(reason) = self.registry.register(peer, registration) {
                     warn!(peer = %short(peer), %reason, "ignoring invalid peer record");

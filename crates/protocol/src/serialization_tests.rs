@@ -104,12 +104,14 @@ fn all_messages() -> Vec<Message> {
                 ..Default::default()
             }),
             link_rtt_ms: Some(0.5),
+            wire_quant: Some(crate::WireQuantMode::Int8),
         }),
         Message::RegisterAck(RegisterAck {
             accepted: true,
             reason: String::new(),
             self_record: Some(record()),
             peers: vec![record()],
+            wire_quant: Some(crate::WireQuantMode::Fp16),
         }),
         Message::PeerDirectorySync(PeerDirectorySync {
             peers: vec![record(), record()],
@@ -196,6 +198,7 @@ fn all_messages() -> Vec<Message> {
             layer_overlaps: Vec::new(),
             overlapping_layer_count: 0,
             objective: crate::AllocationObjective::Latency,
+            wire_quant: Some(crate::WireQuantMode::Int8),
         }),
         Message::Ping(Ping { nonce: 9 }),
         Message::Pong(Pong { nonce: 9 }),
@@ -512,6 +515,7 @@ fn rejects_truncated_and_trailing_bytes() {
         reason: String::new(),
         self_record: Some(record()),
         peers: vec![record()],
+        wire_quant: None,
     }))
     .unwrap();
     assert!(decode_frame(&frame[..frame.len() - 1]).is_err());
@@ -1723,4 +1727,90 @@ fn legacy_bincode_fallback_decodes_peer_register_and_heartbeat() {
         }
         other => panic!("expected PeerHeartbeat, got {other:?}"),
     }
+}
+
+#[test]
+fn decodes_legacy_register_ack_and_cluster_assignment_without_wire_quant() {
+    use bincode::Options;
+    let codec = || {
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .with_little_endian()
+            .reject_trailing_bytes()
+    };
+
+    #[derive(Serialize)]
+    struct LegacyRegisterAck {
+        accepted: bool,
+        reason: String,
+        self_record: Option<PeerRecord>,
+        peers: Vec<PeerRecord>,
+    }
+
+    let ack_legacy = LegacyRegisterAck {
+        accepted: true,
+        reason: "ok".into(),
+        self_record: Some(record()),
+        peers: vec![record()],
+    };
+    let mut ack_body = vec![WIRE_VERSION, MessageType::RegisterAck as u8];
+    ack_body.extend_from_slice(&codec().serialize(&ack_legacy).unwrap());
+    match decode_frame_body(&ack_body).unwrap() {
+        Message::RegisterAck(ack) => {
+            assert!(ack.accepted);
+            assert_eq!(ack.reason, "ok");
+            assert_eq!(ack.wire_quant, None);
+        }
+        other => panic!("expected RegisterAck, got {other:?}"),
+    }
+
+    #[derive(Serialize)]
+    struct LegacyClusterAssignmentResponseV2 {
+        gateway_boot_id: String,
+        plan_epoch: u64,
+        planner_state: crate::PlannerState,
+        total_layers: u16,
+        model_hash: String,
+        assignment: Option<crate::PeerLayerAssignment>,
+        reason: String,
+        retry_after_ms: u64,
+        layer_overlaps: Vec<crate::LayerOverlap>,
+        overlapping_layer_count: u16,
+        objective: crate::AllocationObjective,
+    }
+    let resp_v2 = LegacyClusterAssignmentResponseV2 {
+        gateway_boot_id: "boot-v2".into(),
+        plan_epoch: 3,
+        planner_state: crate::PlannerState::Converged,
+        total_layers: 28,
+        model_hash: "qwen@abc".into(),
+        assignment: None,
+        reason: "converged".into(),
+        retry_after_ms: 0,
+        layer_overlaps: Vec::new(),
+        overlapping_layer_count: 0,
+        objective: crate::AllocationObjective::Latency,
+    };
+    let mut resp_body = vec![WIRE_VERSION, MessageType::ClusterAssignmentResponse as u8];
+    resp_body.extend_from_slice(&codec().serialize(&resp_v2).unwrap());
+    match decode_frame_body(&resp_body).unwrap() {
+        Message::ClusterAssignmentResponse(resp) => {
+            assert_eq!(resp.gateway_boot_id, "boot-v2");
+            assert_eq!(resp.plan_epoch, 3);
+            assert_eq!(resp.wire_quant, None);
+        }
+        other => panic!("expected ClusterAssignmentResponse, got {other:?}"),
+    }
+
+    // Round-trip new RegisterAck and PeerRegister with wire_quant = Some(Int8).
+    let ack_new = Message::RegisterAck(RegisterAck {
+        accepted: true,
+        reason: "ok".into(),
+        self_record: None,
+        peers: vec![],
+        wire_quant: Some(crate::WireQuantMode::Int8),
+    });
+    let encoded = encode_frame(&ack_new).unwrap();
+    let decoded = decode_frame(&encoded).unwrap();
+    assert_eq!(decoded, ack_new);
 }

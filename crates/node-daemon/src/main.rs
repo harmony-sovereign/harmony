@@ -17,9 +17,7 @@ use node_daemon::cli::swarm_config::{
 use node_daemon::cli::warn_if_cli_secret_args;
 use node_daemon::cli::wizard::{detect_wizard_hardware, run_wizard_with_opts, WizardRunOpts};
 use node_daemon::cli::{CliArgs, CliCommand, Config, NodeMode};
-use node_daemon::onboarding::{
-    apply_saved_profile_to_config, run_scan_command, run_setup_wizard, ScanCommandOpts,
-};
+use node_daemon::onboarding::{run_scan_command, run_setup_wizard, ScanCommandOpts};
 use node_daemon::orchestrator::read_api_key_file_sync;
 use node_daemon::orchestrator::scanner::{
     load_api_token_from_profile, load_cluster_secret_from_profile, load_credentials_revealed,
@@ -321,15 +319,24 @@ async fn main() -> Result<()> {
                 {
                     std::env::set_var("RAYON_NUM_THREADS", profile.rayon_num_threads.to_string());
                 }
-                let mut cfg = Config::from(cli_args);
-                apply_saved_profile_to_config(&mut cfg, &profile);
-                cfg
+                let saved_swarm = node_daemon::cli::swarm_config::load_swarm_config(&data_dir)?;
+                Config::resolve_unified(cli_args, saved_swarm.as_ref(), Some(&profile))?
             }
             Some(CliCommand::Invite { ttl, host, port }) => {
                 run_invite_command(&cli_args, &data_dir, ttl, host.as_deref(), *port)?;
                 return Ok(());
             }
-            _ => Config::from_cli_with_worker_toml(cli_args)?,
+            _ => {
+                let saved_swarm = node_daemon::cli::swarm_config::load_swarm_config(&data_dir)?;
+                let legacy_profile = if saved_swarm.is_none() {
+                    node_daemon::orchestrator::scanner::load_node_profile(&data_dir)
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                Config::resolve_unified(cli_args, saved_swarm.as_ref(), legacy_profile.as_ref())?
+            }
         };
         let open = cfg.open_dashboard;
         (cfg, None, open)

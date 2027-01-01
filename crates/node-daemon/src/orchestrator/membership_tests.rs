@@ -49,6 +49,7 @@ fn test_auto_layers_absorbs_small_tail_for_full_28_layer_coverage_when_budget_fi
             allocation_request: protocol::AllocationRequest::Auto,
             hardware: None,
             link_rtt_ms: None,
+            wire_quant: None,
         },
     )
     .unwrap();
@@ -110,6 +111,7 @@ fn test_auto_layers_does_not_extend_tail_when_memory_budget_exceeded() {
             allocation_request: protocol::AllocationRequest::Auto,
             hardware: None,
             link_rtt_ms: None,
+            wire_quant: None,
         },
     )
     .unwrap();
@@ -608,6 +610,7 @@ fn evaluate_manual_assignment_response_fails_closed_on_conflict_and_respects_sta
         layer_overlaps: overlaps,
         overlapping_layer_count: overlap_count,
         objective: AllocationObjective::Latency,
+        wire_quant: None,
     };
 
     // 1. Conflict with 28 overlapping layers fails closed when allow_layer_overlap = false.
@@ -732,6 +735,7 @@ fn auto_poll_response_handles_resize_standby_and_promotion_across_epochs() {
             layer_overlaps: Vec::new(),
             overlapping_layer_count: 0,
             objective: AllocationObjective::Latency,
+            wire_quant: None,
         }
     };
 
@@ -822,4 +826,40 @@ fn auto_poll_response_handles_resize_standby_and_promotion_across_epochs() {
         update5,
         Some(AutoPlanUpdate::Assign(LayerRange { start: 28, end: 48 }))
     );
+}
+
+#[test]
+fn compute_join_model_hash_includes_hf_revision_and_local_weight_manifest_digest() {
+    let mut hf_cfg = crate::cli::Config {
+        hf_model: Some("Qwen/Qwen2.5-1.5B-Instruct".into()),
+        hf_revision: Some("0123456789abcdef0123456789abcdef01234567".into()),
+        ..Default::default()
+    };
+    let pinned = super::compute_join_model_hash(&hf_cfg).unwrap();
+    assert_eq!(
+        pinned,
+        "Qwen/Qwen2.5-1.5B-Instruct@0123456789abcdef0123456789abcdef01234567"
+    );
+
+    hf_cfg.hf_revision = Some("fedcba9876543210fedcba9876543210fedcba98".into());
+    let other_rev = super::compute_join_model_hash(&hf_cfg).unwrap();
+    assert_ne!(pinned, other_rev);
+
+    let dir = std::env::temp_dir().join(format!("harmony_hash_test_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("config.json"), r#"{"num_hidden_layers":28}"#).unwrap();
+    std::fs::write(dir.join("model.safetensors"), b"weights-v1").unwrap();
+
+    let local_cfg = crate::cli::Config {
+        candle_model: Some(dir.clone()),
+        ..Default::default()
+    };
+    let h1 = super::compute_join_model_hash(&local_cfg).unwrap();
+    assert!(h1.starts_with("local:"));
+
+    std::fs::write(dir.join("model.safetensors"), b"weights-v2-longer").unwrap();
+    let h2 = super::compute_join_model_hash(&local_cfg).unwrap();
+    assert_ne!(h1, h2);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

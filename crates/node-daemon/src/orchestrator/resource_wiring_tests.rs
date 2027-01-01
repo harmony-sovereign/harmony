@@ -539,3 +539,103 @@ fn worker_hardware_telemetry_json_deserializes_legacy_peer_without_new_fields() 
     assert_eq!(decoded.calibrated_mem_bw_gbps, None);
     assert_eq!(decoded.p_state_tag, None);
 }
+
+#[test]
+fn ram_page_cache_reserve_mb_flows_from_cli_env_and_toml_to_resource_ledger() {
+    use clap::Parser;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = ENV_LOCK.lock().unwrap();
+
+    with_info_subscriber(|| {
+        let dir = temp_ledger_path("page-cache-override")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let toml_path = dir.join("worker.toml");
+        std::fs::write(&toml_path, "ram_page_cache_reserve_mb = 512\n").unwrap();
+
+        let probe = FakeMemoryProbe {
+            total_mb: 32_768,
+            available_mb: 16_384,
+        };
+        let profile = t2_gpu_profile(0, 0);
+
+        // 1. worker.toml value (512 MiB) reaches ResourceLedger unchanged:
+        //    avail_capped = 16384 - 512/2 = 16128 -> pledged = 16128 / 2 = 8064 MiB.
+        std::env::remove_var("HARMONY_RAM_PAGE_CACHE_RESERVE_MB");
+        let args_toml = crate::cli::CliArgs::try_parse_from([
+            "harmony",
+            "--config",
+            toml_path.to_str().unwrap(),
+            "contribute",
+        ])
+        .unwrap();
+        let cfg_toml = Config::from_cli_with_worker_toml(args_toml).unwrap();
+        assert_eq!(cfg_toml.ram_page_cache_reserve_mb, Some(512));
+        let ledger_toml = Arc::new(ResourceLedger::new(
+            ResourceLedgerConfig {
+                ledger_path: dir.join("ledger-toml.json"),
+                default_os_reserve_mb: 2048,
+            },
+            Box::new(FakePidLiveness { pid: 8101 }),
+        ));
+        let (pledge_toml, lease_toml) =
+            detect_environment_with_ledger(&profile, &cfg_toml, false, &probe, &ledger_toml, 4096);
+        assert_eq!(pledge_toml.ram_mb, 8_064);
+        drop(lease_toml);
+
+        // 2. Env overrides worker.toml (1024 MiB):
+        //    avail_capped = 16384 - 1024/2 = 15872 -> pledged = 15872 / 2 = 7936 MiB.
+        std::env::set_var("HARMONY_RAM_PAGE_CACHE_RESERVE_MB", "1024");
+        let args_env = crate::cli::CliArgs::try_parse_from([
+            "harmony",
+            "--config",
+            toml_path.to_str().unwrap(),
+            "contribute",
+        ])
+        .unwrap();
+        let cfg_env = Config::from_cli_with_worker_toml(args_env).unwrap();
+        assert_eq!(cfg_env.ram_page_cache_reserve_mb, Some(1024));
+        let ledger_env = Arc::new(ResourceLedger::new(
+            ResourceLedgerConfig {
+                ledger_path: dir.join("ledger-env.json"),
+                default_os_reserve_mb: 2048,
+            },
+            Box::new(FakePidLiveness { pid: 8102 }),
+        ));
+        let (pledge_env, lease_env) =
+            detect_environment_with_ledger(&profile, &cfg_env, false, &probe, &ledger_env, 4096);
+        assert_eq!(pledge_env.ram_mb, 7_936);
+        drop(lease_env);
+
+        // 3. CLI overrides env and worker.toml (2048 MiB):
+        //    avail_capped = 16384 - 2048/2 = 15360 -> pledged = 15360 / 2 = 7680 MiB.
+        let args_cli = crate::cli::CliArgs::try_parse_from([
+            "harmony",
+            "--config",
+            toml_path.to_str().unwrap(),
+            "--ram-page-cache-reserve-mb",
+            "2048",
+            "contribute",
+        ])
+        .unwrap();
+        let cfg_cli = Config::from_cli_with_worker_toml(args_cli).unwrap();
+        std::env::remove_var("HARMONY_RAM_PAGE_CACHE_RESERVE_MB");
+        assert_eq!(cfg_cli.ram_page_cache_reserve_mb, Some(2048));
+        let ledger_cli = Arc::new(ResourceLedger::new(
+            ResourceLedgerConfig {
+                ledger_path: dir.join("ledger-cli.json"),
+                default_os_reserve_mb: 2048,
+            },
+            Box::new(FakePidLiveness { pid: 8103 }),
+        ));
+        let (pledge_cli, lease_cli) =
+            detect_environment_with_ledger(&profile, &cfg_cli, false, &probe, &ledger_cli, 4096);
+        assert_eq!(pledge_cli.ram_mb, 7_680);
+        drop(lease_cli);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}

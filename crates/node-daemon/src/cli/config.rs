@@ -1264,10 +1264,173 @@ impl From<CliArgs> for Config {
     }
 }
 
+fn apply_saved_swarm_config(
+    cfg: &mut Config,
+    args: &CliArgs,
+    saved: &super::swarm_config::SavedSwarmConfig,
+    toml_table: Option<&toml::map::Map<String, toml::Value>>,
+) -> anyhow::Result<()> {
+    use super::swarm_config::{ModelSourceConfig, SwarmRole};
+    let worker_has = |key: &str| toml_table.is_some_and(|table| table.contains_key(key));
+    let env_set = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    };
+
+    if args.command.is_none() {
+        match saved.role {
+            SwarmRole::GatewayWorker => {
+                cfg.mode = super::NodeMode::Hybrid;
+                if !worker_has("serve_http") && !env_set("HARMONY_SERVE_HTTP") {
+                    cfg.serve_http = true;
+                }
+                if !worker_has("http_listen_addr") && !env_set("HARMONY_HTTP_LISTEN_ADDR") {
+                    cfg.http_listen_addr = saved.http_listen_addr.clone();
+                }
+            }
+            SwarmRole::WorkerOnly => {
+                cfg.mode = super::NodeMode::SwarmNode;
+                if !worker_has("serve_http") && !env_set("HARMONY_SERVE_HTTP") {
+                    cfg.serve_http = false;
+                }
+            }
+            SwarmRole::GatewayOnly => {
+                cfg.mode = super::NodeMode::Client;
+                if !worker_has("serve_http") && !env_set("HARMONY_SERVE_HTTP") {
+                    cfg.serve_http = true;
+                }
+                if !worker_has("http_listen_addr") && !env_set("HARMONY_HTTP_LISTEN_ADDR") {
+                    cfg.http_listen_addr = saved.http_listen_addr.clone();
+                }
+            }
+        }
+    }
+    if args.listen_addr == "0.0.0.0:7777"
+        && !env_set("HARMONY_LISTEN_ADDR")
+        && !worker_has("listen_addr")
+    {
+        cfg.listen_addr = saved.listen_addr.clone();
+        if saved
+            .listen_addr
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|sock| sock.port() == 7778)
+        {
+            cfg.lan_discovery = false;
+        }
+    }
+    if cfg.identity_file.is_none() {
+        cfg.identity_file = Some(saved.identity_file.clone());
+    }
+    if cfg.cluster_secret_file.is_none() && !worker_has("cluster_secret_file") {
+        cfg.cluster_secret_file = Some(saved.cluster_secret_file.clone());
+    }
+    if cfg.bootstrap_peers.is_empty() && !worker_has("join") {
+        cfg.bootstrap_peers = saved.bootstrap_peers.clone();
+    }
+    if cfg.contribute_ram_gb.is_none() && !worker_has("contribute_ram_gb") {
+        cfg.contribute_ram_gb = Some(saved.contribute_ram_gb);
+    }
+    if cfg.contribute_vram_gb.is_none() && !worker_has("contribute_vram_gb") {
+        cfg.contribute_vram_gb = Some(saved.contribute_vram_gb);
+    }
+    if cfg.hf_model.is_none()
+        && cfg.candle_model.is_none()
+        && cfg.model_path.is_none()
+        && cfg.local_runtime_url.is_none()
+    {
+        match &saved.model_source {
+            ModelSourceConfig::Local {
+                candle_model,
+                tokenizer_path,
+            } => {
+                cfg.candle_model = Some(candle_model.clone());
+                cfg.tokenizer_path = Some(tokenizer_path.clone());
+            }
+            ModelSourceConfig::HuggingFace { repo_id } => {
+                cfg.hf_model = Some(repo_id.clone());
+            }
+        }
+    }
+    if saved.role != SwarmRole::GatewayOnly
+        && cfg.layers.is_none()
+        && !cfg.auto_assign_layers
+        && !worker_has("layers")
+    {
+        match super::parse_layer_spec(&saved.layers).map_err(anyhow::Error::msg)? {
+            super::LayerSpec::Auto => {
+                cfg.layers = None;
+                cfg.auto_assign_layers = true;
+            }
+            super::LayerSpec::Range(start, end) => {
+                cfg.layers = Some((start, end));
+                cfg.auto_assign_layers = false;
+            }
+        }
+    }
+    if saved.air_gapped && !cfg.air_gapped && !worker_has("air_gapped") {
+        cfg.air_gapped = true;
+        cfg.lan_discovery = false;
+        cfg.trusted_providers = sanitize_air_gapped_providers(&cfg.trusted_providers);
+        if !cfg.rag_private_explicit {
+            cfg.rag_private = true;
+        }
+    }
+    if cfg.serve_http && cfg.knowledge_dir.is_none() && !cfg.rag_private_explicit {
+        cfg.rag_private = true;
+    }
+    if !cfg.wire_quant_explicit
+        && !cfg.wire_dtype_explicit
+        && cfg.enable_quantization
+        && !worker_has("wire_quant")
+    {
+        if let Some(wq) = saved.wire_quant {
+            cfg.wire_quant_mode = wq;
+            cfg.wire_quant_explicit = true;
+            cfg.wire_dtype = cfg.effective_wire_dtype();
+        }
+    }
+    if args.kv_quant == protocol::KvQuantMode::Auto
+        && !env_set("HARMONY_KV_QUANT")
+        && !worker_has("kv_quant")
+    {
+        if let Some(kq) = saved.kv_quant {
+            cfg.kv_quant = kq;
+        }
+    }
+    if !cfg.spillover_policy_explicit && !worker_has("spillover_policy") {
+        if let Some(sp) = saved.spillover_policy {
+            cfg.spillover_policy = sp;
+            cfg.spillover_policy_explicit = true;
+        }
+    }
+    if args.mtu_upper_bound.is_none() && !env_set("HARMONY_MTU_UPPER_BOUND") {
+        if let Some(mtu) = saved.mtu_upper_bound {
+            if mtu != 0 && !(1200..=65527).contains(&mtu) {
+                anyhow::bail!(
+                    "saved config.toml mtu_upper_bound must be 0 or 1200..=65527, got {mtu}"
+                );
+            }
+            cfg.mtu_upper_bound = mtu;
+        }
+    }
+    Ok(())
+}
+
 impl Config {
     /// Construct [`Config`] from [`CliArgs`], loading `--config` / `HARMONY_CONFIG`
     /// (`worker.toml`) when set while preserving `CLI > env > worker.toml > defaults`.
     pub fn from_cli_with_worker_toml(args: CliArgs) -> anyhow::Result<Self> {
+        Self::resolve_unified(args, None, None)
+    }
+
+    /// Unified configuration resolver enforcing
+    /// `CLI > env > worker.toml > config.toml > node-profile.json > defaults`.
+    pub fn resolve_unified(
+        args: CliArgs,
+        saved_swarm: Option<&super::swarm_config::SavedSwarmConfig>,
+        legacy_profile: Option<&crate::orchestrator::scanner::NodeProfile>,
+    ) -> anyhow::Result<Self> {
         let mut cfg = Config::from(args.clone());
         let toml_table = if let Some(path) = cfg.config_file.clone() {
             Some(super::worker_toml::load_worker_toml_into_config(
@@ -1276,6 +1439,12 @@ impl Config {
         } else {
             None
         };
+        if let Some(saved) = saved_swarm {
+            apply_saved_swarm_config(&mut cfg, &args, saved, toml_table.as_ref())?;
+        }
+        if let Some(profile) = legacy_profile {
+            crate::onboarding::apply_saved_profile_to_config(&mut cfg, profile);
+        }
         let overrides = super::runtime_schema::RuntimeTuningOverrides {
             vram_budget_mb: args.vram_budget_mb,
             moe_cpu_repack: args.moe_cpu_repack,
@@ -1285,15 +1454,26 @@ impl Config {
             calibrate_startup: args.calibrate_startup,
             ram_page_cache_reserve_mb: args.ram_page_cache_reserve_mb,
         };
+        let config_toml_tuning =
+            saved_swarm.map(|saved| super::runtime_schema::RuntimeTuningOverrides {
+                vram_budget_mb: saved.vram_budget_mb,
+                moe_cpu_repack: saved.moe_cpu_repack,
+                moe_vram_policy: None,
+                prefill_chunk_size: None,
+                gpu_keepalive: saved.gpu_keepalive,
+                calibrate_startup: None,
+                ram_page_cache_reserve_mb: None,
+            });
         let ctx = super::runtime_schema::ValidationContext {
             vram_headroom_mb: cfg.vram_headroom_mb,
             contribute_ram_gb: cfg.contribute_ram_gb,
             no_mmap: cfg.no_mmap,
         };
-        let (resolved, _) = super::runtime_schema::RuntimeTuningSchema::resolve(
+        let (resolved, _) = super::runtime_schema::RuntimeTuningSchema::resolve_with_config_toml(
             &overrides,
             &super::runtime_schema::ProcessEnvLookup,
             toml_table.as_ref(),
+            config_toml_tuning.as_ref(),
             &ctx,
         )?;
         cfg.vram_budget_mb = resolved.vram_budget_mb;

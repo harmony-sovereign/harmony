@@ -13,6 +13,7 @@ pub enum ValueSource {
     Cli,
     Env,
     WorkerToml,
+    ConfigToml,
     Auto,
 }
 
@@ -276,34 +277,40 @@ fn parse_toml_bool(
         })
 }
 
-fn resolve_precedence<T>(
+fn resolve_precedence_with_fallback<T>(
     cli: Option<T>,
     env: Option<T>,
-    toml: Option<T>,
+    worker_toml: Option<T>,
+    config_toml: Option<T>,
     default: T,
 ) -> (T, ValueSource) {
     if let Some(v) = cli {
         (v, ValueSource::Cli)
     } else if let Some(v) = env {
         (v, ValueSource::Env)
-    } else if let Some(v) = toml {
+    } else if let Some(v) = worker_toml {
         (v, ValueSource::WorkerToml)
+    } else if let Some(v) = config_toml {
+        (v, ValueSource::ConfigToml)
     } else {
         (default, ValueSource::Auto)
     }
 }
 
-fn resolve_opt_precedence<T>(
+fn resolve_opt_precedence_with_fallback<T>(
     cli: Option<T>,
     env: Option<T>,
-    toml: Option<T>,
+    worker_toml: Option<T>,
+    config_toml: Option<T>,
 ) -> (Option<T>, ValueSource) {
     if let Some(v) = cli {
         (Some(v), ValueSource::Cli)
     } else if let Some(v) = env {
         (Some(v), ValueSource::Env)
-    } else if let Some(v) = toml {
+    } else if let Some(v) = worker_toml {
         (Some(v), ValueSource::WorkerToml)
+    } else if let Some(v) = config_toml {
+        (Some(v), ValueSource::ConfigToml)
     } else {
         (None, ValueSource::Auto)
     }
@@ -317,6 +324,18 @@ impl RuntimeTuningSchema {
         toml: Option<&toml::map::Map<String, toml::Value>>,
         ctx: &ValidationContext,
     ) -> Result<(Self, RuntimeTuningSources), RuntimeSchemaError> {
+        Self::resolve_with_config_toml(cli, env, toml, None, ctx)
+    }
+
+    /// Resolve all tuning fields enforcing `CLI > env > worker.toml > config.toml > auto` and validate.
+    pub fn resolve_with_config_toml(
+        cli: &RuntimeTuningOverrides,
+        env: &dyn EnvLookup,
+        toml: Option<&toml::map::Map<String, toml::Value>>,
+        config_toml: Option<&RuntimeTuningOverrides>,
+        ctx: &ValidationContext,
+    ) -> Result<(Self, RuntimeTuningSources), RuntimeSchemaError> {
+        let fallback = config_toml.cloned().unwrap_or_default();
         let env_vram_budget =
             parse_env_unsigned::<u32>(env, "HARMONY_VRAM_BUDGET_MB", "vram_budget_mb")?;
         let toml_vram_budget = match parse_toml_non_neg_i64(toml, "vram_budget_mb")? {
@@ -330,8 +349,12 @@ impl RuntimeTuningSchema {
             }
             None => None,
         };
-        let (vram_budget_mb, src_vram_budget) =
-            resolve_opt_precedence(cli.vram_budget_mb, env_vram_budget, toml_vram_budget);
+        let (vram_budget_mb, src_vram_budget) = resolve_opt_precedence_with_fallback(
+            cli.vram_budget_mb,
+            env_vram_budget,
+            toml_vram_budget,
+            fallback.vram_budget_mb,
+        );
 
         let env_cpu_repack = parse_env_with(
             env,
@@ -343,20 +366,22 @@ impl RuntimeTuningSchema {
             "moe_cpu_repack",
             super::moe_args::parse_moe_cpu_repack,
         )?;
-        let (moe_cpu_repack, src_cpu_repack) = resolve_precedence(
+        let (moe_cpu_repack, src_cpu_repack) = resolve_precedence_with_fallback(
             cli.moe_cpu_repack,
             env_cpu_repack,
             toml_cpu_repack,
+            fallback.moe_cpu_repack,
             CpuRepackMode::Auto,
         );
 
         let env_vram_policy =
             parse_env_with(env, "HARMONY_MOE_VRAM_POLICY", parse_moe_vram_policy)?;
         let toml_vram_policy = parse_toml_str_with(toml, "moe_vram_policy", parse_moe_vram_policy)?;
-        let (moe_vram_policy, src_vram_policy) = resolve_precedence(
+        let (moe_vram_policy, src_vram_policy) = resolve_precedence_with_fallback(
             cli.moe_vram_policy,
             env_vram_policy,
             toml_vram_policy,
+            fallback.moe_vram_policy,
             MoeVramPolicyKind::Adaptive,
         );
 
@@ -373,25 +398,32 @@ impl RuntimeTuningSchema {
             }
             None => None,
         };
-        let (prefill_chunk_size, src_prefill_chunk) = resolve_opt_precedence(
+        let (prefill_chunk_size, src_prefill_chunk) = resolve_opt_precedence_with_fallback(
             cli.prefill_chunk_size,
             env_prefill_chunk,
             toml_prefill_chunk,
+            fallback.prefill_chunk_size,
         );
 
         let env_keepalive = parse_env_with(env, "HARMONY_GPU_KEEPALIVE", parse_gpu_keepalive)?;
         let toml_keepalive = parse_toml_str_with(toml, "gpu_keepalive", parse_gpu_keepalive)?;
-        let (gpu_keepalive, src_keepalive) = resolve_precedence(
+        let (gpu_keepalive, src_keepalive) = resolve_precedence_with_fallback(
             cli.gpu_keepalive,
             env_keepalive,
             toml_keepalive,
+            fallback.gpu_keepalive,
             GpuKeepaliveMode::Off,
         );
 
         let env_calibrate = parse_env_with(env, "HARMONY_CALIBRATE_STARTUP", parse_bool_flag)?;
         let toml_calibrate = parse_toml_bool(toml, "calibrate_startup")?;
-        let (calibrate_startup, src_calibrate) =
-            resolve_precedence(cli.calibrate_startup, env_calibrate, toml_calibrate, true);
+        let (calibrate_startup, src_calibrate) = resolve_precedence_with_fallback(
+            cli.calibrate_startup,
+            env_calibrate,
+            toml_calibrate,
+            fallback.calibrate_startup,
+            true,
+        );
 
         let env_page_cache = parse_env_unsigned::<u64>(
             env,
@@ -399,10 +431,11 @@ impl RuntimeTuningSchema {
             "ram_page_cache_reserve_mb",
         )?;
         let toml_page_cache = parse_toml_non_neg_i64(toml, "ram_page_cache_reserve_mb")?;
-        let (ram_page_cache_reserve_mb, src_page_cache) = resolve_opt_precedence(
+        let (ram_page_cache_reserve_mb, src_page_cache) = resolve_opt_precedence_with_fallback(
             cli.ram_page_cache_reserve_mb,
             env_page_cache,
             toml_page_cache,
+            fallback.ram_page_cache_reserve_mb,
         );
 
         let schema = Self {

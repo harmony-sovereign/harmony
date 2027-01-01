@@ -721,11 +721,27 @@ impl Orchestrator {
                     hardware: hw.clone(),
                     link_rtt_ms: None,
                     total_layers_hint: (self.total_layers > 0).then_some(self.total_layers),
-                    model_hash: self.config.hf_model.clone(),
+                    model_hash: compute_join_model_hash(&self.config),
                     currently_loaded_range: self.loaded_range,
                     model_spec_hint: self.cluster_model_spec.clone(),
                 };
                 if let Ok(resp) = self.net.request_cluster_assignment(&peer, req).await {
+                    if let Some(remote_wq) = resp.wire_quant {
+                        if remote_wq != self.config.wire_quant_mode {
+                            bail!(
+                                "wire_quant policy mismatch: cluster uses '{}', but this node requested '{}'. Restart with `--wire-quant {}`.",
+                                remote_wq.canonical_wire_label(),
+                                self.config.wire_quant_mode.canonical_wire_label(),
+                                remote_wq.canonical_wire_label(),
+                            );
+                        }
+                    }
+                    if resp.assignment.is_none()
+                        && resp.retry_after_ms == 0
+                        && resp.reason.contains("mismatch")
+                    {
+                        bail!("{}", resp.reason);
+                    }
                     if !evaluate_manual_assignment_response(
                         &resp,
                         start,
@@ -863,12 +879,28 @@ impl Orchestrator {
                     hardware: hw.clone(),
                     link_rtt_ms: None,
                     total_layers_hint: (self.total_layers > 0).then_some(self.total_layers),
-                    model_hash: self.config.hf_model.clone(),
+                    model_hash: compute_join_model_hash(&self.config),
                     currently_loaded_range: self.loaded_range,
                     model_spec_hint: self.cluster_model_spec.clone(),
                 };
                 match self.net.request_cluster_assignment(peer, req).await {
                     Ok(resp) => {
+                        if let Some(remote_wq) = resp.wire_quant {
+                            if remote_wq != self.config.wire_quant_mode {
+                                bail!(
+                                    "wire_quant policy mismatch: cluster uses '{}', but this node requested '{}'. Restart with `--wire-quant {}`.",
+                                    remote_wq.canonical_wire_label(),
+                                    self.config.wire_quant_mode.canonical_wire_label(),
+                                    remote_wq.canonical_wire_label(),
+                                );
+                            }
+                        }
+                        if resp.assignment.is_none()
+                            && resp.retry_after_ms == 0
+                            && resp.reason.contains("mismatch")
+                        {
+                            bail!("{}", resp.reason);
+                        }
                         if !accept_assignment_epoch(
                             &mut self.last_gateway_boot_id,
                             &mut self.last_plan_epoch,
@@ -931,6 +963,11 @@ impl Orchestrator {
                                 "Join rejected: cluster key mismatch. Copy the Join URI or HARMONY_CLUSTER_SECRET from your seed node. ({msg})"
                             );
                         }
+                        if msg.contains("wire_quant policy mismatch")
+                            || msg.contains("model_hash mismatch")
+                        {
+                            bail!("{msg}");
+                        }
                         warn!(peer = %short(peer), error = %msg, "cluster assignment RPC failed; will re-dial bootstrap peers");
                         reconnect_needed = true;
                         last_reason = msg;
@@ -947,6 +984,77 @@ impl Orchestrator {
             wait_timeout.as_secs()
         )
     }
+}
+
+/// Compute the join fingerprint (`model_hash`) for coordinator drift checks.
+///
+/// Includes `hf_revision` when `--hf-model` is used, or a deterministic BLAKE3
+/// weight-manifest digest when `--candle-model` / `--model-path` points to local files.
+pub(crate) fn compute_join_model_hash(config: &crate::cli::Config) -> Option<String> {
+    if let Some(repo) = config
+        .hf_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return match config
+            .hf_revision
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(rev) => Some(format!("{repo}@{rev}")),
+            None => Some(repo.to_string()),
+        };
+    }
+
+    let local_path = config
+        .candle_model
+        .as_deref()
+        .or(config.model_path.as_deref())?;
+    let name = local_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("local-model");
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(name.as_bytes());
+    if local_path.is_dir() {
+        for manifest_name in ["SHA256SUMS", ".harmony-sha256.lock"] {
+            let manifest_path = local_path.join(manifest_name);
+            if let Ok(bytes) = std::fs::read(&manifest_path) {
+                hasher.update(manifest_name.as_bytes());
+                hasher.update(&bytes);
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(local_path) {
+            let mut files: Vec<(String, u64)> = entries
+                .filter_map(|e| e.ok())
+                .filter_map(|entry| {
+                    let fname = entry.file_name().to_string_lossy().into_owned();
+                    let lower = fname.to_ascii_lowercase();
+                    if lower.ends_with(".gguf")
+                        || lower.ends_with(".safetensors")
+                        || lower == "config.json"
+                    {
+                        let len = entry.metadata().ok().map(|m| m.len()).unwrap_or(0);
+                        Some((fname, len))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            files.sort();
+            for (fname, len) in files {
+                hasher.update(fname.as_bytes());
+                hasher.update(&len.to_le_bytes());
+            }
+        }
+    } else if let Ok(meta) = std::fs::metadata(local_path) {
+        hasher.update(&meta.len().to_le_bytes());
+    }
+    let hex = hasher.finalize().to_hex();
+    Some(format!("local:{name}:{}", &hex[..16]))
 }
 
 /// Fail-closed gate for manual `--layers start-end` against coordinator replies.

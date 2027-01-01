@@ -1486,6 +1486,7 @@ async fn test_readyz_reports_warming_up_then_ready_without_auth_or_sensitive_met
         allocation_request: protocol::AllocationRequest::Auto,
         hardware: None,
         link_rtt_ms: None,
+        wire_quant: None,
     };
 
     gateway

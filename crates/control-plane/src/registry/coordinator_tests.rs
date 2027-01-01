@@ -356,3 +356,27 @@ fn total_layers_hint_bootstraps_model_and_peer_loss_without_standby_marks_degrad
     coord2.on_peer_removed("gpu1");
     assert_eq!(coord2.snapshot().planner_state, PlannerState::Degraded);
 }
+
+#[test]
+fn coordinator_rejects_mismatched_model_hash_and_carries_wire_quant() {
+    let t0 = Instant::now();
+    let mut spec = test_model(28);
+    spec.model_hash = "Qwen/Qwen2.5-1.5B@rev-aaa".to_string();
+    let mut coord =
+        ClusterPlanCoordinator::new(spec, ClusterPlanOptions::default(), Some(2), 0, true);
+    coord.set_wire_quant(Some(protocol::WireQuantMode::Fp16));
+
+    let mut bad_req = auto_req("worker-bad", 16000);
+    bad_req.model_hash = Some("Qwen/Qwen2.5-1.5B@rev-bbb".to_string());
+    let bad_resp = coord.handle_assignment_request(bad_req, "10.0.0.2".into(), t0);
+    assert!(bad_resp.assignment.is_none());
+    assert_eq!(bad_resp.retry_after_ms, 0);
+    assert!(bad_resp.reason.contains("model_hash mismatch"));
+    assert_eq!(bad_resp.wire_quant, Some(protocol::WireQuantMode::Fp16));
+
+    let mut good_req = auto_req("worker-good", 16000);
+    good_req.model_hash = Some("Qwen/Qwen2.5-1.5B@rev-aaa".to_string());
+    let good_resp = coord.handle_assignment_request(good_req, "10.0.0.3".into(), t0);
+    assert_eq!(good_resp.wire_quant, Some(protocol::WireQuantMode::Fp16));
+    assert!(!good_resp.reason.contains("model_hash mismatch"));
+}

@@ -180,6 +180,10 @@ fn saved_swarm_config_toml_round_trips_and_maps_all_runtime_flags() {
         wire_quant: Some(protocol::WireQuantMode::Auto),
         mtu_upper_bound: None,
         spillover_policy: None,
+        kv_quant: None,
+        vram_budget_mb: None,
+        moe_cpu_repack: None,
+        gpu_keepalive: None,
         updated_at_unix_ms: 1_700_000_000_000,
     };
 
@@ -274,6 +278,10 @@ fn test_saved_swarm_config_roundtrips_mtu_upper_bound() {
         wire_quant: None,
         mtu_upper_bound: Some(9000),
         spillover_policy: None,
+        kv_quant: None,
+        vram_budget_mb: None,
+        moe_cpu_repack: None,
+        gpu_keepalive: None,
         updated_at_unix_ms: 1_700_000_000_000,
     };
 
@@ -321,6 +329,10 @@ fn saved_swarm_config_round_trips_wire_quant_aswt_int8_and_spillover_policy() {
         wire_quant: Some(protocol::WireQuantMode::Int8),
         mtu_upper_bound: None,
         spillover_policy: Some(protocol::SpilloverPolicy::AllowCpuHotPath),
+        kv_quant: None,
+        vram_budget_mb: None,
+        moe_cpu_repack: None,
+        gpu_keepalive: None,
         updated_at_unix_ms: 1_700_000_000_000,
     };
 
@@ -345,6 +357,119 @@ fn saved_swarm_config_round_trips_wire_quant_aswt_int8_and_spillover_policy() {
         protocol::SpilloverPolicy::AllowCpuHotPath
     );
     assert!(runtime.spillover_policy_explicit);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resolve_unified_enforces_cli_env_worker_toml_config_toml_node_profile_defaults() {
+    let _env = crate::cli::tests::EnvGuard::acquire();
+    let dir = temp_test_dir("u04_precedence");
+    let worker_toml_path = dir.join("worker.toml");
+    std::fs::write(
+        &worker_toml_path,
+        "hf_model = \"Qwen/FromWorkerToml\"\nvram_budget_mb = 4096\nmoe_cpu_repack = \"off\"\n",
+    )
+    .unwrap();
+
+    let saved = SavedSwarmConfig {
+        schema_version: 1,
+        role: SwarmRole::GatewayWorker,
+        listen_addr: "0.0.0.0:7777".into(),
+        http_listen_addr: "127.0.0.1:8787".into(),
+        identity_file: dir.join("node-identity.key"),
+        cluster_secret_file: dir.join("cluster.secret"),
+        bootstrap_peers: vec![],
+        model_source: ModelSourceConfig::HuggingFace {
+            repo_id: "Qwen/FromConfigToml".into(),
+        },
+        layers: "auto".into(),
+        resource_preset: WizardResourcePreset::Balanced,
+        contribute_ram_gb: 8.0,
+        contribute_vram_gb: 4.0,
+        air_gapped: false,
+        wire_quant: Some(protocol::WireQuantMode::Int8),
+        mtu_upper_bound: None,
+        spillover_policy: None,
+        kv_quant: None,
+        vram_budget_mb: Some(2048),
+        moe_cpu_repack: Some(protocol::moe::CpuRepackMode::Force),
+        gpu_keepalive: None,
+        updated_at_unix_ms: 1_700_000_000_000,
+    };
+
+    let legacy_profile = crate::orchestrator::scanner::NodeProfile {
+        schema_version: 1,
+        updated_at_unix_ms: 1_700_000_000_000,
+        workload: crate::orchestrator::model_catalog::WorkloadKind::AllRounder,
+        preset: crate::orchestrator::scanner::ResourcePreset::Balanced,
+        selected_model_id: "Qwen/FromLegacyProfile".into(),
+        provider_id: "huggingface".into(),
+        repo_id: "Qwen/FromLegacyProfile".into(),
+        contribute_ram_gb: 2.0,
+        contribute_vram_gb: 1.0,
+        rayon_num_threads: 4,
+        layers: Some("0-4".into()),
+        rag_max_context_tokens: 2048,
+        max_knowledge_gb: 1.0,
+        trusted_providers: vec![],
+        api_token: None,
+        cluster_secret: None,
+        credentials_revealed: None,
+    };
+
+    // 1. Defaults check when nothing overrides them.
+    let bare = CliArgs::try_parse_from(["harmony"]).unwrap();
+    let defaults_cfg = Config::resolve_unified(bare, None, None).unwrap();
+    assert_eq!(
+        defaults_cfg.moe.cpu_repack,
+        protocol::moe::CpuRepackMode::Auto
+    );
+    assert_eq!(
+        defaults_cfg.moe_vram_policy,
+        compute_plane::moe::placement_policy::MoeVramPolicyKind::Adaptive
+    );
+    assert_eq!(defaults_cfg.kv_quant, protocol::KvQuantMode::Auto);
+    assert!(defaults_cfg.calibrate_startup);
+    assert_eq!(
+        defaults_cfg.gpu_keepalive,
+        crate::gpu_power::GpuKeepaliveMode::Off
+    );
+
+    // 2. worker.toml > config.toml > node-profile.json
+    let args_wt =
+        CliArgs::try_parse_from(["harmony", "--config", worker_toml_path.to_str().unwrap()])
+            .unwrap();
+    let cfg_wt = Config::resolve_unified(args_wt, Some(&saved), Some(&legacy_profile)).unwrap();
+    assert_eq!(cfg_wt.hf_model.as_deref(), Some("Qwen/FromWorkerToml"));
+    assert_eq!(cfg_wt.vram_budget_mb, Some(4096));
+    assert_eq!(cfg_wt.moe.cpu_repack, protocol::moe::CpuRepackMode::Off);
+    // Field only in config.toml beats node-profile.json:
+    assert_eq!(cfg_wt.contribute_ram_gb, Some(8.0));
+    assert_eq!(cfg_wt.wire_quant_mode, protocol::WireQuantMode::Int8);
+    // Field only in node-profile.json is used as legacy fallback:
+    assert_eq!(cfg_wt.rag_max_context_tokens, 2048);
+
+    // 3. env > worker.toml > config.toml
+    std::env::set_var("HARMONY_VRAM_BUDGET_MB", "6144");
+    let args_env =
+        CliArgs::try_parse_from(["harmony", "--config", worker_toml_path.to_str().unwrap()])
+            .unwrap();
+    let cfg_env = Config::resolve_unified(args_env, Some(&saved), Some(&legacy_profile)).unwrap();
+    assert_eq!(cfg_env.vram_budget_mb, Some(6144));
+
+    // 4. CLI > env > worker.toml > config.toml
+    let args_cli = CliArgs::try_parse_from([
+        "harmony",
+        "--config",
+        worker_toml_path.to_str().unwrap(),
+        "--vram-budget-mb",
+        "8192",
+    ])
+    .unwrap();
+    let cfg_cli = Config::resolve_unified(args_cli, Some(&saved), Some(&legacy_profile)).unwrap();
+    std::env::remove_var("HARMONY_VRAM_BUDGET_MB");
+    assert_eq!(cfg_cli.vram_budget_mb, Some(8192));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

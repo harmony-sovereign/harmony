@@ -735,6 +735,7 @@ async fn unadmitted_peer_allows_only_ping_and_register_until_admitted() {
         allocation_request: protocol::AllocationRequest::Auto,
         hardware: None,
         link_rtt_ms: None,
+        wire_quant: None,
     });
     assert_eq!(
         client.request(&peer, &reg).await.unwrap(),

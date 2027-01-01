@@ -769,6 +769,7 @@ impl Orchestrator {
                 .advertise_addr
                 .as_deref()
                 .and_then(control_plane::dialable_addr),
+            wire_quant: Some(config.wire_quant_mode),
             ..NetworkConfig::default()
         };
         let net = ControlPlaneNetwork::start(net_cfg, handler.clone())
@@ -786,6 +787,8 @@ impl Orchestrator {
             config.rebalance_on_join,
             config.allow_layer_overlap,
         );
+        net.registry()
+            .set_coordinator_wire_quant(Some(config.wire_quant_mode));
         let coord_objective = match config.planner_objective {
             protocol::AllocationObjective::Latency => {
                 control_plane::registry::allocation::AllocationObjective::Latency
@@ -798,27 +801,25 @@ impl Orchestrator {
             }
         };
         net.registry().set_coordinator_objective(coord_objective);
-        let effective_cluster_spec = cluster_model_spec.clone().or_else(|| {
-            (total_layers > 0).then(|| {
-                let model_spec = compute_plane::sizing::ModelMemorySpec::uniform_fallback(
-                    total_layers,
-                    layer_mem_mb.unwrap_or(config.layer_mem_mb),
-                );
-                let model_hash = config
-                    .hf_model
-                    .clone()
-                    .or_else(|| {
-                        config
-                            .candle_model
-                            .as_deref()
-                            .and_then(|p| p.file_name())
-                            .and_then(|n| n.to_str())
-                            .map(ToOwned::to_owned)
-                    })
-                    .unwrap_or_else(|| "swarm-auto".to_string());
-                model_spec.to_cluster_spec(model_hash)
+        let effective_cluster_spec = cluster_model_spec
+            .clone()
+            .map(|mut spec| {
+                if let Some(join_hash) = membership::compute_join_model_hash(&config) {
+                    spec.model_hash = join_hash;
+                }
+                spec
             })
-        });
+            .or_else(|| {
+                (total_layers > 0).then(|| {
+                    let model_spec = compute_plane::sizing::ModelMemorySpec::uniform_fallback(
+                        total_layers,
+                        layer_mem_mb.unwrap_or(config.layer_mem_mb),
+                    );
+                    let model_hash = membership::compute_join_model_hash(&config)
+                        .unwrap_or_else(|| "swarm-auto".to_string());
+                    model_spec.to_cluster_spec(model_hash)
+                })
+            });
         if let Some(ref spec) = effective_cluster_spec {
             net.registry().set_coordinator_model_spec(spec.clone());
         }

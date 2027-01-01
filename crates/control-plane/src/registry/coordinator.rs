@@ -53,6 +53,10 @@ pub struct ClusterPlanCoordinator {
     pub rebalance_on_join: bool,
     pub plan_epoch: u64,
     pub planner_state: PlannerState,
+    /// Cluster wire quantization policy advertised in `ClusterAssignmentResponse`.
+    /// Defaults to `None` until configured via `set_wire_quant` (node-daemon sets
+    /// `Some(DEFAULT_WIRE_QUANT)` = `Fp16` by default for single-node/coordinator setups).
+    pub wire_quant: Option<protocol::WireQuantMode>,
     peers: BTreeMap<PeerId, PlannerPeerInput>,
     last_plan: Option<ClusterPlan>,
     debounce_started_at: Option<Instant>,
@@ -89,6 +93,7 @@ impl ClusterPlanCoordinator {
             rebalance_on_join,
             plan_epoch: 0,
             planner_state: PlannerState::Debouncing,
+            wire_quant: None,
             peers: BTreeMap::new(),
             last_plan: None,
             debounce_started_at: None,
@@ -103,6 +108,10 @@ impl ClusterPlanCoordinator {
 
     pub fn set_objective(&mut self, objective: AllocationObjective) {
         self.options.objective = objective;
+    }
+
+    pub fn set_wire_quant(&mut self, wire_quant: Option<protocol::WireQuantMode>) {
+        self.wire_quant = wire_quant;
     }
 
     pub fn configure(
@@ -285,7 +294,32 @@ impl ClusterPlanCoordinator {
                 layer_overlaps: Vec::new(),
                 overlapping_layer_count: 0,
                 objective: proto_objective,
+                wire_quant: self.wire_quant,
             };
+        }
+
+        if !self.model_spec.model_hash.is_empty() {
+            if let Some(ref req_hash) = req.model_hash {
+                if !req_hash.is_empty() && req_hash != &self.model_spec.model_hash {
+                    return ClusterAssignmentResponse {
+                        gateway_boot_id: self.gateway_boot_id.clone(),
+                        plan_epoch: self.plan_epoch,
+                        planner_state: self.planner_state,
+                        total_layers: self.model_spec.total_layers,
+                        model_hash: self.model_spec.model_hash.clone(),
+                        assignment: None,
+                        reason: format!(
+                            "model_hash mismatch: cluster serves '{}', but joining peer has '{}'. Ensure --hf-model / --hf-revision (or local weights) match the coordinator.",
+                            self.model_spec.model_hash, req_hash
+                        ),
+                        retry_after_ms: 0,
+                        layer_overlaps: Vec::new(),
+                        overlapping_layer_count: 0,
+                        objective: proto_objective,
+                        wire_quant: self.wire_quant,
+                    };
+                }
+            }
         }
 
         if let AllocationRequest::Manual { start, end } = req.allocation_request {
@@ -305,6 +339,7 @@ impl ClusterPlanCoordinator {
                     layer_overlaps: Vec::new(),
                     overlapping_layer_count: 0,
                     objective: proto_objective,
+                    wire_quant: self.wire_quant,
                 };
             }
         }
@@ -349,6 +384,7 @@ impl ClusterPlanCoordinator {
                 layer_overlaps: Vec::new(),
                 overlapping_layer_count: 0,
                 objective: proto_objective,
+                wire_quant: self.wire_quant,
             };
         }
 
@@ -391,6 +427,7 @@ impl ClusterPlanCoordinator {
                         layer_overlaps: plan.layer_overlaps,
                         overlapping_layer_count: plan.overlapping_layer_count,
                         objective: proto_objective,
+                        wire_quant: self.wire_quant,
                     };
                 }
             }
@@ -445,6 +482,7 @@ impl ClusterPlanCoordinator {
                 layer_overlaps: Vec::new(),
                 overlapping_layer_count: 0,
                 objective: proto_objective,
+                wire_quant: self.wire_quant,
             };
         }
 
@@ -484,6 +522,7 @@ impl ClusterPlanCoordinator {
             layer_overlaps: plan.layer_overlaps,
             overlapping_layer_count: plan.overlapping_layer_count,
             objective: proto_objective,
+            wire_quant: self.wire_quant,
         }
     }
 }

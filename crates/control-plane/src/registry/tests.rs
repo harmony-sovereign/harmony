@@ -37,6 +37,7 @@ fn register_msg(id: &str, start: u16, end: u16) -> PeerRegister {
         allocation_request: protocol::AllocationRequest::Auto,
         hardware: None,
         link_rtt_ms: None,
+        wire_quant: None,
     }
 }
 

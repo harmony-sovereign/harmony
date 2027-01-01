@@ -222,6 +222,20 @@ impl RequestHandler for ControlHandler {
                     );
                 }
                 let observed = net.as_ref().and_then(|n| n.transport.remote_addr(from));
+                let cluster_wire_quant = net.as_ref().and_then(|n| n.cfg.wire_quant);
+                if let (Some(expected), Some(actual)) = (cluster_wire_quant, reg.wire_quant) {
+                    if expected != actual {
+                        return Message::error(
+                            RpcErrorCode::Rejected,
+                            format!(
+                                "wire_quant policy mismatch: cluster uses '{}', but joining peer requested '{}'. Restart with `--wire-quant {}`.",
+                                expected.canonical_wire_label(),
+                                actual.canonical_wire_label(),
+                                expected.canonical_wire_label(),
+                            ),
+                        );
+                    }
+                }
                 reg.capability.listen_addr =
                     normalize_listen_addr(&reg.capability.listen_addr, observed);
                 match self.registry.register(from, reg) {
@@ -252,6 +266,7 @@ impl RequestHandler for ControlHandler {
                             reason: ack_reason,
                             self_record: net.as_ref().and_then(|n| n.local_record()),
                             peers: self.directory_for(from),
+                            wire_quant: cluster_wire_quant,
                         })
                     }
                     Err(reason) => Message::error(RpcErrorCode::Rejected, reason),

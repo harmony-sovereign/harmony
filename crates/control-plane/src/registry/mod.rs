@@ -257,6 +257,10 @@ impl PeerRegistry {
         );
     }
 
+    pub fn set_coordinator_wire_quant(&self, wire_quant: Option<protocol::WireQuantMode>) {
+        lock(&self.coordinator).set_wire_quant(wire_quant);
+    }
+
     pub fn handle_cluster_assignment(
         &self,
         req: GetClusterAssignmentRequest,

@@ -93,6 +93,9 @@ pub struct PeerRegister {
     /// Measured QUIC RTT to the gateway in ms.
     #[serde(default)]
     pub link_rtt_ms: Option<f32>,
+    /// Cluster wire quantization policy advertised by this peer (`None` for legacy peers).
+    #[serde(default)]
+    pub wire_quant: Option<crate::WireQuantMode>,
 }
 
 /// Keyed admission tag proving the sender knows the shared cluster secret.
@@ -114,6 +117,9 @@ pub struct RegisterAck {
     pub self_record: Option<PeerRecord>,
     /// Peers currently known to the responder (gossip; dial hints only).
     pub peers: Vec<PeerRecord>,
+    /// Cluster wire quantization policy enforced by the responder (`None` for legacy peers).
+    #[serde(default)]
+    pub wire_quant: Option<crate::WireQuantMode>,
 }
 
 /// Directory gossip: the reply to a heartbeat.
@@ -803,6 +809,9 @@ pub struct ClusterAssignmentResponse {
     pub overlapping_layer_count: u16,
     #[serde(default)]
     pub objective: AllocationObjective,
+    /// Cluster wire quantization policy enforced by the coordinator (`None` for legacy peers).
+    #[serde(default)]
+    pub wire_quant: Option<crate::WireQuantMode>,
 }
 
 /// Every message that can appear on the wire.

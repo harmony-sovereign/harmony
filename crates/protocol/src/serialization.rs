@@ -152,6 +152,28 @@ struct PeerRegisterLegacyV2Owned {
 }
 
 #[derive(Deserialize)]
+struct PeerRegisterLegacyV3Owned {
+    capability: crate::PeerCapability,
+    role: crate::NodeRole,
+    load: LoadMetrics,
+    knowledge: Option<PublishCentroids>,
+    admission: Option<AdmissionProof>,
+    kv_prefix_bloom: Vec<u64>,
+    kv_block_tokens: u16,
+    allocation_request: crate::AllocationRequest,
+    hardware: Option<crate::WorkerHardwareTelemetry>,
+    link_rtt_ms: Option<f32>,
+}
+
+#[derive(Deserialize)]
+struct RegisterAckLegacyOwned {
+    accepted: bool,
+    reason: String,
+    self_record: Option<crate::PeerRecord>,
+    peers: Vec<crate::PeerRecord>,
+}
+
+#[derive(Deserialize)]
 struct PeerHeartbeatLegacyOwned {
     capability: crate::PeerCapability,
     load: LoadMetricsLegacyOwned,
@@ -215,6 +237,21 @@ struct ClusterAssignmentResponseLegacyOwned {
     reason: String,
     retry_after_ms: u64,
     layer_overlaps: Vec<crate::LayerOverlap>,
+}
+
+#[derive(Deserialize)]
+struct ClusterAssignmentResponseLegacyV2Owned {
+    gateway_boot_id: String,
+    plan_epoch: u64,
+    planner_state: crate::PlannerState,
+    total_layers: u16,
+    model_hash: String,
+    assignment: Option<crate::PeerLayerAssignment>,
+    reason: String,
+    retry_after_ms: u64,
+    layer_overlaps: Vec<crate::LayerOverlap>,
+    overlapping_layer_count: u16,
+    objective: crate::AllocationObjective,
 }
 
 #[derive(Serialize)]
@@ -1071,6 +1108,22 @@ pub fn decode_frame_body_with_limit(body: &[u8], max_len: usize) -> Result<Messa
         MessageType::PeerRegister => {
             if let Ok(reg) = de_with_limit::<PeerRegister>(payload, effective_max) {
                 Message::PeerRegister(reg)
+            } else if let Ok(v3) =
+                de_with_limit::<PeerRegisterLegacyV3Owned>(payload, effective_max)
+            {
+                Message::PeerRegister(PeerRegister {
+                    capability: v3.capability,
+                    role: v3.role,
+                    load: v3.load,
+                    knowledge: v3.knowledge,
+                    admission: v3.admission,
+                    kv_prefix_bloom: v3.kv_prefix_bloom,
+                    kv_block_tokens: v3.kv_block_tokens,
+                    allocation_request: v3.allocation_request,
+                    hardware: v3.hardware,
+                    link_rtt_ms: v3.link_rtt_ms,
+                    wire_quant: None,
+                })
             } else if let Ok(v2) =
                 de_with_limit::<PeerRegisterLegacyV2Owned>(payload, effective_max)
             {
@@ -1085,6 +1138,7 @@ pub fn decode_frame_body_with_limit(body: &[u8], max_len: usize) -> Result<Messa
                     allocation_request: v2.allocation_request,
                     hardware: v2.hardware,
                     link_rtt_ms: v2.link_rtt_ms,
+                    wire_quant: None,
                 })
             } else {
                 let legacy: PeerRegisterLegacyOwned =
@@ -1100,10 +1154,25 @@ pub fn decode_frame_body_with_limit(body: &[u8], max_len: usize) -> Result<Messa
                     allocation_request: crate::AllocationRequest::Auto,
                     hardware: None,
                     link_rtt_ms: None,
+                    wire_quant: None,
                 })
             }
         }
-        MessageType::RegisterAck => Message::RegisterAck(de!(payload)?),
+        MessageType::RegisterAck => {
+            if let Ok(ack) = de_with_limit::<RegisterAck>(payload, effective_max) {
+                Message::RegisterAck(ack)
+            } else {
+                let legacy: RegisterAckLegacyOwned =
+                    de_bin_ctrl_with_limit(MessageType::RegisterAck, payload, effective_max)?;
+                Message::RegisterAck(RegisterAck {
+                    accepted: legacy.accepted,
+                    reason: legacy.reason,
+                    self_record: legacy.self_record,
+                    peers: legacy.peers,
+                    wire_quant: None,
+                })
+            }
+        }
         MessageType::PeerHeartbeat => {
             if let Ok(hb) = de_with_limit::<PeerHeartbeat>(payload, effective_max) {
                 Message::PeerHeartbeat(hb)
@@ -1214,6 +1283,23 @@ pub fn decode_frame_body_with_limit(body: &[u8], max_len: usize) -> Result<Messa
         MessageType::ClusterAssignmentResponse => {
             if let Ok(resp) = de_with_limit::<ClusterAssignmentResponse>(payload, effective_max) {
                 Message::ClusterAssignmentResponse(resp)
+            } else if let Ok(v2) =
+                de_with_limit::<ClusterAssignmentResponseLegacyV2Owned>(payload, effective_max)
+            {
+                Message::ClusterAssignmentResponse(ClusterAssignmentResponse {
+                    gateway_boot_id: v2.gateway_boot_id,
+                    plan_epoch: v2.plan_epoch,
+                    planner_state: v2.planner_state,
+                    total_layers: v2.total_layers,
+                    model_hash: v2.model_hash,
+                    assignment: v2.assignment,
+                    reason: v2.reason,
+                    retry_after_ms: v2.retry_after_ms,
+                    layer_overlaps: v2.layer_overlaps,
+                    overlapping_layer_count: v2.overlapping_layer_count,
+                    objective: v2.objective,
+                    wire_quant: None,
+                })
             } else {
                 let legacy: ClusterAssignmentResponseLegacyOwned = de_bin_ctrl_with_limit(
                     MessageType::ClusterAssignmentResponse,
@@ -1232,6 +1318,7 @@ pub fn decode_frame_body_with_limit(body: &[u8], max_len: usize) -> Result<Messa
                     layer_overlaps: legacy.layer_overlaps,
                     overlapping_layer_count: 0,
                     objective: crate::AllocationObjective::default(),
+                    wire_quant: None,
                 })
             }
         }

@@ -234,6 +234,10 @@ fn active_local_swarm_detection_identifies_occupied_port_and_isolates_data_dir()
         wire_quant: None,
         mtu_upper_bound: None,
         spillover_policy: None,
+        kv_quant: None,
+        vram_budget_mb: None,
+        moe_cpu_repack: None,
+        gpu_keepalive: None,
         updated_at_unix_ms: 1_700_000_000_000,
     };
 

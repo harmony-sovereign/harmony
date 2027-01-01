@@ -1190,6 +1190,7 @@ async fn control_handler_reject_if_unadmitted_fails_closed_when_network_unset() 
                 allocation_request: protocol::AllocationRequest::Auto,
                 hardware: None,
                 link_rtt_ms: None,
+                wire_quant: None,
             }),
         )
         .await;
@@ -2091,5 +2092,36 @@ async fn quic_claim_layers_separates_vram_and_cpu_workers() {
     gpu1.shutdown().await;
     gpu0.shutdown().await;
     cpu_worker.shutdown().await;
+    seed.shutdown().await;
+}
+
+#[tokio::test]
+async fn wire_quant_mismatch_fails_fast_at_peer_register() {
+    let mut seed_cfg = fast_cfg();
+    seed_cfg.wire_quant = Some(protocol::WireQuantMode::Fp16);
+    let seed = start_with(seed_cfg).await;
+    let seed_id = seed.local_peer_id().clone();
+    seed.set_local_capability(capability(&seed_id, LayerRange { start: 0, end: 8 }));
+
+    let mut worker_cfg = fast_cfg();
+    worker_cfg.wire_quant = Some(protocol::WireQuantMode::Int8);
+    let worker = start_with(worker_cfg).await;
+    let worker_id = worker.local_peer_id().clone();
+    worker.set_local_capability(capability(&worker_id, LayerRange { start: 8, end: 16 }));
+
+    worker.connect_bootstrap(&seed_addr(&seed)).await.unwrap();
+    let err = worker
+        .register_with(&seed_id)
+        .await
+        .expect_err("aswt-int8 worker joining fp16 seed must fail fast at PeerRegister");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("wire_quant policy mismatch")
+            && msg.contains("fp16")
+            && msg.contains("aswt-int8"),
+        "unexpected mismatch error: {msg}"
+    );
+
+    worker.shutdown().await;
     seed.shutdown().await;
 }
