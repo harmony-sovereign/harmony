@@ -456,6 +456,7 @@ pub fn sync_node_profile_from_saved(
         rag_max_context_tokens: 1500,
         max_knowledge_gb: 2.0,
         trusted_providers,
+        advanced_tuning: None,
         api_token: None,
         cluster_secret: None,
         credentials_revealed: None,

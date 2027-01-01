@@ -7,7 +7,115 @@
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Component, Path};
 use std::sync::Arc;
+use url::{Host, Url};
+
+/// Validate a remote or local-mirror HTTP(S) provider URL against SSRF and scheme-confusion risks.
+///
+/// - Rejects control characters (`\r`, `\n`, `\0`, etc.), embedded `user:pass@` credentials,
+///   and non-HTTP(S) schemes (`file://`, `javascript:`, `ftp:`, etc.).
+/// - Requires `https://` when `allow_private_network` is `false` (remote providers).
+/// - Blocks cloud metadata IPs (`169.254.0.0/16`, `metadata.google.internal`), unspecified
+///   addresses (`0.0.0.0`, `::`), and multicast addresses.
+/// - Permits loopback and RFC1918 private addresses *only* when `allow_private_network` is `true`
+///   (explicitly configured local/air-gap mirrors or Ollama).
+pub fn validate_provider_url(raw: &str, allow_private_network: bool) -> Result<Url> {
+    if raw.chars().any(|c| c.is_control()) {
+        bail!("provider URL contains invalid control characters");
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("provider URL must not be empty");
+    }
+    let parsed = Url::parse(trimmed).map_err(|e| anyhow::anyhow!("invalid provider URL: {e}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("provider URL must not contain embedded credentials");
+    }
+    match parsed.scheme() {
+        "https" => {}
+        "http" if allow_private_network => {}
+        "http" => bail!("remote model providers must use HTTPS"),
+        other => bail!("unsupported provider URL scheme '{other}'"),
+    }
+
+    let Some(host) = parsed.host() else {
+        bail!("provider URL must include a host");
+    };
+    match host {
+        Host::Domain(domain) => {
+            let lower = domain.to_ascii_lowercase();
+            if lower == "metadata.google.internal"
+                || lower.ends_with(".metadata.google.internal")
+                || lower == "metadata.goog"
+            {
+                bail!("provider URL targets blocked cloud metadata host '{domain}'");
+            }
+            if !allow_private_network && (lower == "localhost" || lower.ends_with(".localhost")) {
+                bail!("remote provider URL must not target localhost");
+            }
+        }
+        Host::Ipv4(ip) => validate_ipv4_ssrf(ip, allow_private_network)?,
+        Host::Ipv6(ip) => validate_ipv6_ssrf(ip, allow_private_network)?,
+    }
+    Ok(parsed)
+}
+
+fn validate_ipv4_ssrf(ip: Ipv4Addr, allow_private_network: bool) -> Result<()> {
+    if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+        bail!("provider URL targets blocked IPv4 address {ip}");
+    }
+    if ip.is_link_local() {
+        // Includes 169.254.169.254 cloud metadata endpoint.
+        bail!("provider URL targets blocked link-local/metadata IPv4 address {ip}");
+    }
+    if !allow_private_network && (ip.is_loopback() || ip.is_private()) {
+        bail!("remote provider URL must not target loopback/private IPv4 address {ip}");
+    }
+    Ok(())
+}
+
+fn validate_ipv6_ssrf(ip: Ipv6Addr, allow_private_network: bool) -> Result<()> {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return validate_ipv4_ssrf(v4, allow_private_network);
+    }
+    if ip.is_unspecified() || ip.is_multicast() {
+        bail!("provider URL targets blocked IPv6 address {ip}");
+    }
+    let seg0 = ip.segments()[0];
+    if (seg0 & 0xffc0) == 0xfe80 {
+        bail!("provider URL targets blocked link-local IPv6 address {ip}");
+    }
+    let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+    if !allow_private_network && (ip.is_loopback() || is_unique_local) {
+        bail!("remote provider URL must not target loopback/private IPv6 address {ip}");
+    }
+    let _ = IpAddr::V6(ip);
+    Ok(())
+}
+
+/// Validate a local filesystem GGUF/mirror directory path against traversal (`..`) and symlinks.
+pub fn validate_local_mirror_path(path: &Path) -> Result<()> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() {
+        bail!("local mirror path must not be empty");
+    }
+    if raw.chars().any(|c| c.is_control()) {
+        bail!("local mirror path contains invalid control characters");
+    }
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            bail!("local mirror path must not contain '..' traversal components");
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            bail!("local mirror path must not be a symlink");
+        }
+    }
+    Ok(())
+}
 
 /// Default provider allowlist when `--trusted-providers` is omitted.
 pub const DEFAULT_TRUSTED_PROVIDERS: &[&str] = &["huggingface"];

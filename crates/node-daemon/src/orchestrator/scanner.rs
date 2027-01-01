@@ -177,6 +177,17 @@ pub struct SetupRecommendation {
     pub endpoints: EndpointDirectory,
 }
 
+/// Optional, extensible advanced engine tuning persisted in `node-profile.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdvancedTuning {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moe: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_quant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub performance_policy: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeProfile {
     pub schema_version: u32,
@@ -194,11 +205,46 @@ pub struct NodeProfile {
     pub max_knowledge_gb: f64,
     pub trusted_providers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advanced_tuning: Option<AdvancedTuning>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster_secret: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credentials_revealed: Option<bool>,
+}
+
+impl NodeProfile {
+    /// Validate core invariants before persisting or applying a `NodeProfile`.
+    pub fn validate(&self) -> Result<()> {
+        if self.schema_version == 0 {
+            bail!("node profile schema_version must be >= 1");
+        }
+        if self.selected_model_id.trim().is_empty() {
+            bail!("node profile selected_model_id must not be empty");
+        }
+        if self.provider_id.trim().is_empty() {
+            bail!("node profile provider_id must not be empty");
+        }
+        if !self.contribute_ram_gb.is_finite() || self.contribute_ram_gb < 0.5 {
+            bail!("node profile contribute_ram_gb must be a finite number >= 0.5");
+        }
+        if !self.contribute_vram_gb.is_finite() || self.contribute_vram_gb < 0.0 {
+            bail!("node profile contribute_vram_gb must be a finite number >= 0.0");
+        }
+        if self.rayon_num_threads == 0 {
+            bail!("node profile rayon_num_threads must be >= 1");
+        }
+        if let Some(layers) = self
+            .layers
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            crate::cli::parse_layer_spec(layers).map_err(anyhow::Error::msg)?;
+        }
+        Ok(())
+    }
 }
 
 /// Hardware + network capacity scanner for onboarding and live gateway advice.
@@ -1289,6 +1335,7 @@ pub fn rotate_cluster_secret_in_profile(data_dir: &Path) -> Result<(PathBuf, Str
 /// Atomically write `<data_dir>/node-profile.json` (`0600` on Unix), preserving any
 /// persisted `api_token`, `cluster_secret`, and `credentials_revealed` state when unset in `profile`.
 pub fn save_node_profile(data_dir: &Path, profile: &NodeProfile) -> Result<PathBuf> {
+    profile.validate()?;
     let mut to_save = profile.clone();
     if to_save.api_token.is_none() {
         to_save.api_token = load_api_token_from_profile(data_dir)?;
@@ -1329,6 +1376,7 @@ pub fn load_node_profile(data_dir: &Path) -> Result<Option<NodeProfile>> {
     }
     let profile = serde_json::from_value::<NodeProfile>(raw)
         .with_context(|| format!("parsing node profile {}", path.display()))?;
+    profile.validate()?;
     Ok(Some(profile))
 }
 

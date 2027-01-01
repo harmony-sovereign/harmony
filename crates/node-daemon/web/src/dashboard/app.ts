@@ -35,7 +35,9 @@ const connBadgeEl = mustGetElementById("connection-badge");
 const connDotEl = document.getElementById("connection-dot");
 const metricsSearchEl = document.getElementById("metrics-search") as HTMLInputElement | null;
 const metricsCategoryEl = document.getElementById("metrics-category") as HTMLSelectElement | null;
-const wizard = new SetupWizardController();
+const wizard = new SetupWizardController({
+  onUnauthorized: () => authModal.requireAuth(),
+});
 
 const history: TelemetryHistoryPoint[] = [];
 const peerCounters = new Map<string, PeerCounterSample>();

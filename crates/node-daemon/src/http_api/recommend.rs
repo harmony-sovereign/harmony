@@ -7,8 +7,8 @@ use crate::cli::{parse_layer_spec, LayerSpec};
 use crate::orchestrator::model_catalog::{builtin_model_catalog, WorkloadKind};
 use crate::orchestrator::model_providers::ProviderRegistry;
 use crate::orchestrator::scanner::{
-    load_node_profile, propose_setup, save_node_profile, NodeCommandSpec, NodeProfile,
-    ResourcePreset, SetupRecommendation, SwarmScanner,
+    load_node_profile, propose_setup, save_node_profile, AdvancedTuning, NodeCommandSpec,
+    NodeProfile, ResourcePreset, SetupRecommendation, SwarmScanner,
 };
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
@@ -59,6 +59,8 @@ pub struct SaveProfileRequest {
     pub rag_max_context_tokens: usize,
     pub max_knowledge_gb: Option<f64>,
     pub trusted_providers: Option<Vec<String>>,
+    #[serde(default)]
+    pub advanced_tuning: Option<AdvancedTuning>,
 }
 
 fn parse_preset_str(raw: &str) -> Option<ResourcePreset> {
@@ -399,6 +401,7 @@ pub(super) async fn post_swarm_profile(
         rag_max_context_tokens: req.rag_max_context_tokens,
         max_knowledge_gb: req.max_knowledge_gb.unwrap_or(baseline.max_knowledge_gb),
         trusted_providers: registry.enabled_ids(),
+        advanced_tuning: req.advanced_tuning,
         api_token: None,
         cluster_secret: None,
         credentials_revealed: None,

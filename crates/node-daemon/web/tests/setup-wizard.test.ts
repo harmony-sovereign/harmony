@@ -814,5 +814,102 @@ describe("SetupWizardModel unit checks", () => {
     expect(moeGpuOnlyBadges.offloadIsArmedNoOp).toBe(true);
     expect(moeGpuOnlyBadges.offloadBadge).toBe("Armed (no-op with gpu-only)");
   });
+
+  it("renders server-derived model/peer strings safely via textContent without XSS injection", async () => {
+    mountWizardDom();
+    vi.restoreAllMocks();
+    const xssRec = makeRec({
+      recommended_models: [
+        {
+          ...makeRec().recommended_models[0]!,
+          display_name: '<img src=x onerror="alert(1)">',
+          repo_id: 'org/<script>window.__xss=1</script>',
+          repo_url: "javascript:alert(1)",
+        },
+      ],
+    });
+    xssRec.scan.mesh.peers = [
+      {
+        peer_id: "peer-xss-1234",
+        listen_addr: "127.0.0.1:7777",
+        host_ip: '<script>evil()</script>',
+        available_ram_mb: 8192,
+        available_vram_mb: 0,
+        rtt_ms: 1.5,
+        layer_range: { start: 0, end: 28 },
+        total_layers: 28,
+        advertised_models: [],
+      },
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((url: string) => {
+        if (url.includes("/readyz")) {
+          return Promise.resolve(new Response(JSON.stringify({ ready: true }), { status: 200 }));
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify(xssRec), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }),
+    );
+
+    const controller = new SetupWizardController();
+    await controller.initOnBoot();
+
+    expect(document.querySelectorAll("script, img[src='x']").length).toBe(0);
+    const modelsTable = document.getElementById("wizard-models-table") as HTMLElement;
+    expect(modelsTable.textContent).toContain('<img src=x onerror="alert(1)">');
+    const link = modelsTable.querySelector("a.wizard-repo-link") as HTMLAnchorElement;
+    expect(link.getAttribute("href")).toBe("#");
+    const hwTable = document.getElementById("wizard-hardware-table") as HTMLElement;
+    expect(hwTable.textContent).toContain("<script>evil()</script>");
+  });
+
+  it("handles 401 unauthorized by invoking onUnauthorized and prevents double-submit during save", async () => {
+    mountWizardDom();
+    vi.restoreAllMocks();
+    const onUnauthorized = vi.fn();
+    let resolveSave!: (res: Response) => void;
+    let saveCalls = 0;
+
+    const fetchMock = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      if (url.includes("/readyz")) {
+        return Promise.resolve(new Response(JSON.stringify({ ready: true }), { status: 200 }));
+      }
+      if (url.includes("/v1/swarm/profile") && init?.method === "POST") {
+        saveCalls += 1;
+        return new Promise<Response>((resolve) => {
+          resolveSave = resolve;
+        });
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify(makeRec()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const controller = new SetupWizardController({ onUnauthorized });
+    await controller.initOnBoot();
+
+    const applyBtn = document.getElementById("wizard-apply-setup") as HTMLButtonElement;
+    applyBtn.click();
+    expect(applyBtn.disabled).toBe(true);
+    applyBtn.click();
+    expect(saveCalls).toBe(1);
+
+    resolveSave(new Response(JSON.stringify({ error: { message: "unauthorized" } }), { status: 401 }));
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(applyBtn.disabled).toBe(false);
+    expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    const statusEl = document.getElementById("wizard-status") as HTMLElement;
+    expect(statusEl.textContent).toContain("401");
+  });
 });
 

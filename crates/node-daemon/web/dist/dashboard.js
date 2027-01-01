@@ -15,11 +15,11 @@
     }
   };
   function mustGetElementById(id) {
-    const el = document.getElementById(id);
-    if (!el) {
+    const el2 = document.getElementById(id);
+    if (!el2) {
       throw new Error(`Expected DOM element #${id}`);
     }
-    return el;
+    return el2;
   }
   function normalizeHealthStatus(status) {
     const upper = String(status ?? "HEALTHY").toUpperCase();
@@ -1924,9 +1924,9 @@
     }
     const machineGroups = groupPeersByMachine(peers);
     machinesEl.innerHTML = machineGroups.map((g) => renderMachineCard(g, totalLayers, selectedPeerId2, peerCounters2)).join("");
-    for (const el of Array.from(machinesEl.querySelectorAll(".stage"))) {
-      el.addEventListener("click", () => {
-        const pid = el.dataset.peerId;
+    for (const el2 of Array.from(machinesEl.querySelectorAll(".stage"))) {
+      el2.addEventListener("click", () => {
+        const pid = el2.dataset.peerId;
         if (pid) selectPeer(pid);
       });
     }
@@ -2438,8 +2438,46 @@
     }
     return logical > 1 ? Math.max(1, Math.floor(logical / 2)) : 1;
   }
-  function escapeHtml2(raw) {
-    return raw.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== void 0) node.textContent = text;
+    return node;
+  }
+  function createAccelIconSvg(hasGpu) {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("width", "15");
+    svg.setAttribute("height", "15");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("aria-hidden", "true");
+    const rect = document.createElementNS(ns, "rect");
+    const path = document.createElementNS(ns, "path");
+    if (hasGpu) {
+      rect.setAttribute("x", "3");
+      rect.setAttribute("y", "6");
+      rect.setAttribute("width", "18");
+      rect.setAttribute("height", "12");
+      rect.setAttribute("rx", "2");
+      const circle = document.createElementNS(ns, "circle");
+      circle.setAttribute("cx", "9");
+      circle.setAttribute("cy", "12");
+      circle.setAttribute("r", "2.5");
+      path.setAttribute("d", "M15 10h3M15 14h3M7 18v2M17 18v2");
+      svg.append(rect, circle, path);
+    } else {
+      rect.setAttribute("x", "6");
+      rect.setAttribute("y", "6");
+      rect.setAttribute("width", "12");
+      rect.setAttribute("height", "12");
+      rect.setAttribute("rx", "1.5");
+      path.setAttribute("d", "M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4");
+      svg.append(rect, path);
+    }
+    return svg;
   }
   function copyText(text, statusEl, label) {
     if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
@@ -2463,8 +2501,6 @@
     a.remove();
     URL.revokeObjectURL(url);
   }
-  var GPU_ICON_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2"/><circle cx="9" cy="12" r="2.5"/><path d="M15 10h3M15 14h3M7 18v2M17 18v2"/></svg>`;
-  var CPU_ICON_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1.5"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>`;
   var SetupWizardController = class {
     overlayEl;
     openBtn;
@@ -2523,8 +2559,11 @@
     selectedModelId = "";
     activeCmdIndex = 0;
     commandsDrawerOpen = false;
+    isSaving = false;
+    onUnauthorized;
     engineSettings = { ...DEFAULT_ENGINE_SETTINGS };
-    constructor() {
+    constructor(options) {
+      this.onUnauthorized = options?.onUnauthorized;
       this.overlayEl = mustGetElementById("setup-wizard-overlay");
       this.openBtn = mustGetElementById("open-setup-wizard");
       this.closeBtn = mustGetElementById("wizard-close");
@@ -2787,11 +2826,16 @@
         this.applyRecommendation(rec, preferWorkloadTop);
         this.updateHeaderStatus();
       } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          this.statusEl.textContent = "Authentication required (401). Please sign in via Access and retry.";
+          this.onUnauthorized?.();
+          return;
+        }
         this.statusEl.textContent = err instanceof Error ? err.message : "Failed to fetch recommendation";
       }
     }
     async saveProfile(fromDetailed) {
-      if (!this.rec) return;
+      if (!this.rec || this.isSaving) return;
       const model = this.selectedModel() ?? this.rec.recommended_models[0];
       if (!model) {
         this.statusEl.textContent = "No eligible model selected.";
@@ -2820,13 +2864,23 @@
         max_knowledge_gb: this.rec.max_knowledge_gb,
         trusted_providers: this.rec.active_profile?.trusted_providers ?? ["huggingface"]
       };
+      this.isSaving = true;
+      this.applySetupBtn.disabled = true;
       this.statusEl.textContent = "Saving node-profile.json...";
       try {
         const saved = await apiSaveProfile(payload);
         this.applyRecommendation(saved);
         this.statusEl.textContent = `Saved profile (${model.repo_id}) - restart workers to reload weights.`;
       } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          this.statusEl.textContent = "Authentication required (401). Please sign in via Access and retry.";
+          this.onUnauthorized?.();
+          return;
+        }
         this.statusEl.textContent = err instanceof Error ? err.message : "Failed to save profile";
+      } finally {
+        this.isSaving = false;
+        this.applySetupBtn.disabled = false;
       }
     }
     applyRecommendation(rec, preferWorkloadTop = false) {
@@ -2951,28 +3005,34 @@
       const model = this.selectedModel() ?? rec.recommended_models[0];
       if (!model) {
         this.capacityBannerEl.textContent = rec.plain_english_summary;
-        if (this.layerMapEl) this.layerMapEl.innerHTML = "";
+        if (this.layerMapEl) this.layerMapEl.replaceChildren();
         return;
       }
       const compute = deriveClusterComputeSummary(rec, this.liveStatus, model);
-      const icon = compute.hasGpu ? GPU_ICON_SVG : CPU_ICON_SVG;
-      const unpinnedBadge = !isPinnedSha(this.engineSettings.hfRevision) ? `<span class="inline-amber-badge">Unpinned revision (main)</span>` : "";
-      this.capacityBannerEl.innerHTML = `
-      <div class="hero-headline-row">
-        <h3 class="hero-model-title">${escapeHtml2(model.repo_id)} \xB7 ${escapeHtml2(compute.acceleratorLabel)}</h3>
-      </div>
-      <div class="hero-meta-line">
-        <span class="hero-accel-icon">${icon}</span>
-        <span>${escapeHtml2(compute.throughputLabel)}</span>
-        <span aria-hidden="true">\xB7</span>
-        <span>${escapeHtml2(model.spdx_license)}</span>
-        <span aria-hidden="true">\xB7</span>
-        <span>${escapeHtml2(model.provider_badge)}</span>
-        <span aria-hidden="true">\xB7</span>
-        <span>${escapeHtml2(model.replica_tier_label)}</span>
-        ${unpinnedBadge}
-      </div>
-    `;
+      const headlineRow = el("div", "hero-headline-row");
+      headlineRow.append(el("h3", "hero-model-title", `${model.repo_id} \xB7 ${compute.acceleratorLabel}`));
+      const metaLine = el("div", "hero-meta-line");
+      const accelSpan = el("span", "hero-accel-icon");
+      accelSpan.append(createAccelIconSvg(compute.hasGpu));
+      const dot = () => {
+        const s = el("span", void 0, "\xB7");
+        s.setAttribute("aria-hidden", "true");
+        return s;
+      };
+      metaLine.append(
+        accelSpan,
+        el("span", void 0, compute.throughputLabel),
+        dot(),
+        el("span", void 0, model.spdx_license),
+        dot(),
+        el("span", void 0, model.provider_badge),
+        dot(),
+        el("span", void 0, model.replica_tier_label)
+      );
+      if (!isPinnedSha(this.engineSettings.hfRevision)) {
+        metaLine.append(el("span", "inline-amber-badge", "Unpinned revision (main)"));
+      }
+      this.capacityBannerEl.replaceChildren(headlineRow, metaLine);
       this.renderLayerMap(rec, model, compute.hasGpu);
     }
     renderLayerMap(rec, model, hasGpu) {
@@ -2997,132 +3057,185 @@
         });
       }
       const report = analyzeLayerCoverage(sliceInputs, totalLayers);
-      const segmentsHtml = [];
+      const header = el("div", "layer-map-header");
+      header.append(
+        el("span", void 0, `Layer Allocation Map (0..${report.totalLayers - 1})`),
+        el("span", "tabular-nums", `${report.coveredCount}/${report.totalLayers} covered`)
+      );
+      const bar = el("div", "layer-bar");
+      bar.setAttribute("role", "img");
+      bar.setAttribute(
+        "aria-label",
+        `Layer allocation map ${report.coveredCount} of ${report.totalLayers} layers covered`
+      );
       for (let i = 0; i < report.totalLayers; i += 1) {
         const owners = report.slices.map((s, idx) => ({ s, idx })).filter(({ s }) => i >= s.start && i < s.end);
         if (owners.length === 0) {
-          segmentsHtml.push(`<span class="layer-cell gap" title="Layer ${i}: missing"></span>`);
+          const cell = el("span", "layer-cell gap");
+          cell.title = `Layer ${i}: missing`;
+          bar.append(cell);
         } else if (owners.length > 1) {
-          segmentsHtml.push(
-            `<span class="layer-cell overlap" title="Layer ${i}: overlap (${owners.length} nodes)"></span>`
-          );
+          const cell = el("span", "layer-cell overlap");
+          cell.title = `Layer ${i}: overlap (${owners.length} nodes)`;
+          bar.append(cell);
         } else {
           const firstOwner = owners[0];
-          const color = SLICE_PALETTE[firstOwner.idx % SLICE_PALETTE.length];
-          segmentsHtml.push(
-            `<span class="layer-cell" style="background:${color}" title="Layer ${i}: ${escapeHtml2(firstOwner.s.label)}"></span>`
-          );
+          const cell = el("span", "layer-cell");
+          cell.style.background = SLICE_PALETTE[firstOwner.idx % SLICE_PALETTE.length] ?? "#059669";
+          cell.title = `Layer ${i}: ${firstOwner.s.label}`;
+          bar.append(cell);
         }
       }
-      const legendHtml = report.slices.map((s, idx) => {
-        const color = SLICE_PALETTE[idx % SLICE_PALETTE.length];
-        return `
-          <div class="layer-slice-item">
-            <span class="slice-swatch" style="background:${color}"></span>
-            <span class="slice-node">${escapeHtml2(s.label)}</span>
-            <span class="slice-range">${escapeHtml2(s.inclusiveLabel)}</span>
-            <code class="slice-cli">${escapeHtml2(s.cliFlag)}</code>
-          </div>
-        `;
-      }).join("");
-      const gapWarn = report.missingLayers.length ? `<div class="inline-validation error">Missing layers: ${report.missingLayers.join(", ")} (/readyz remains 503 warming_up)</div>` : "";
-      const overlapWarn = report.overlappingLayers.length ? `<div class="inline-validation warn">Overlapping layers: ${report.overlappingLayers.join(", ")}</div>` : "";
-      this.layerMapEl.innerHTML = `
-      <div class="layer-map-header">
-        <span>Layer Allocation Map (0..${report.totalLayers - 1})</span>
-        <span class="tabular-nums">${report.coveredCount}/${report.totalLayers} covered</span>
-      </div>
-      <div class="layer-bar" role="img" aria-label="Layer allocation map ${report.coveredCount} of ${report.totalLayers} layers covered">${segmentsHtml.join("")}</div>
-      <div class="layer-slice-legend">${legendHtml}</div>
-      ${gapWarn}
-      ${overlapWarn}
-    `;
+      const legend = el("div", "layer-slice-legend");
+      report.slices.forEach((s, idx) => {
+        const item = el("div", "layer-slice-item");
+        const swatch = el("span", "slice-swatch");
+        swatch.style.background = SLICE_PALETTE[idx % SLICE_PALETTE.length] ?? "#059669";
+        item.append(
+          swatch,
+          el("span", "slice-node", s.label),
+          el("span", "slice-range", s.inclusiveLabel),
+          el("code", "slice-cli", s.cliFlag)
+        );
+        legend.append(item);
+      });
+      const nodes = [header, bar, legend];
+      if (report.missingLayers.length) {
+        nodes.push(
+          el(
+            "div",
+            "inline-validation error",
+            `Missing layers: ${report.missingLayers.join(", ")} (/readyz remains 503 warming_up)`
+          )
+        );
+      }
+      if (report.overlappingLayers.length) {
+        nodes.push(
+          el(
+            "div",
+            "inline-validation warn",
+            `Overlapping layers: ${report.overlappingLayers.join(", ")}`
+          )
+        );
+      }
+      this.layerMapEl.replaceChildren(...nodes);
     }
     renderGuidedSummary(rec) {
       if (!this.guidedSummaryEl) return;
       const model = this.selectedModel() ?? rec.recommended_models[0];
       const badges = getEngineStateBadges(model, this.engineSettings);
       const revLabel = isPinnedSha(this.engineSettings.hfRevision) ? this.engineSettings.hfRevision.slice(0, 10) : "main (unpinned)";
-      this.guidedSummaryEl.innerHTML = `
-      <div class="guided-row">
-        <span class="guided-label">Placement</span>
-        <span class="guided-value">Layers: <code>${escapeHtml2(this.layersInputEl.value.trim() || "auto")}</code> \xB7 Spillover: <code>${escapeHtml2(this.engineSettings.spilloverPolicy)}</code> \xB7 Offload: <code>${escapeHtml2(this.engineSettings.offloadMode)}</code></span>
-      </div>
-      <div class="guided-row">
-        <span class="guided-label">Network</span>
-        <span class="guided-value">Wire: <code>${escapeHtml2(this.engineSettings.wireQuant === "int8" ? "aswt-int8" : this.engineSettings.wireQuant)}</code> \xB7 Revision: <code>${escapeHtml2(revLabel)}</code></span>
-      </div>
-      <div class="guided-row">
-        <span class="guided-label">MoE Engine</span>
-        <span class="guided-value">${escapeHtml2(badges.moeBadge)} (split: <code>${escapeHtml2(this.engineSettings.moeSplitMode)}</code>, repack: <code>${escapeHtml2(this.engineSettings.moeCpuRepack)}</code>, replicas: <code>${this.engineSettings.moeExpertReplicas}</code>)</span>
-      </div>
-    `;
+      const makeRow = (label, parts) => {
+        const row = el("div", "guided-row");
+        const val = el("span", "guided-value");
+        for (const p of parts) {
+          val.append(typeof p === "string" ? document.createTextNode(p) : p);
+        }
+        row.append(el("span", "guided-label", label), val);
+        return row;
+      };
+      const wireMode = this.engineSettings.wireQuant === "int8" ? "aswt-int8" : this.engineSettings.wireQuant;
+      this.guidedSummaryEl.replaceChildren(
+        makeRow("Placement", [
+          "Layers: ",
+          el("code", void 0, this.layersInputEl.value.trim() || "auto"),
+          " \xB7 Spillover: ",
+          el("code", void 0, this.engineSettings.spilloverPolicy),
+          " \xB7 Offload: ",
+          el("code", void 0, this.engineSettings.offloadMode)
+        ]),
+        makeRow("Network", [
+          "Wire: ",
+          el("code", void 0, wireMode),
+          " \xB7 Revision: ",
+          el("code", void 0, revLabel)
+        ]),
+        makeRow("MoE Engine", [
+          `${badges.moeBadge} (split: `,
+          el("code", void 0, this.engineSettings.moeSplitMode),
+          ", repack: ",
+          el("code", void 0, this.engineSettings.moeCpuRepack),
+          ", replicas: ",
+          el("code", void 0, String(this.engineSettings.moeExpertReplicas)),
+          ")"
+        ])
+      );
     }
     renderHardwareTable(rec) {
       const host = rec.scan.local_host;
-      const gpuLines = host.gpus.length ? host.gpus.map(
-        (g) => `${escapeHtml2(g.vendor)} ${escapeHtml2(g.name)} (${g.usable_vram_mb} MB usable / ${g.display_reserve_mb} MB reserve)`
-      ).join("<br />") : "CPU / TurboQuant only";
       const gapText = rec.scan.mesh.uncovered_gaps.length ? rec.scan.mesh.uncovered_gaps.map((g) => `[${g.start}..${g.end})`).join(", ") : "None";
-      const peerRows = rec.scan.mesh.peers.map(
-        (p) => `
-          <tr>
-            <td>${escapeHtml2(p.peer_id.slice(0, 12))}</td>
-            <td>${escapeHtml2(p.host_ip)}</td>
-            <td>${p.rtt_ms !== null ? `${p.rtt_ms.toFixed(1)} ms` : "--"}</td>
-            <td>${Math.round(p.available_ram_mb / 1024)} GB RAM / ${Math.round(p.available_vram_mb / 1024)} GB VRAM</td>
-            <td>[${p.layer_range.start}..${p.layer_range.end})</td>
-          </tr>
-        `
-      ).join("");
       const physicalCores = resolvePhysicalCores(host);
-      this.hardwareTableEl.innerHTML = `
-      <div class="mono">
-        Local: ${physicalCores}P/${host.logical_cores}L cores |
-        ${Math.round(host.available_ram_mb / 1024)} GB free RAM |
-        ${host.free_disk_gb.toFixed(1)} GB free disk |
-        Gaps: ${escapeHtml2(gapText)}
-      </div>
-      <div class="mono">GPU: ${gpuLines}</div>
-      ${peerRows ? `<div class="wizard-table-wrap"><table><thead><tr><th>Peer</th><th>Host IP</th><th>RTT</th><th>Memory</th><th>Layers</th></tr></thead><tbody>${peerRows}</tbody></table></div>` : `<div class="mono">No remote mesh peers discovered yet (seed mode).</div>`}
-    `;
+      const summaryEl = el(
+        "div",
+        "mono",
+        `Local: ${physicalCores}P/${host.logical_cores}L cores | ${Math.round(host.available_ram_mb / 1024)} GB free RAM | ${host.free_disk_gb.toFixed(1)} GB free disk | Gaps: ${gapText}`
+      );
+      const gpuEl = el("div", "mono");
+      gpuEl.append(document.createTextNode("GPU: "));
+      if (host.gpus.length) {
+        host.gpus.forEach((g, idx) => {
+          if (idx > 0) gpuEl.append(document.createElement("br"));
+          gpuEl.append(
+            document.createTextNode(
+              `${g.vendor} ${g.name} (${g.usable_vram_mb} MB usable / ${g.display_reserve_mb} MB reserve)`
+            )
+          );
+        });
+      } else {
+        gpuEl.append(document.createTextNode("CPU / TurboQuant only"));
+      }
+      let meshEl;
+      if (rec.scan.mesh.peers.length) {
+        const wrap = el("div", "wizard-table-wrap");
+        const table = el("table");
+        const thead = el("thead");
+        const headRow = el("tr");
+        for (const h of ["Peer", "Host IP", "RTT", "Memory", "Layers"]) {
+          headRow.append(el("th", void 0, h));
+        }
+        thead.append(headRow);
+        const tbody = el("tbody");
+        for (const p of rec.scan.mesh.peers) {
+          const tr = el("tr");
+          tr.append(
+            el("td", void 0, p.peer_id.slice(0, 12)),
+            el("td", void 0, p.host_ip),
+            el("td", void 0, p.rtt_ms !== null ? `${p.rtt_ms.toFixed(1)} ms` : "--"),
+            el(
+              "td",
+              void 0,
+              `${Math.round(p.available_ram_mb / 1024)} GB RAM / ${Math.round(p.available_vram_mb / 1024)} GB VRAM`
+            ),
+            el("td", void 0, `[${p.layer_range.start}..${p.layer_range.end})`)
+          );
+          tbody.append(tr);
+        }
+        table.append(thead, tbody);
+        wrap.append(table);
+        meshEl = wrap;
+      } else {
+        meshEl = el("div", "mono", "No remote mesh peers discovered yet (seed mode).");
+      }
+      this.hardwareTableEl.replaceChildren(summaryEl, gpuEl, meshEl);
     }
     renderModelsTable(rec) {
-      const rows = rec.recommended_models.map((m) => {
-        const checked = m.model_id === this.selectedModelId ? "checked" : "";
-        const execLabel = m.execution_mode === "native_slice" ? "Native Slice" : "Local Runtime";
-        const authTag = m.requires_hf_token ? `<span class="wizard-badge warn">HF_TOKEN Required</span>` : "";
-        const parenIdx = m.replica_tier_label.indexOf(" (");
-        const replicaHead = parenIdx > 0 ? m.replica_tier_label.slice(0, parenIdx) : m.replica_tier_label;
-        const replicaSub = parenIdx > 0 ? m.replica_tier_label.slice(parenIdx + 2).replace(/\)$/, "") : "";
-        return `
-          <tr data-model-row="${escapeHtml2(m.model_id)}">
-            <td><input type="radio" name="wizard-model-choice" value="${escapeHtml2(m.model_id)}" ${checked} /></td>
-            <td>
-              <strong>${escapeHtml2(m.display_name)}</strong>
-              <div><a class="wizard-repo-link" href="${escapeHtml2(m.repo_url)}" target="_blank" rel="noreferrer">${escapeHtml2(m.repo_id)}</a></div>
-            </td>
-            <td>
-              <div class="replica-status">
-                <strong>${escapeHtml2(replicaHead)}</strong>
-                ${replicaSub ? `<span class="muted-subtext">${escapeHtml2(replicaSub)}</span>` : ""}
-              </div>
-            </td>
-            <td><div class="wizard-badge-stack"><span class="wizard-badge">${execLabel}</span>${authTag}</div></td>
-            <td><span class="muted-subtext">${escapeHtml2(m.estimated_tok_per_sec_band)}</span></td>
-            <td><span class="wizard-badge">${escapeHtml2(m.spdx_license)}</span></td>
-          </tr>
-        `;
-      }).join("");
-      this.modelsTableEl.innerHTML = `
-      <table>
-        <thead>
-          <tr><th>Pick</th><th>Model</th><th>Replica Tier</th><th>Execution</th><th>Est. Speed</th><th>License</th></tr>
-        </thead>
-        <tbody>${rows}</tbody>
-      </table>
-    `;
-      for (const radio of this.modelsTableEl.querySelectorAll('input[name="wizard-model-choice"]')) {
+      const table = el("table");
+      const thead = el("thead");
+      const headRow = el("tr");
+      for (const h of ["Pick", "Model", "Replica Tier", "Execution", "Est. Speed", "License"]) {
+        headRow.append(el("th", void 0, h));
+      }
+      thead.append(headRow);
+      const tbody = el("tbody");
+      for (const m of rec.recommended_models) {
+        const tr = el("tr");
+        tr.dataset.modelRow = m.model_id;
+        const pickTd = el("td");
+        const radio = el("input");
+        radio.type = "radio";
+        radio.name = "wizard-model-choice";
+        radio.value = m.model_id;
+        radio.checked = m.model_id === this.selectedModelId;
         radio.addEventListener("change", () => {
           this.selectedModelId = radio.value;
           this.activeCmdIndex = 0;
@@ -3131,7 +3244,44 @@
           this.renderGuidedSummary(rec);
           this.renderCommandsAndEndpoints(rec);
         });
+        pickTd.append(radio);
+        const modelTd = el("td");
+        const linkWrap = el("div");
+        const link = el("a", "wizard-repo-link", m.repo_id);
+        if (/^https?:\/\//i.test(m.repo_url)) {
+          link.href = m.repo_url;
+        } else {
+          link.href = "#";
+        }
+        link.target = "_blank";
+        link.rel = "noreferrer";
+        linkWrap.append(link);
+        modelTd.append(el("strong", void 0, m.display_name), linkWrap);
+        const parenIdx = m.replica_tier_label.indexOf(" (");
+        const replicaHead = parenIdx > 0 ? m.replica_tier_label.slice(0, parenIdx) : m.replica_tier_label;
+        const replicaSub = parenIdx > 0 ? m.replica_tier_label.slice(parenIdx + 2).replace(/\)$/, "") : "";
+        const tierTd = el("td");
+        const replicaStatus = el("div", "replica-status");
+        replicaStatus.append(el("strong", void 0, replicaHead));
+        if (replicaSub) replicaStatus.append(el("span", "muted-subtext", replicaSub));
+        tierTd.append(replicaStatus);
+        const execLabel = m.execution_mode === "native_slice" ? "Native Slice" : "Local Runtime";
+        const execTd = el("td");
+        const badgeStack = el("div", "wizard-badge-stack");
+        badgeStack.append(el("span", "wizard-badge", execLabel));
+        if (m.requires_hf_token) {
+          badgeStack.append(el("span", "wizard-badge warn", "HF_TOKEN Required"));
+        }
+        execTd.append(badgeStack);
+        const speedTd = el("td");
+        speedTd.append(el("span", "muted-subtext", m.estimated_tok_per_sec_band));
+        const licTd = el("td");
+        licTd.append(el("span", "wizard-badge", m.spdx_license));
+        tr.append(pickTd, modelTd, tierTd, execTd, speedTd, licTd);
+        tbody.append(tr);
       }
+      table.append(thead, tbody);
+      this.modelsTableEl.replaceChildren(table);
     }
     renderCommandsAndEndpoints(rec) {
       const model = this.selectedModel();
@@ -3145,9 +3295,17 @@
         this.shellTarget
       );
       if (this.activeCmdIndex >= commands.length) this.activeCmdIndex = 0;
-      this.cmdTabsEl.innerHTML = commands.map(
-        (cmd, idx) => `<button type="button" class="mode-btn ${idx === this.activeCmdIndex ? "active" : ""}" data-cmd-index="${idx}">${escapeHtml2(cmd.label)}</button>`
-      ).join("");
+      const cmdButtons = commands.map((cmd, idx) => {
+        const btn = el("button", `mode-btn ${idx === this.activeCmdIndex ? "active" : ""}`.trim(), cmd.label);
+        btn.type = "button";
+        btn.dataset.cmdIndex = String(idx);
+        btn.addEventListener("click", () => {
+          this.activeCmdIndex = idx;
+          this.renderCommandsAndEndpoints(rec);
+        });
+        return btn;
+      });
+      this.cmdTabsEl.replaceChildren(...cmdButtons);
       const activeCommand = commands[this.activeCmdIndex]?.command ?? "";
       this.cmdPreviewEl.textContent = activeCommand;
       if (this.secretHintEl) {
@@ -3160,12 +3318,6 @@
           this.secretHintEl.hidden = true;
         }
       }
-      for (const btn of this.cmdTabsEl.querySelectorAll("[data-cmd-index]")) {
-        btn.addEventListener("click", () => {
-          this.activeCmdIndex = Number(btn.dataset.cmdIndex ?? 0);
-          this.renderCommandsAndEndpoints(rec);
-        });
-      }
       const eps = resolveDynamicEndpoints(rec.endpoints, this.liveStatus);
       const pills = [
         ["OpenAI Chat", eps.chat_completions_url],
@@ -3173,16 +3325,16 @@
         ["A2A Tasks", eps.a2a_tasks_url],
         ["MCP Server", eps.mcp_stdio_command]
       ];
-      this.endpointsListEl.innerHTML = pills.map(
-        ([label, value], idx) => `<button type="button" class="chip" data-copy-ep="${idx}">${escapeHtml2(label)}: ${escapeHtml2(value)}</button>`
-      ).join("");
-      for (const btn of this.endpointsListEl.querySelectorAll("[data-copy-ep]")) {
+      const epButtons = pills.map(([label, value], idx) => {
+        const btn = el("button", "chip", `${label}: ${value}`);
+        btn.type = "button";
+        btn.dataset.copyEp = String(idx);
         btn.addEventListener("click", () => {
-          const idx = Number(btn.dataset.copyEp ?? 0);
-          const item = pills[idx];
-          if (item) copyText(item[1], this.statusEl, item[0]);
+          copyText(value, this.statusEl, label);
         });
-      }
+        return btn;
+      });
+      this.endpointsListEl.replaceChildren(...epButtons);
     }
     downloadLauncher() {
       if (!this.rec) return;
@@ -3222,7 +3374,9 @@
   var connDotEl = document.getElementById("connection-dot");
   var metricsSearchEl = document.getElementById("metrics-search");
   var metricsCategoryEl = document.getElementById("metrics-category");
-  var wizard = new SetupWizardController();
+  var wizard = new SetupWizardController({
+    onUnauthorized: () => authModal.requireAuth()
+  });
   var history = [];
   var peerCounters = /* @__PURE__ */ new Map();
   var prevForwards = /* @__PURE__ */ new Map();

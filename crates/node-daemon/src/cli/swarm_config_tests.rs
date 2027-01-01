@@ -413,6 +413,7 @@ fn resolve_unified_enforces_cli_env_worker_toml_config_toml_node_profile_default
         rag_max_context_tokens: 2048,
         max_knowledge_gb: 1.0,
         trusted_providers: vec![],
+        advanced_tuning: None,
         api_token: None,
         cluster_secret: None,
         credentials_revealed: None,

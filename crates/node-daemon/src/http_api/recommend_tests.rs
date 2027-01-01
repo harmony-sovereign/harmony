@@ -314,3 +314,218 @@ async fn test_air_gapped_recommend_and_profile_block_remote_providers() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn test_post_profile_rejects_invalid_json_vram_threads_knowledge_layers_and_models() {
+    let dir = temp_data_dir("validation_matrix");
+    let state = test_state(Some("tok".into()))
+        .await
+        .with_onboarding_options(
+            dir.clone(),
+            vec!["huggingface".into()],
+            "127.0.0.1:8787".into(),
+        );
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::AUTHORIZATION,
+        HeaderValue::from_static("Bearer tok"),
+    );
+
+    // Unauth POST -> 401
+    let unauth_post = post_swarm_profile(
+        State(state.clone()),
+        None,
+        HeaderMap::new(),
+        Bytes::from_static(b"{}"),
+    )
+    .await;
+    assert_eq!(unauth_post.status(), StatusCode::UNAUTHORIZED);
+
+    // Invalid JSON -> 400
+    let bad_json = post_swarm_profile(
+        State(state.clone()),
+        None,
+        headers.clone(),
+        Bytes::from_static(b"{not-json"),
+    )
+    .await;
+    assert_eq!(bad_json.status(), StatusCode::BAD_REQUEST);
+
+    let bad_payloads = [
+        serde_json::json!({
+            "workload": "coding", "preset": "balanced", "selected_model_id": "qwen2.5-coder-7b",
+            "contribute_ram_gb": 4.0, "contribute_vram_gb": -1.0, "rag_max_context_tokens": 2048
+        }),
+        serde_json::json!({
+            "workload": "coding", "preset": "balanced", "selected_model_id": "qwen2.5-coder-7b",
+            "contribute_ram_gb": 4.0, "contribute_vram_gb": 0.0, "rayon_num_threads": 0, "rag_max_context_tokens": 2048
+        }),
+        serde_json::json!({
+            "workload": "coding", "preset": "balanced", "selected_model_id": "qwen2.5-coder-7b",
+            "contribute_ram_gb": 4.0, "contribute_vram_gb": 0.0, "max_knowledge_gb": 0.0, "rag_max_context_tokens": 2048
+        }),
+        serde_json::json!({
+            "workload": "coding", "preset": "balanced", "selected_model_id": "qwen2.5-coder-7b",
+            "contribute_ram_gb": 4.0, "contribute_vram_gb": 0.0, "layers": "bad-spec", "rag_max_context_tokens": 2048
+        }),
+        serde_json::json!({
+            "workload": "coding", "preset": "balanced", "selected_model_id": "nonexistent-model",
+            "contribute_ram_gb": 4.0, "contribute_vram_gb": 0.0, "rag_max_context_tokens": 2048
+        }),
+        serde_json::json!({
+            "workload": "coding", "preset": "balanced", "selected_model_id": "ollama-qwen2.5-coder-7b",
+            "contribute_ram_gb": 4.0, "contribute_vram_gb": 0.0, "rag_max_context_tokens": 2048
+        }),
+        serde_json::json!({
+            "workload": "coding", "preset": "balanced", "selected_model_id": "qwen2.5-coder-7b",
+            "contribute_ram_gb": 4.0, "contribute_vram_gb": 0.0, "rag_max_context_tokens": 2048,
+            "trusted_providers": ["evil-provider"]
+        }),
+    ];
+
+    for payload in bad_payloads {
+        let resp = post_swarm_profile(
+            State(state.clone()),
+            None,
+            headers.clone(),
+            Bytes::from(serde_json::to_vec(&payload).unwrap()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "payload: {payload}");
+    }
+
+    // Valid with advanced_tuning + light preset
+    let ok = post_swarm_profile(
+        State(state.clone()),
+        None,
+        headers.clone(),
+        Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "workload": "general",
+                "preset": "light",
+                "selected_model_id": "qwen2.5-7b",
+                "contribute_ram_gb": 4.0,
+                "contribute_vram_gb": 0.0,
+                "rag_max_context_tokens": 1500,
+                "advanced_tuning": {
+                    "moe": "auto",
+                    "kv_quant": "turbo",
+                    "performance_policy": "balanced"
+                }
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+
+    // Corrupt node-profile.json causes GET /v1/swarm/recommend to return 500
+    std::fs::write(dir.join("node-profile.json"), b"{corrupt").unwrap();
+    let corrupt_get = get_swarm_recommend(
+        State(state),
+        None,
+        "/v1/swarm/recommend?preset=light".parse::<Uri>().unwrap(),
+        headers,
+    )
+    .await;
+    assert_eq!(corrupt_get.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_get_recommend_with_saved_profile_redacts_secrets_and_air_gap_fallback() {
+    let dir = temp_data_dir("saved_redact");
+    let mut profile = crate::orchestrator::scanner::NodeProfile {
+        schema_version: 1,
+        updated_at_unix_ms: 1_700_000_000_000,
+        workload: WorkloadKind::Coding,
+        preset: ResourcePreset::Balanced,
+        selected_model_id: "qwen2.5-coder-7b".into(),
+        provider_id: "huggingface".into(),
+        repo_id: "Qwen/Qwen2.5-Coder-7B-Instruct".into(),
+        contribute_ram_gb: 8.0,
+        contribute_vram_gb: 0.0,
+        rayon_num_threads: 4,
+        layers: Some("0-14".into()),
+        rag_max_context_tokens: 2560,
+        max_knowledge_gb: 5.0,
+        trusted_providers: vec!["huggingface".into()],
+        advanced_tuning: None,
+        api_token: Some("secret-api-tok".into()),
+        cluster_secret: Some("secret-cluster-sec".into()),
+        credentials_revealed: Some(false),
+    };
+    crate::orchestrator::scanner::save_node_profile(&dir, &profile).unwrap();
+
+    let state = test_state(None).await.with_onboarding_options(
+        dir.clone(),
+        vec!["huggingface".into()],
+        "127.0.0.1:8787".into(),
+    );
+
+    // GET without query params inherits saved profile & redacts secrets
+    let resp = get_swarm_recommend(
+        State(state.clone()),
+        None,
+        "/v1/swarm/recommend?extra=ignored".parse::<Uri>().unwrap(),
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let rec: SetupRecommendation = serde_json::from_slice(&body).unwrap();
+    assert!(rec.is_configured);
+    let active = rec.active_profile.unwrap();
+    assert!(active.api_token.is_none());
+    assert!(active.cluster_secret.is_none());
+    assert!(active.credentials_revealed.is_none());
+
+    // Invalid trusted_providers in state returns 400
+    let bad_state = test_state(None).await.with_onboarding_options(
+        dir.clone(),
+        vec!["nonexistent-provider".into()],
+        "127.0.0.1:8787".into(),
+    );
+    profile.trusted_providers.clear();
+    crate::orchestrator::scanner::save_node_profile(&dir, &profile).unwrap();
+    let bad_prov = get_swarm_recommend(
+        State(bad_state),
+        None,
+        "/v1/swarm/recommend".parse::<Uri>().unwrap(),
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(bad_prov.status(), StatusCode::BAD_REQUEST);
+
+    // Air-gapped POST without explicit trusted_providers sanitizes state providers
+    let air_state = test_state(None)
+        .await
+        .with_onboarding_options(
+            dir.clone(),
+            vec!["huggingface".into()],
+            "127.0.0.1:8787".into(),
+        )
+        .with_air_gapped(true);
+    let air_post = post_swarm_profile(
+        State(air_state),
+        None,
+        HeaderMap::new(),
+        Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "workload": "coding",
+                "preset": "balanced",
+                "selected_model_id": "qwen2.5-coder-7b",
+                "contribute_ram_gb": 8.0,
+                "contribute_vram_gb": 0.0,
+                "rag_max_context_tokens": 2048
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(air_post.status(), StatusCode::BAD_REQUEST);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -120,6 +120,7 @@ fn build_profile_from_rec(
         rag_max_context_tokens: rec.rag_max_context_tokens,
         max_knowledge_gb: rec.max_knowledge_gb,
         trusted_providers,
+        advanced_tuning: None,
         api_token: None,
         cluster_secret: None,
         credentials_revealed: None,
