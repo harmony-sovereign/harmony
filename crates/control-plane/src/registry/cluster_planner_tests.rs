@@ -11,6 +11,7 @@ fn qwen25_1_5b_spec() -> ClusterModelSpec {
         per_layer_expert_bytes: vec![0; 28],
         kv_bytes_per_token_per_layer_fp16: 8192,
         model_hash: "Qwen2.5-Coder-1.5B-Instruct".into(),
+        expected_shard_roots: Vec::new(),
     }
 }
 
@@ -25,6 +26,7 @@ fn qwen3_30b_moe_spec() -> ClusterModelSpec {
         per_layer_expert_bytes: vec![360 * 1024 * 1024; 48],
         kv_bytes_per_token_per_layer_fp16: 4096,
         model_hash: "Qwen3-Coder-30B-A3B-Q4_K_M".into(),
+        expected_shard_roots: Vec::new(),
     }
 }
 

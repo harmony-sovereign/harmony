@@ -285,6 +285,10 @@ impl Orchestrator {
                             layers.start, layers.end
                         )
                     })?;
+                    // Publish the coordinator's resolved shard roots (indexed from the
+                    // sha256-verified HF cache) so joiners pin their P2P transfers to them.
+                    let pins = self.net.shard_catalog().shard_roots(repo_id);
+                    self.net.registry().set_coordinator_shard_pins(pins);
                     let path = cache_dir.clone();
                     let preference = candle_device_preference(&self.pledge, &self.config);
                     let has_sha256sums = compute_plane::SHA256SUMS_FILENAMES
@@ -407,6 +411,7 @@ impl Orchestrator {
                                 self.total_layers,
                                 early_exit_enabled,
                                 claim.as_ref().and_then(|c| c.split_donor_peer.as_deref()),
+                                &self.coordinator_shard_pins,
                             )
                             .await?;
                             let path = model_path.clone();
@@ -518,6 +523,7 @@ impl Orchestrator {
                             .unwrap_or("swarm-auto")
                             .to_string();
                         let catalog = self.net.shard_catalog().clone();
+                        let pin_model_id = model_id.clone();
                         let _ = tokio::task::spawn_blocking(move || {
                             let _ = catalog.register_dir(&model_id, &model_path);
                             if model_id != "swarm-auto" {
@@ -525,6 +531,10 @@ impl Orchestrator {
                             }
                         })
                         .await;
+                        // Publish the coordinator's resolved shard roots so joiners verify
+                        // P2P transfers against them instead of donor self-certification.
+                        let pins = self.net.shard_catalog().shard_roots(&pin_model_id);
+                        self.net.registry().set_coordinator_shard_pins(pins);
                     }
                 }
                 engine
@@ -797,6 +807,7 @@ impl Orchestrator {
                     self.cluster_model_spec.clone(),
                 );
                 if let Ok(resp) = self.net.request_cluster_assignment(&peer, req).await {
+                    self.coordinator_shard_pins = resp.expected_shard_roots.clone();
                     if let Some(remote_wq) = resp.wire_quant {
                         if remote_wq != self.config.wire_quant_mode {
                             bail!(
@@ -946,6 +957,7 @@ impl Orchestrator {
                 };
                 match self.net.request_cluster_assignment(peer, req).await {
                     Ok(resp) => {
+                        self.coordinator_shard_pins = resp.expected_shard_roots.clone();
                         if let Some(remote_wq) = resp.wire_quant {
                             if remote_wq != self.config.wire_quant_mode {
                                 bail!(

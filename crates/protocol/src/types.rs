@@ -947,6 +947,18 @@ pub struct LayerOverlap {
     pub host_ips: Vec<String>,
 }
 
+/// Coordinator-published content pin for one `.safetensors` / `.gguf` weight shard.
+///
+/// [`ClusterModelSpec::expected_shard_roots`] is the authority a `--p2p-weights`
+/// joiner verifies against: a shard is accepted only when its `shard_name` is pinned
+/// *and* the donor's verified BLAKE3 root and byte length agree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardRootPin {
+    pub shard_name: String,
+    pub total_bytes: u64,
+    pub root_blake3: [u8; 32],
+}
+
 /// Wire/planner-ready model memory specification (dense or MoE) without compute-plane deps.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterModelSpec {
@@ -958,6 +970,13 @@ pub struct ClusterModelSpec {
     pub per_layer_expert_bytes: Vec<u64>,
     pub kv_bytes_per_token_per_layer_fp16: u64,
     pub model_hash: String,
+    /// Expected per-shard BLAKE3 roots.
+    ///
+    /// Empty means "unpinned" (local/dev swarms keep the architecture-anchor identity
+    /// path); non-empty is a fail-closed allowlist: a P2P shard whose name is missing
+    /// from the set, or whose verified root/length disagrees, is rejected — the
+    /// joiner never falls back to an unpinned transfer.
+    pub expected_shard_roots: Vec<ShardRootPin>,
 }
 
 /// FNV-1a, 64-bit. Stable across platforms and releases (unlike `DefaultHasher`),

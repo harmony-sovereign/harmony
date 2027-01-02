@@ -913,6 +913,9 @@ pub(super) async fn build_engine(
                 per_layer_expert_bytes,
                 kv_bytes_per_token_per_layer_fp16: profile.kv_bytes_per_token_per_layer,
                 model_hash,
+                // Shard-root pins are published by `Orchestrator` once the local shard
+                // catalog has indexed the model directory.
+                expected_shard_roots: Vec::new(),
             }
         });
         info!(

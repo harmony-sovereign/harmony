@@ -11,6 +11,7 @@ fn test_model(total_layers: u16) -> ClusterModelSpec {
         per_layer_expert_bytes: vec![0; usize::from(total_layers)],
         kv_bytes_per_token_per_layer_fp16: 4096,
         model_hash: "test-model".into(),
+        expected_shard_roots: Vec::new(),
     }
 }
 

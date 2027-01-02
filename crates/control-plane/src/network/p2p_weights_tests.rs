@@ -111,14 +111,15 @@ async fn test_p2p_blake3_shard_swarming_verifies_chunks_and_rejects_corrupted_pe
         .fetch_shard_p2p(
             model_id,
             "../escape.safetensors",
-            &dir_c.join("bad.safetensors")
+            &dir_c.join("bad.safetensors"),
+            &[],
         )
         .await
         .is_err());
 
     let dest = dir_c.join(shard_name);
     let ok = peer_c
-        .fetch_shard_p2p(model_id, shard_name, &dest)
+        .fetch_shard_p2p(model_id, shard_name, &dest, &[])
         .await
         .unwrap();
     assert!(ok, "Peer C should recover shard from honest Peer A");
@@ -316,7 +317,12 @@ async fn test_fetch_shard_p2p_rejects_oversized_4tib_manifest_without_oom_or_par
 
     let dest = dir_c.join("model-00001-of-00002.safetensors");
     let ok = peer_c
-        .fetch_shard_p2p("org/oom-test", "model-00001-of-00002.safetensors", &dest)
+        .fetch_shard_p2p(
+            "org/oom-test",
+            "model-00001-of-00002.safetensors",
+            &dest,
+            &[],
+        )
         .await
         .unwrap();
     assert!(!ok, "malicious oversized manifests must be rejected");
@@ -380,7 +386,7 @@ async fn test_fetch_shard_p2p_streams_to_part_and_cleans_up_on_root_mismatch() {
 
     let dest = dir_c.join(shard_name);
     let ok = peer_c
-        .fetch_shard_p2p(model_id, shard_name, &dest)
+        .fetch_shard_p2p(model_id, shard_name, &dest, &[])
         .await
         .unwrap();
     assert!(!ok, "mismatched root_blake3 must fail verification");
@@ -406,4 +412,126 @@ fn is_valid_shard_name_accepts_gguf_and_safetensors_and_rejects_traversal() {
     assert!(!is_valid_shard_name("../escape.gguf"));
     assert!(!is_valid_shard_name("sub/model.gguf"));
     assert!(!is_valid_shard_name("model.bin"));
+}
+
+/// A coordinator pin with the right shard name and byte length but the wrong root must
+/// beat a perfectly self-consistent donor: `total_bytes` and the registration-level
+/// `total_layers` / `vocab_fingerprint` gates all agree, only the BLAKE3 root differs.
+#[tokio::test]
+async fn test_fetch_shard_p2p_rejects_root_that_differs_from_the_pin_even_when_totals_and_vocab_match(
+) {
+    let dir_a = temp_shard_dir("pinned-src");
+    let dir_c = temp_shard_dir("pinned-dst");
+    let model_id = "org/pinned-model";
+    let shard_name = "model-00001-of-00002.safetensors";
+    let payload: Vec<u8> = (0..(P2P_SHARD_CHUNK_BYTES as usize + 777))
+        .map(|i| ((i * 17 + 5) % 251) as u8)
+        .collect();
+    let shard_a = dir_a.join(shard_name);
+    std::fs::write(&shard_a, &payload).unwrap();
+
+    let peer_a = start_with(fast_cfg()).await;
+    peer_a
+        .shard_catalog()
+        .register_shard(model_id, shard_name, shard_a.clone())
+        .unwrap();
+    let peer_c = start_with(fast_cfg()).await;
+    peer_c.connect_bootstrap(&seed_addr(&peer_a)).await.unwrap();
+
+    let true_root = *blake3::hash(&payload).as_bytes();
+    let mut wrong_root = true_root;
+    wrong_root[0] ^= 0xFF;
+
+    // Same name, same length, different root: the donor is self-consistent but not pinned.
+    let mismatched_pin = vec![protocol::ShardRootPin {
+        shard_name: shard_name.to_string(),
+        total_bytes: payload.len() as u64,
+        root_blake3: wrong_root,
+    }];
+    let dest = dir_c.join(shard_name);
+    let rejected = peer_c
+        .fetch_shard_p2p(model_id, shard_name, &dest, &mismatched_pin)
+        .await
+        .unwrap();
+    assert!(
+        !rejected,
+        "a donor whose verified BLAKE3 root disagrees with the pin must be rejected"
+    );
+    assert!(!dest.exists());
+    assert!(
+        !dest.with_extension("safetensors.part").exists(),
+        "a rejected pinned transfer must not leave a .part file"
+    );
+
+    // With the true root pinned the very same donor is accepted.
+    let good_pin = vec![protocol::ShardRootPin {
+        shard_name: shard_name.to_string(),
+        total_bytes: payload.len() as u64,
+        root_blake3: true_root,
+    }];
+    let accepted = peer_c
+        .fetch_shard_p2p(model_id, shard_name, &dest, &good_pin)
+        .await
+        .unwrap();
+    assert!(accepted, "the pinned root must be accepted");
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+
+    peer_c.shutdown().await;
+    peer_a.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir_a);
+    let _ = std::fs::remove_dir_all(dir_c);
+}
+
+/// With a non-empty pin set, a shard that is not pinned is refused outright — the
+/// joiner never falls back to an unpinned transfer just because the donor is reachable.
+#[tokio::test]
+async fn test_fetch_shard_p2p_rejects_shard_missing_from_non_empty_pin_set() {
+    let dir_a = temp_shard_dir("unpinned-src");
+    let dir_c = temp_shard_dir("unpinned-dst");
+    let model_id = "org/pinned-model";
+    let shard_name = "model-00001-of-00002.safetensors";
+    let payload: Vec<u8> = (0..(P2P_SHARD_CHUNK_BYTES as usize + 321))
+        .map(|i| ((i * 13 + 3) % 251) as u8)
+        .collect();
+    let shard_a = dir_a.join(shard_name);
+    std::fs::write(&shard_a, &payload).unwrap();
+
+    let peer_a = start_with(fast_cfg()).await;
+    peer_a
+        .shard_catalog()
+        .register_shard(model_id, shard_name, shard_a.clone())
+        .unwrap();
+    let peer_c = start_with(fast_cfg()).await;
+    peer_c.connect_bootstrap(&seed_addr(&peer_a)).await.unwrap();
+
+    // A non-empty pin set that only covers a *different* shard.
+    let pins = vec![protocol::ShardRootPin {
+        shard_name: "model-00002-of-00002.safetensors".to_string(),
+        total_bytes: 1024,
+        root_blake3: [9u8; 32],
+    }];
+    let dest = dir_c.join(shard_name);
+    let fetched = peer_c
+        .fetch_shard_p2p(model_id, shard_name, &dest, &pins)
+        .await
+        .unwrap();
+    assert!(
+        !fetched,
+        "a shard absent from a non-empty pin set must not be fetched unpinned"
+    );
+    assert!(!dest.exists());
+    assert!(!dest.with_extension("safetensors.part").exists());
+
+    // The identical transfer succeeds once the pin set is empty (unpinned dev swarms).
+    let fetched_unpinned = peer_c
+        .fetch_shard_p2p(model_id, shard_name, &dest, &[])
+        .await
+        .unwrap();
+    assert!(fetched_unpinned, "an empty pin set keeps the unpinned path");
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+
+    peer_c.shutdown().await;
+    peer_a.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir_a);
+    let _ = std::fs::remove_dir_all(dir_c);
 }

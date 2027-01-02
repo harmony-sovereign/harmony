@@ -211,7 +211,7 @@ flowchart TB
         CACHE --> RLM
     end
 
-    subgraph Mesh["Mutual-TLS QUIC Mesh (UDP :7777, WIRE_VERSION = 5, ASWT Binary Frames)"]
+    subgraph Mesh["Mutual-TLS QUIC Mesh (UDP :7777, WIRE_VERSION = 6, ASWT Binary Frames)"]
         W0["Tensor-Slice Worker 1<br/>(contribute [0..14) · CandleSliceBackend)"]
         W1["Tensor-Slice Worker 2<br/>(contribute [14..28) · Fused Verify + Early Exit)"]
         EMB["Embedded Rust Contributor<br/>(harmony-node · In-Process Silo)"]
@@ -233,7 +233,7 @@ flowchart TB
     EMB --- S2
 ```
 
-For full protocol specifications — including `ASWT` zero-copy binary framing (`WIRE_VERSION = 5`), `DISCO` progressive speculation, `KVCompass`, P/D disaggregation, hot-swappable LoRA/DoRA streaming, sub-1.5s churn failover, and history-primed Byzantine execution audits — see [`ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`crates/protocol`](crates/protocol).
+For full protocol specifications — including `ASWT` zero-copy binary framing (`WIRE_VERSION = 6`), `DISCO` progressive speculation, `KVCompass`, P/D disaggregation, hot-swappable LoRA/DoRA streaming, sub-1.5s churn failover, and history-primed Byzantine execution audits — see [`ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`crates/protocol`](crates/protocol).
 
 ---
 

@@ -67,6 +67,7 @@ AGENTS.md
 plan.md
 PLAN.md
 plan-h02-h03.md
+/.clinerules/
 
 # --- Machine-specific Kubernetes local overlay ---
 deploy/k8s-local/

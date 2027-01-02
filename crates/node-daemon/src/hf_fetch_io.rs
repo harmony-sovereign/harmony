@@ -275,7 +275,9 @@ pub(super) async fn ensure_shard_downloaded(
     }
 
     let fetched_p2p = match p2p_net {
-        Some(net) => match net.fetch_shard_p2p(repo_id, shard, target).await {
+        // Hugging Face artifacts are anchored by the `.harmony-sha256.lock` /
+        // `SHA256SUMS` manifest verified below, so this path stays unpinned here.
+        Some(net) => match net.fetch_shard_p2p(repo_id, shard, target, &[]).await {
             Ok(hit) => hit,
             Err(e) => {
                 tracing::debug!(shard = %shard, error = %e, "P2P shard fetch missed; falling back to HF HTTP");

@@ -7,6 +7,7 @@ use crate::moe::{ExpertSplitDecision, DEFAULT_ACTIVATION_DECAY};
 use crate::offload::{InferencePhase, OffloadTelemetry};
 use crate::path_safety::GgufStorageMode;
 use protocol::moe::{CpuRepackMode, MoeLayerGeometry};
+use protocol::LayerRange;
 
 fn tiny_dense_config() -> CandleConfig {
     CandleConfig::from_hf_json(
@@ -22,8 +23,10 @@ fn dense_model_bypasses_moe_extension_with_zero_overhead() {
     let ext = MoeCandleExtension::try_new(
         &cfg,
         &profile,
-        0,
-        cfg.n_layers,
+        LayerRange {
+            start: 0,
+            end: cfg.n_layers,
+        },
         CpuRepackMode::Auto,
         GgufStorageMode::PureSafeReader,
         1024 * 1024,
@@ -68,8 +71,10 @@ fn moe_model_initializes_extension_and_records_telemetry() {
     let mut ext = MoeCandleExtension::try_new(
         &cfg,
         &profile,
-        0,
-        cfg.n_layers,
+        LayerRange {
+            start: 0,
+            end: cfg.n_layers,
+        },
         CpuRepackMode::Auto,
         GgufStorageMode::PureSafeReader,
         1024 * 1024,
@@ -118,8 +123,10 @@ fn moe_model_initializes_extension_and_records_telemetry() {
     let prof_ext = MoeCandleExtension::try_new(
         &dense_cfg,
         &profile,
-        0,
-        dense_cfg.n_layers,
+        LayerRange {
+            start: 0,
+            end: dense_cfg.n_layers,
+        },
         CpuRepackMode::Off,
         GgufStorageMode::PureSafeReader,
         1024 * 1024,
@@ -181,8 +188,7 @@ fn moe_dense_pinned_bytes_uses_assigned_slice_range() {
     let ext = MoeCandleExtension::try_new(
         &cfg,
         &profile,
-        1,
-        3,
+        LayerRange { start: 1, end: 3 },
         CpuRepackMode::Auto,
         GgufStorageMode::PureSafeReader,
         1024 * 1024,

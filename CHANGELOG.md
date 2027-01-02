@@ -8,6 +8,9 @@ and versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Coordinator-Published P2P Shard-Root Pinning (`protocol`, `control-plane`, `node-daemon`)**
+  - Bumped `WIRE_VERSION` to `6` and added `ShardRootPin { shard_name, total_bytes, root_blake3 }` as `ClusterModelSpec::expected_shard_roots`, published in every `ClusterAssignmentResponse` from the coordinator's resolved shard catalog (`LocalShardCatalog::shard_roots`), which is indexed for both sha256-anchored HF caches and local `--candle-model` directories.
+  - `ControlPlaneNetwork::fetch_shard_p2p` now takes the coordinator pin set and is fail-closed when it is non-empty: a shard whose name is absent from the pins, or whose donor manifest `root_blake3` / `total_bytes` disagrees, is rejected instead of being accepted on donor self-certification; an empty pin set keeps the unpinned local/dev path.
 - **Quantized GGUF, Split-Shard Loading & Format-Accurate Memory Profiling (`compute-plane`, `control-plane`, `node-daemon`)**
   - Added `ModelFormatLoader`, `ModelMemoryProfile`, `SafeGgufHeaderParser` (enforcing header/tensor/KV/string/array caps and checked non-overlapping extents before allocation), and `GgufSharded` (`Arc<memmap2::Mmap>` per shard, split-shard `*-00001-of-0000N.gguf` discovery, and on-demand `token_embd.weight` row lookup).
   - Preserved native `F16`/`BF16` in `SafetensorsWeights::load` on CUDA, extended `--hf-gguf-file` (`HARMONY_HF_GGUF_FILE`) in `hf_fetch` and `.gguf` P2P shard validation in `p2p_weights`, and replaced FP32 `estimated_layer_mb()` assumptions with `ModelMemoryProfile`.

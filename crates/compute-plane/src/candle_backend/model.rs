@@ -74,6 +74,16 @@ pub(super) struct ExpertLruCache {
     pub(super) evictions: u64,
 }
 
+/// Per-expert load request: GPU-pool residency budget and whether the raw quantized
+/// projections must be materialized (CPU quantized-kernel path).
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ExpertLoadOptions {
+    /// Bytes the expert occupies; `0` disables GPU-pool persistence.
+    pub(super) expert_bytes: u64,
+    /// Materialize raw quantized projections instead of prepared linear weights.
+    pub(super) need_raw: bool,
+}
+
 impl ExpertLruCache {
     pub(super) fn with_capacity(max_entries: usize) -> Self {
         Self {
@@ -876,10 +886,13 @@ impl MoeLayer {
         source: &dyn WeightSource,
         expert_id: u16,
         device: &Device,
-        expert_bytes: u64,
-        need_raw: bool,
+        opts: ExpertLoadOptions,
         profile: Option<&mut RequestPhaseProfile>,
     ) -> CResult<CachedExpertWeights> {
+        let ExpertLoadOptions {
+            expert_bytes,
+            need_raw,
+        } = opts;
         if device.is_cuda() {
             let persist = expert_bytes > 0;
             let (arc_entry, _) = self.load_or_get_gpu_expert(
@@ -1211,7 +1224,14 @@ impl MoeLayer {
         device: &Device,
         profile: Option<&mut RequestPhaseProfile>,
     ) -> CResult<Vec<f32>> {
-        let cached = self.load_or_get_expert(cfg, source, expert_id, device, 0, false, profile)?;
+        let cached = self.load_or_get_expert(
+            cfg,
+            source,
+            expert_id,
+            device,
+            ExpertLoadOptions::default(),
+            profile,
+        )?;
         self.exec_expert_linear_with_cached(expert_id, &cached, tok_tensor, device)
     }
 
@@ -1432,8 +1452,10 @@ impl MoeLayer {
                         ctx.source,
                         expert_id,
                         &Device::Cpu,
-                        0,
-                        true,
+                        ExpertLoadOptions {
+                            expert_bytes: 0,
+                            need_raw: true,
+                        },
                         Some(ctx.profile),
                     )?;
                     let v = if let Some(v) = self.run_cpu_kernel_swiglu(
@@ -1506,8 +1528,7 @@ impl MoeLayer {
                                     ctx.source,
                                     expert_id,
                                     &Device::Cpu,
-                                    0,
-                                    false,
+                                    ExpertLoadOptions::default(),
                                     Some(&mut p),
                                 )
                                 .map_err(to_candle_err);

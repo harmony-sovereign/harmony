@@ -651,6 +651,7 @@ fn evaluate_manual_assignment_response_fails_closed_on_conflict_and_respects_sta
         overlapping_layer_count: overlap_count,
         objective: AllocationObjective::Latency,
         wire_quant: None,
+        expected_shard_roots: Vec::new(),
     };
 
     // 1. Conflict with 28 overlapping layers fails closed when allow_layer_overlap = false.
@@ -777,7 +778,14 @@ fn sample_memory_metrics_reports_process_rss_and_host_used_ram() {
     let pid = sysinfo::get_current_pid().ok();
     let (_cpu, rss_mb, commit_mb, host_used_mb) = sample_memory_metrics(&mut sys, pid);
     assert!(rss_mb > 0, "expected non-zero current process RSS");
+    // Commit charge is only reported on Windows today; other platforms sample 0.
+    #[cfg(windows)]
     assert!(commit_mb >= rss_mb, "expected commit >= rss");
+    #[cfg(not(windows))]
+    assert_eq!(
+        commit_mb, 0,
+        "non-Windows commit bytes are not reported yet"
+    );
     assert!(host_used_mb > 0, "expected non-zero host used RAM");
 
     // Passing None pid returns 0 for process fields without panicking.
@@ -822,6 +830,7 @@ fn auto_poll_response_handles_resize_standby_and_promotion_across_epochs() {
             overlapping_layer_count: 0,
             objective: AllocationObjective::Latency,
             wire_quant: None,
+            expected_shard_roots: Vec::new(),
         }
     };
 

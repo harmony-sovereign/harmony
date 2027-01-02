@@ -159,6 +159,9 @@ pub struct Orchestrator {
     last_plan_epoch: u64,
     loaded_range: Option<LayerRange>,
     cluster_model_spec: Option<protocol::ClusterModelSpec>,
+    /// Coordinator-published BLAKE3 root pins for P2P weight-shard transfers
+    /// (`ClusterModelSpec::expected_shard_roots`). Empty = unpinned.
+    coordinator_shard_pins: Vec<protocol::ShardRootPin>,
     resource_lease: Option<builders::OwnedResourceLease>,
     resolved_gpu_target: Option<builders::ResolvedGpuTarget>,
     startup_calibration: Option<crate::gpu_topology::CalibrationMetrics>,
@@ -868,6 +871,7 @@ impl Orchestrator {
             last_plan_epoch: 0,
             loaded_range: None,
             cluster_model_spec: effective_cluster_spec,
+            coordinator_shard_pins: Vec::new(),
             resource_lease,
             resolved_gpu_target,
             startup_calibration,

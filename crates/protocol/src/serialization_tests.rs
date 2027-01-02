@@ -177,6 +177,11 @@ fn all_messages() -> Vec<Message> {
                 per_layer_expert_bytes: vec![0; 28],
                 kv_bytes_per_token_per_layer_fp16: 128,
                 model_hash: "qwen2.5".into(),
+                expected_shard_roots: vec![crate::ShardRootPin {
+                    shard_name: "model-00001-of-00002.safetensors".into(),
+                    total_bytes: 4096,
+                    root_blake3: [7u8; 32],
+                }],
             }),
         }),
         Message::ClusterAssignmentResponse(ClusterAssignmentResponse {
@@ -200,6 +205,11 @@ fn all_messages() -> Vec<Message> {
             overlapping_layer_count: 0,
             objective: crate::AllocationObjective::Latency,
             wire_quant: Some(crate::WireQuantMode::Int8),
+            expected_shard_roots: vec![crate::ShardRootPin {
+                shard_name: "model-00001-of-00002.safetensors".into(),
+                total_bytes: 4096,
+                root_blake3: [7u8; 32],
+            }],
         }),
         Message::Ping(Ping { nonce: 9 }),
         Message::Pong(Pong { nonce: 9 }),
@@ -1560,7 +1570,7 @@ fn verify_batch_request_bin_rejects_empty_oversized_and_overflow_offsets() {
 }
 
 #[test]
-fn legacy_bincode_fallback_decodes_cluster_assignment_messages() {
+fn legacy_bincode_fallback_decodes_request_and_rejects_truncated_cluster_assignment_response() {
     #[derive(Serialize)]
     struct LegacyGetClusterAssignmentRequest {
         peer_id: crate::PeerId,
@@ -1631,17 +1641,13 @@ fn legacy_bincode_fallback_decodes_cluster_assignment_messages() {
     };
     let mut resp_body = vec![WIRE_VERSION, MessageType::ClusterAssignmentResponse as u8];
     resp_body.extend_from_slice(&codec().serialize(&resp_legacy).unwrap());
-    match decode_frame_body(&resp_body).unwrap() {
-        Message::ClusterAssignmentResponse(r) => {
-            assert_eq!(r.overlapping_layer_count, 0);
-            assert_eq!(r.objective, crate::AllocationObjective::Latency);
-            assert_eq!(
-                r.assignment.as_ref().and_then(|a| a.standby_reason_code),
-                None
-            );
-        }
-        other => panic!("expected ClusterAssignmentResponse, got {other:?}"),
-    }
+    // No legacy fallback for `ClusterAssignmentResponse` under `WIRE_VERSION = 6`: the
+    // old V1 decoder would have re-materialised `wire_quant: None` plus
+    // `expected_shard_roots: Vec::new()`, silently dropping the coordinator's pins.
+    assert!(
+        decode_frame_body(&resp_body).is_err(),
+        "a v6-tagged legacy/truncated ClusterAssignmentResponse must fail closed"
+    );
 }
 
 #[test]
@@ -1743,7 +1749,7 @@ fn legacy_bincode_fallback_decodes_peer_register_and_heartbeat() {
 }
 
 #[test]
-fn decodes_legacy_register_ack_and_cluster_assignment_without_wire_quant() {
+fn decodes_legacy_register_ack_and_rejects_truncated_cluster_assignment_response() {
     use bincode::Options;
     let codec = || {
         bincode::DefaultOptions::new()
@@ -1804,16 +1810,40 @@ fn decodes_legacy_register_ack_and_cluster_assignment_without_wire_quant() {
         overlapping_layer_count: 0,
         objective: crate::AllocationObjective::Latency,
     };
+    // `resp_v2` is byte-identical to a `WIRE_VERSION = 6` `ClusterAssignmentResponse`
+    // truncated right after `objective` (i.e. dropping `wire_quant` and
+    // `expected_shard_roots`). The removed legacy fallback used to accept it and hand
+    // back an *unpinned* response (`expected_shard_roots == []`), so it must now be a
+    // hard decode error.
     let mut resp_body = vec![WIRE_VERSION, MessageType::ClusterAssignmentResponse as u8];
     resp_body.extend_from_slice(&codec().serialize(&resp_v2).unwrap());
-    match decode_frame_body(&resp_body).unwrap() {
-        Message::ClusterAssignmentResponse(resp) => {
-            assert_eq!(resp.gateway_boot_id, "boot-v2");
-            assert_eq!(resp.plan_epoch, 3);
-            assert_eq!(resp.wire_quant, None);
-        }
-        other => panic!("expected ClusterAssignmentResponse, got {other:?}"),
-    }
+    assert!(
+        decode_frame_body(&resp_body).is_err(),
+        "a truncated v6 ClusterAssignmentResponse must not decode as unpinned"
+    );
+
+    // The same response with `wire_quant` + pins present still round-trips.
+    let full_v6 = Message::ClusterAssignmentResponse(ClusterAssignmentResponse {
+        gateway_boot_id: "boot-v2".into(),
+        plan_epoch: 3,
+        planner_state: crate::PlannerState::Converged,
+        total_layers: 28,
+        model_hash: "qwen@abc".into(),
+        assignment: None,
+        reason: "converged".into(),
+        retry_after_ms: 0,
+        layer_overlaps: Vec::new(),
+        overlapping_layer_count: 0,
+        objective: crate::AllocationObjective::Latency,
+        wire_quant: Some(crate::WireQuantMode::Int8),
+        expected_shard_roots: vec![crate::ShardRootPin {
+            shard_name: "model-00001-of-00002.safetensors".into(),
+            total_bytes: 4096,
+            root_blake3: [3u8; 32],
+        }],
+    });
+    let decoded = decode_frame(&encode_frame(&full_v6).unwrap()).unwrap();
+    assert_eq!(decoded, full_v6);
 
     // Round-trip new RegisterAck and PeerRegister with wire_quant = Some(Int8).
     let ack_new = Message::RegisterAck(RegisterAck {

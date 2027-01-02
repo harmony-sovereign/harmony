@@ -111,6 +111,10 @@ fn split_err(reason: impl Into<String>, retained_range: LayerRange) -> Message {
 
 /// Ensure all `.safetensors` shards required by `range` inside `model_dir` exist locally,
 /// fetching any missing shard from connected mesh/donor peers via BLAKE3-verified P2P swarming.
+///
+/// `expected_roots` is the coordinator-published pin set
+/// (`ClusterModelSpec::expected_shard_roots`). When it is non-empty a required shard that
+/// is absent from the set aborts the join instead of being fetched unpinned.
 pub(crate) async fn ensure_candle_shards_p2p(
     net: &ControlPlaneNetwork,
     model_dir: &Path,
@@ -118,6 +122,7 @@ pub(crate) async fn ensure_candle_shards_p2p(
     total_layers: u16,
     early_exit_enabled: bool,
     donor_peer: Option<&str>,
+    expected_roots: &[protocol::ShardRootPin],
 ) -> Result<()> {
     if !model_dir.is_dir() {
         return Ok(());
@@ -181,9 +186,22 @@ pub(crate) async fn ensure_candle_shards_p2p(
             .map_err(|e| anyhow!(e.to_string()))?;
             continue;
         }
+        // Fail closed: with a non-empty coordinator pin set, a shard that is not pinned
+        // must never be fetched unpinned.
+        if !expected_roots.is_empty() && !expected_roots.iter().any(|p| p.shard_name == shard) {
+            bail!(
+                "shard {shard} is required for layers {}..{} but is absent from the coordinator's {} pinned shard roots",
+                range.start,
+                range.end,
+                expected_roots.len()
+            );
+        }
         let mut fetched = false;
         for model_id in &model_ids {
-            match net.fetch_shard_p2p(model_id, &shard, &target).await {
+            match net
+                .fetch_shard_p2p(model_id, &shard, &target, expected_roots)
+                .await
+            {
                 Ok(true) => {
                     fetched = true;
                     info!(

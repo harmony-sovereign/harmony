@@ -266,6 +266,13 @@ impl PeerRegistry {
         lock(&self.coordinator).set_max_slice_layers(max_slice_layers);
     }
 
+    /// Publish the coordinator's expected per-shard BLAKE3 roots to joining peers
+    /// (`ClusterModelSpec::expected_shard_roots`, echoed in every
+    /// `ClusterAssignmentResponse`). An empty set leaves P2P shard transfers unpinned.
+    pub fn set_coordinator_shard_pins(&self, pins: Vec<protocol::ShardRootPin>) {
+        lock(&self.coordinator).set_shard_pins(pins);
+    }
+
     pub fn handle_cluster_assignment(
         &self,
         req: GetClusterAssignmentRequest,

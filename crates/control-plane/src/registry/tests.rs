@@ -895,6 +895,7 @@ fn manual_registration_preempts_stale_auto_range_from_newer_plan_epoch() {
         per_layer_expert_bytes: vec![0; 48],
         kv_bytes_per_token_per_layer_fp16: 0,
         model_hash: "qwen3-30b".into(),
+        expected_shard_roots: Vec::new(),
     });
     reg.configure_coordinator(None, 0, false, false);
 
@@ -1068,6 +1069,7 @@ fn manual_claim_preempts_a_pinned_auto_holder_without_hitting_the_overlap_guard(
         per_layer_expert_bytes: vec![0; 48],
         kv_bytes_per_token_per_layer_fp16: 0,
         model_hash: "test-model".into(),
+        expected_shard_roots: Vec::new(),
     });
 
     let assignment_req =

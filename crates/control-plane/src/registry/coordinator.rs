@@ -156,6 +156,12 @@ impl ClusterPlanCoordinator {
         self.options.max_slice_layers = max_slice_layers;
     }
 
+    /// Publish the expected per-shard BLAKE3 roots every `ClusterAssignmentResponse`
+    /// carries to joining peers (empty = unpinned P2P weight transfers).
+    pub fn set_shard_pins(&mut self, pins: Vec<protocol::ShardRootPin>) {
+        self.model_spec.expected_shard_roots = pins;
+    }
+
     pub fn configure(
         &mut self,
         expected_peers: Option<usize>,
@@ -382,6 +388,7 @@ impl ClusterPlanCoordinator {
                     per_layer_expert_bytes: vec![0; usize::from(total)],
                     kv_bytes_per_token_per_layer_fp16: 0,
                     model_hash: req.model_hash.clone().unwrap_or_default(),
+                    expected_shard_roots: Vec::new(),
                 };
             }
         }
@@ -404,6 +411,7 @@ impl ClusterPlanCoordinator {
                 overlapping_layer_count: 0,
                 objective: proto_objective,
                 wire_quant: self.wire_quant,
+                expected_shard_roots: self.model_spec.expected_shard_roots.clone(),
             };
         }
 
@@ -428,6 +436,7 @@ impl ClusterPlanCoordinator {
                         overlapping_layer_count: 0,
                         objective: proto_objective,
                         wire_quant: self.wire_quant,
+                        expected_shard_roots: self.model_spec.expected_shard_roots.clone(),
                     };
                 }
             }
@@ -451,6 +460,7 @@ impl ClusterPlanCoordinator {
                     overlapping_layer_count: 0,
                     objective: proto_objective,
                     wire_quant: self.wire_quant,
+                    expected_shard_roots: self.model_spec.expected_shard_roots.clone(),
                 };
             }
         }
@@ -496,6 +506,7 @@ impl ClusterPlanCoordinator {
                 overlapping_layer_count: 0,
                 objective: proto_objective,
                 wire_quant: self.wire_quant,
+                expected_shard_roots: self.model_spec.expected_shard_roots.clone(),
             };
         }
 
@@ -539,6 +550,7 @@ impl ClusterPlanCoordinator {
                         overlapping_layer_count: plan.overlapping_layer_count,
                         objective: proto_objective,
                         wire_quant: self.wire_quant,
+                        expected_shard_roots: self.model_spec.expected_shard_roots.clone(),
                     };
                 }
             }
@@ -594,6 +606,7 @@ impl ClusterPlanCoordinator {
                 overlapping_layer_count: 0,
                 objective: proto_objective,
                 wire_quant: self.wire_quant,
+                expected_shard_roots: self.model_spec.expected_shard_roots.clone(),
             };
         }
 
@@ -635,6 +648,7 @@ impl ClusterPlanCoordinator {
             overlapping_layer_count: plan.overlapping_layer_count,
             objective: proto_objective,
             wire_quant: self.wire_quant,
+            expected_shard_roots: self.model_spec.expected_shard_roots.clone(),
         }
     }
 }

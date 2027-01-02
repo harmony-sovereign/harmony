@@ -355,6 +355,7 @@ impl ModelMemorySpec {
             per_layer_expert_bytes: self.per_layer_expert_bytes.clone(),
             kv_bytes_per_token_per_layer_fp16: self.kv_bytes_per_token_per_layer_fp16,
             model_hash: model_hash.into(),
+            expected_shard_roots: Vec::new(),
         }
     }
 }

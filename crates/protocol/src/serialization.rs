@@ -24,7 +24,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// Current wire protocol version. Bump on any incompatible layout change.
-pub const WIRE_VERSION: u8 = 5;
+pub const WIRE_VERSION: u8 = 6;
 /// Size of the big-endian length prefix.
 pub const LEN_PREFIX_BYTES: usize = 4;
 /// Size of the version + message-type header that follows the prefix.
@@ -200,58 +200,6 @@ struct GetClusterAssignmentRequestLegacyOwned {
     total_layers_hint: Option<u16>,
     model_hash: Option<String>,
     currently_loaded_range: Option<LayerRange>,
-}
-
-#[derive(Deserialize)]
-struct PeerLayerAssignmentLegacyOwned {
-    peer_id: crate::PeerId,
-    mode: crate::AssignmentMode,
-    range: Option<LayerRange>,
-    recommended_spillover: crate::SpilloverPolicy,
-    recommended_ram_offload_mb: u64,
-    standby_reason: Option<String>,
-}
-
-impl From<PeerLayerAssignmentLegacyOwned> for crate::PeerLayerAssignment {
-    fn from(v: PeerLayerAssignmentLegacyOwned) -> Self {
-        Self {
-            peer_id: v.peer_id,
-            mode: v.mode,
-            range: v.range,
-            recommended_spillover: v.recommended_spillover,
-            recommended_ram_offload_mb: v.recommended_ram_offload_mb,
-            standby_reason: v.standby_reason,
-            standby_reason_code: None,
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct ClusterAssignmentResponseLegacyOwned {
-    gateway_boot_id: String,
-    plan_epoch: u64,
-    planner_state: crate::PlannerState,
-    total_layers: u16,
-    model_hash: String,
-    assignment: Option<PeerLayerAssignmentLegacyOwned>,
-    reason: String,
-    retry_after_ms: u64,
-    layer_overlaps: Vec<crate::LayerOverlap>,
-}
-
-#[derive(Deserialize)]
-struct ClusterAssignmentResponseLegacyV2Owned {
-    gateway_boot_id: String,
-    plan_epoch: u64,
-    planner_state: crate::PlannerState,
-    total_layers: u16,
-    model_hash: String,
-    assignment: Option<crate::PeerLayerAssignment>,
-    reason: String,
-    retry_after_ms: u64,
-    layer_overlaps: Vec<crate::LayerOverlap>,
-    overlapping_layer_count: u16,
-    objective: crate::AllocationObjective,
 }
 
 #[derive(Serialize)]
@@ -1463,48 +1411,15 @@ pub fn decode_frame_body_with_limit(body: &[u8], max_len: usize) -> Result<Messa
                 })
             }
         }
-        MessageType::ClusterAssignmentResponse => {
-            if let Ok(resp) = de_with_limit::<ClusterAssignmentResponse>(payload, effective_max) {
-                Message::ClusterAssignmentResponse(resp)
-            } else if let Ok(v2) =
-                de_with_limit::<ClusterAssignmentResponseLegacyV2Owned>(payload, effective_max)
-            {
-                Message::ClusterAssignmentResponse(ClusterAssignmentResponse {
-                    gateway_boot_id: v2.gateway_boot_id,
-                    plan_epoch: v2.plan_epoch,
-                    planner_state: v2.planner_state,
-                    total_layers: v2.total_layers,
-                    model_hash: v2.model_hash,
-                    assignment: v2.assignment,
-                    reason: v2.reason,
-                    retry_after_ms: v2.retry_after_ms,
-                    layer_overlaps: v2.layer_overlaps,
-                    overlapping_layer_count: v2.overlapping_layer_count,
-                    objective: v2.objective,
-                    wire_quant: None,
-                })
-            } else {
-                let legacy: ClusterAssignmentResponseLegacyOwned = de_bin_ctrl_with_limit(
-                    MessageType::ClusterAssignmentResponse,
-                    payload,
-                    effective_max,
-                )?;
-                Message::ClusterAssignmentResponse(ClusterAssignmentResponse {
-                    gateway_boot_id: legacy.gateway_boot_id,
-                    plan_epoch: legacy.plan_epoch,
-                    planner_state: legacy.planner_state,
-                    total_layers: legacy.total_layers,
-                    model_hash: legacy.model_hash,
-                    assignment: legacy.assignment.map(Into::into),
-                    reason: legacy.reason,
-                    retry_after_ms: legacy.retry_after_ms,
-                    layer_overlaps: legacy.layer_overlaps,
-                    overlapping_layer_count: 0,
-                    objective: crate::AllocationObjective::default(),
-                    wire_quant: None,
-                })
-            }
-        }
+        // Fail closed: no legacy fallback. `WIRE_VERSION = 6` has no rolling
+        // compatibility with v5 frames (they are rejected at the version gate above),
+        // so a shorter payload here can only be a truncated/forged v6 response. The
+        // old V1/V2 fallbacks would have re-materialised the missing tail as
+        // `wire_quant: None` + `expected_shard_roots: Vec::new()` — a silent unpinned
+        // downgrade of the coordinator's shard-root pins.
+        MessageType::ClusterAssignmentResponse => Message::ClusterAssignmentResponse(
+            de_with_limit::<ClusterAssignmentResponse>(payload, effective_max)?,
+        ),
         MessageType::ForwardRequestBin
         | MessageType::ForwardResponseBin
         | MessageType::VerifyBatchRequestBin => {

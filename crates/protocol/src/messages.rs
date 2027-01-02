@@ -821,6 +821,11 @@ pub struct ClusterAssignmentResponse {
     /// Cluster wire quantization policy enforced by the coordinator (`None` for legacy peers).
     #[serde(default)]
     pub wire_quant: Option<crate::WireQuantMode>,
+    /// Coordinator-published BLAKE3 root pins for every weight shard a joiner may
+    /// fetch over P2P. Empty = unpinned (local/dev swarms); non-empty = fail-closed
+    /// allowlist. Mirrors `ClusterModelSpec::expected_shard_roots`.
+    #[serde(default)]
+    pub expected_shard_roots: Vec<crate::ShardRootPin>,
 }
 
 /// Every message that can appear on the wire.

@@ -94,6 +94,7 @@ fn model_layer_profile_slice_and_kv_math() {
         per_layer_expert_bytes: vec![20, 20, 20, 20],
         kv_bytes_per_token_per_layer_fp16: 10,
         model_hash: "h".into(),
+        expected_shard_roots: Vec::new(),
     };
     let model = ModelLayerProfile::from_cluster_spec(&spec, 5);
     assert!(model.is_moe);

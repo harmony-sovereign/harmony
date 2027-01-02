@@ -741,8 +741,7 @@ impl Inner {
             self.moe_ext = super::moe_ext::MoeCandleExtension::try_new(
                 &self.cfg,
                 &profile,
-                start,
-                end,
+                range,
                 self.moe_cpu_repack,
                 storage_mode,
                 host_ram_cap,
