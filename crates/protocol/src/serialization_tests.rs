@@ -892,7 +892,7 @@ fn binary_activation_frame_fails_fast_on_bad_magic_or_version() {
 }
 
 #[test]
-fn forward_response_bin_decodes_both_extended_stage_telemetry_and_legacy_v0_1_3_frames() {
+fn forward_response_bin_decodes_stage_telemetry_and_rejects_truncated_control_blocks() {
     let raw_f16 = TensorPayload::from_f16(vec![1, 1, 2], &[1.5, -2.5]);
     let hop0 = StageHopTelemetry {
         peer_id: "stage-0".into(),
@@ -942,36 +942,51 @@ fn forward_response_bin_decodes_both_extended_stage_telemetry_and_legacy_v0_1_3_
         extended
     );
 
-    // Construct an exact legacy v0.1.3 ForwardResponseBin frame (without stage_telemetry).
-    let legacy_ctrl = ForwardResponseControl {
-        session_id: SessionId(88),
-        sequence_offset: SequenceOffset(5),
-        layer_range: LayerRange { start: 12, end: 28 },
-        compute_micros: 610,
-        verification: &None,
-        early_exit: None,
-        stage_kv_stored_bytes: 256,
-        stage_kv_fp16_bytes: 1024,
-        scale_factors: &raw_f16.scale_factors,
-        block_size: None,
-    };
-    let legacy_chunks = encode_binary_activation_chunks(
-        MessageType::ForwardResponseBin,
-        &legacy_ctrl,
-        SessionId(88),
-        &raw_f16,
-    )
-    .unwrap()
-    .unwrap();
-    let mut legacy_body = bytes::BytesMut::from(&legacy_chunks[0][LEN_PREFIX_BYTES..]);
-    legacy_body.extend_from_slice(&legacy_chunks[1]);
-    let decoded_legacy = decode_frame_body_bytes(legacy_body.freeze()).unwrap();
-    match decoded_legacy {
-        Message::ForwardResponse(resp) => {
-            assert_eq!(resp.compute_micros, 610);
-            assert!(resp.stage_telemetry.is_empty());
-        }
-        other => panic!("expected ForwardResponse, got {other:?}"),
+    // The encoder emits exactly one control layout (`ForwardResponseControlV5Ext4`).
+    // A control block truncated at any of the shorter pre-existing layouts
+    // (Ext/Ext2/Ext3/plain) is therefore byte-identical to a truncated v6 frame and must
+    // fail closed instead of decoding with `moe_telemetry: None` /
+    // `terminal_logprobs: []` or with the per-hop link stats zeroed.
+    let hdr = ActivationHeader::from_payload(SessionId(88), &raw_f16).unwrap();
+    let full_ctrl = codec()
+        .serialize(&ForwardResponseControlV5Ext4 {
+            session_id: SessionId(88),
+            sequence_offset: SequenceOffset(5),
+            layer_range: LayerRange { start: 12, end: 28 },
+            compute_micros: 1030,
+            verification: &None,
+            early_exit: None,
+            stage_kv_stored_bytes: 256,
+            stage_kv_fp16_bytes: 1024,
+            scale_factors: &raw_f16.scale_factors,
+            block_size: None,
+            stage_telemetry: &[hop0, hop1],
+            moe_telemetry: None,
+            terminal_logprobs: &[],
+        })
+        .unwrap();
+    // Tail of the widest control: `moe_telemetry: None` (1 tag byte) plus an empty
+    // `terminal_logprobs` (8-byte fixint length).
+    assert!(
+        full_ctrl[full_ctrl.len() - 9..].iter().all(|b| *b == 0),
+        "expected the Ext4 control tail to be 9 zero bytes"
+    );
+    for cut in 1..=full_ctrl.len() {
+        let truncated = &full_ctrl[..full_ctrl.len() - cut];
+        let mut body = bytes::BytesMut::new();
+        body.put_u8(WIRE_VERSION);
+        body.put_u8(MessageType::ForwardResponseBin as u8);
+        body.put_u32_le(truncated.len() as u32);
+        body.extend_from_slice(truncated);
+        hdr.encode_into(&mut body);
+        body.extend_from_slice(&raw_f16.data);
+        assert!(
+            matches!(
+                decode_frame_body_bytes(body.freeze()),
+                Err(ProtocolError::Serialization(_))
+            ),
+            "truncated ForwardResponseBin control ({cut} bytes dropped) must fail closed"
+        );
     }
 }
 
@@ -1336,10 +1351,9 @@ fn aswt_int8_and_fp16_prefill_23_tokens_and_single_token_decode_round_trip() {
 }
 
 #[test]
-fn legacy_forward_response_tag17_decodes_without_stage_telemetry_and_trailing_bytes_gives_diagnostic(
-) {
+fn truncated_forward_response_tag17_fails_closed_and_trailing_bytes_gives_diagnostic() {
     #[derive(Serialize)]
-    struct LegacyForwardResponseTag17 {
+    struct TruncatedForwardResponseTag17 {
         session_id: SessionId,
         sequence_offset: SequenceOffset,
         layer_range: LayerRange,
@@ -1351,7 +1365,7 @@ fn legacy_forward_response_tag17_decodes_without_stage_telemetry_and_trailing_by
         stage_kv_fp16_bytes: u64,
     }
 
-    let legacy = LegacyForwardResponseTag17 {
+    let truncated = TruncatedForwardResponseTag17 {
         session_id: SessionId(9),
         sequence_offset: SequenceOffset(0),
         layer_range: LayerRange { start: 0, end: 12 },
@@ -1362,23 +1376,27 @@ fn legacy_forward_response_tag17_decodes_without_stage_telemetry_and_trailing_by
         stage_kv_stored_bytes: 128,
         stage_kv_fp16_bytes: 512,
     };
-    let mut legacy_body = Vec::new();
-    legacy_body.push(WIRE_VERSION);
-    legacy_body.push(MessageType::ForwardResponse as u8);
-    codec().serialize_into(&mut legacy_body, &legacy).unwrap();
-    let decoded =
-        decode_frame_body(&legacy_body).expect("legacy tag 17 ForwardResponse must decode");
-    match decoded {
-        Message::ForwardResponse(resp) => {
-            assert_eq!(resp.compute_micros, 321);
-            assert!(resp.stage_telemetry.is_empty());
-        }
-        other => panic!("expected ForwardResponse, got {other:?}"),
-    }
+    // The 9-field shape above is a v6 `ForwardResponse` truncated right after
+    // `stage_kv_fp16_bytes`. It used to be accepted as a "legacy tag 17" frame with
+    // empty `stage_telemetry` / `moe_telemetry` / `terminal_logprobs`; it must now be a
+    // hard decode error.
+    let mut truncated_body = Vec::new();
+    truncated_body.push(WIRE_VERSION);
+    truncated_body.push(MessageType::ForwardResponse as u8);
+    codec()
+        .serialize_into(&mut truncated_body, &truncated)
+        .unwrap();
+    assert!(
+        matches!(
+            decode_frame_body(&truncated_body),
+            Err(ProtocolError::Serialization(_))
+        ),
+        "a truncated v6 tag 17 ForwardResponse must not decode with empty telemetry"
+    );
 
     let raw_f16 = TensorPayload::from_f16(vec![1, 1, 2], &[1.0, 2.0]);
     let mut ctrl_bytes = codec()
-        .serialize(&ForwardResponseControl {
+        .serialize(&ForwardResponseControlV5Ext4 {
             session_id: SessionId(9),
             sequence_offset: SequenceOffset(0),
             layer_range: LayerRange { start: 0, end: 12 },
@@ -1389,6 +1407,9 @@ fn legacy_forward_response_tag17_decodes_without_stage_telemetry_and_trailing_by
             stage_kv_fp16_bytes: 0,
             scale_factors: &None,
             block_size: None,
+            stage_telemetry: &[],
+            moe_telemetry: None,
+            terminal_logprobs: &[],
         })
         .unwrap();
     ctrl_bytes.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
@@ -1415,9 +1436,10 @@ fn forward_request_bin_and_verify_batch_request_bin_reject_trailing_bytes() {
     let raw_f16 = TensorPayload::from_f16(vec![1, 1, 2], &[1.0, -2.0]);
     let hdr = ActivationHeader::from_payload(SessionId(42), &raw_f16).unwrap();
 
-    // ForwardRequestBin with trailing extension bytes appended to ForwardRequestControl.
+    // ForwardRequestBin with trailing extension bytes appended to
+    // ForwardRequestControlV5Ext (the only control layout the encoder emits).
     let mut fwd_ctrl = codec()
-        .serialize(&ForwardRequestControl {
+        .serialize(&ForwardRequestControlV5Ext {
             session_id: SessionId(42),
             sequence_offset: SequenceOffset(7),
             layer_range: LayerRange { start: 0, end: 8 },
@@ -1435,9 +1457,10 @@ fn forward_request_bin_and_verify_batch_request_bin_reject_trailing_bytes() {
             wire_dtype: None,
             scale_factors: &None,
             block_size: None,
+            terminal_sample: &None,
         })
         .unwrap();
-    // Simulate trailing bytes appended to the V5 control header.
+    // Simulate trailing bytes appended to the control header.
     fwd_ctrl.extend_from_slice(&[0x01, 0x2A, 0x00, 0x00, 0x00]);
 
     let mut fwd_body = bytes::BytesMut::new();
@@ -1570,9 +1593,9 @@ fn verify_batch_request_bin_rejects_empty_oversized_and_overflow_offsets() {
 }
 
 #[test]
-fn legacy_bincode_fallback_decodes_request_and_rejects_truncated_cluster_assignment_response() {
+fn truncated_v6_get_cluster_assignment_request_and_cluster_assignment_response_fail_closed() {
     #[derive(Serialize)]
-    struct LegacyGetClusterAssignmentRequest {
+    struct TruncatedGetClusterAssignmentRequest {
         peer_id: crate::PeerId,
         allocation_request: crate::AllocationRequest,
         hardware: crate::WorkerHardwareTelemetry,
@@ -1581,7 +1604,7 @@ fn legacy_bincode_fallback_decodes_request_and_rejects_truncated_cluster_assignm
         model_hash: Option<String>,
         currently_loaded_range: Option<LayerRange>,
     }
-    let req_legacy = LegacyGetClusterAssignmentRequest {
+    let req_truncated = TruncatedGetClusterAssignmentRequest {
         peer_id: "p1".into(),
         allocation_request: crate::AllocationRequest::Auto,
         hardware: crate::WorkerHardwareTelemetry::default(),
@@ -1591,14 +1614,17 @@ fn legacy_bincode_fallback_decodes_request_and_rejects_truncated_cluster_assignm
         currently_loaded_range: None,
     };
     let mut req_body = vec![WIRE_VERSION, MessageType::GetClusterAssignmentRequest as u8];
-    req_body.extend_from_slice(&codec().serialize(&req_legacy).unwrap());
-    match decode_frame_body(&req_body).unwrap() {
-        Message::GetClusterAssignmentRequest(r) => {
-            assert_eq!(r.peer_id, "p1");
-            assert!(r.model_spec_hint.is_none());
-        }
-        other => panic!("expected GetClusterAssignmentRequest, got {other:?}"),
-    }
+    req_body.extend_from_slice(&codec().serialize(&req_truncated).unwrap());
+    // `req_truncated` is a v6 `GetClusterAssignmentRequest` truncated right before
+    // `model_spec_hint`. The removed 7-field fallback used to accept it and re-materialise
+    // `model_spec_hint: None`, letting the planner assign against the wrong model spec.
+    assert!(
+        matches!(
+            decode_frame_body(&req_body),
+            Err(ProtocolError::Serialization(_))
+        ),
+        "a truncated v6 GetClusterAssignmentRequest must fail closed"
+    );
 
     #[derive(Serialize)]
     struct LegacyPeerLayerAssignment {
@@ -1651,9 +1677,9 @@ fn legacy_bincode_fallback_decodes_request_and_rejects_truncated_cluster_assignm
 }
 
 #[test]
-fn legacy_bincode_fallback_decodes_peer_register_and_heartbeat() {
+fn truncated_v6_peer_register_and_heartbeat_fail_closed() {
     #[derive(Serialize)]
-    struct LegacyLoadMetrics {
+    struct TruncatedLoadMetrics {
         cpu_load_pct: f32,
         ram_used_mb: u32,
         active_sessions: u32,
@@ -1668,7 +1694,7 @@ fn legacy_bincode_fallback_decodes_peer_register_and_heartbeat() {
         kv_compression_ratio: f32,
         kv_saved_bytes: u64,
     }
-    let legacy_load = LegacyLoadMetrics {
+    let truncated_load = TruncatedLoadMetrics {
         cpu_load_pct: 12.5,
         ram_used_mb: 512,
         active_sessions: 1,
@@ -1684,10 +1710,10 @@ fn legacy_bincode_fallback_decodes_peer_register_and_heartbeat() {
         kv_saved_bytes: 0,
     };
     #[derive(Serialize)]
-    struct LegacyPeerRegisterV2<'a> {
+    struct TruncatedPeerRegisterV2<'a> {
         capability: PeerCapability,
         role: NodeRole,
-        load: &'a LegacyLoadMetrics,
+        load: &'a TruncatedLoadMetrics,
         knowledge: Option<PublishCentroids>,
         admission: Option<AdmissionProof>,
         kv_prefix_bloom: Vec<u64>,
@@ -1696,10 +1722,10 @@ fn legacy_bincode_fallback_decodes_peer_register_and_heartbeat() {
         hardware: Option<crate::WorkerHardwareTelemetry>,
         link_rtt_ms: Option<f32>,
     }
-    let reg_v2 = LegacyPeerRegisterV2 {
+    let reg_v2 = TruncatedPeerRegisterV2 {
         capability: capability(),
         role: NodeRole::ComputeWorker,
-        load: &legacy_load,
+        load: &truncated_load,
         knowledge: None,
         admission: None,
         kv_prefix_bloom: Vec::new(),
@@ -1710,27 +1736,31 @@ fn legacy_bincode_fallback_decodes_peer_register_and_heartbeat() {
     };
     let mut reg_body = vec![WIRE_VERSION, MessageType::PeerRegister as u8];
     reg_body.extend_from_slice(&codec().serialize(&reg_v2).unwrap());
-    match decode_frame_body(&reg_body).unwrap() {
-        Message::PeerRegister(r) => {
-            assert_eq!(r.load.ram_used_mb, 512);
-            assert_eq!(r.load.process_rss_mb, 0);
-            assert_eq!(r.link_rtt_ms, Some(1.5));
-        }
-        other => panic!("expected PeerRegister, got {other:?}"),
-    }
+    // `reg_v2` is a v6 `PeerRegister` truncated to the pre-v6 layout (13-field
+    // `LoadMetrics`, no `wire_quant`). The removed fallbacks used to accept it and hand
+    // back `wire_quant: None` plus zeroed `process_rss_mb`/`process_commit_mb`/
+    // `host_ram_used_mb`; the shortest fallback additionally forced
+    // `allocation_request: Auto` and dropped `hardware`/`link_rtt_ms`.
+    assert!(
+        matches!(
+            decode_frame_body(&reg_body),
+            Err(ProtocolError::Serialization(_))
+        ),
+        "a truncated v6 PeerRegister must fail closed"
+    );
 
     #[derive(Serialize)]
-    struct LegacyPeerHeartbeatV2<'a> {
+    struct TruncatedPeerHeartbeatV2<'a> {
         capability: PeerCapability,
-        load: &'a LegacyLoadMetrics,
+        load: &'a TruncatedLoadMetrics,
         kv_prefix_bloom: Vec<u64>,
         kv_block_tokens: u16,
         hardware: Option<crate::WorkerHardwareTelemetry>,
         link_rtt_ms: Option<f32>,
     }
-    let hb_v2 = LegacyPeerHeartbeatV2 {
+    let hb_v2 = TruncatedPeerHeartbeatV2 {
         capability: capability(),
-        load: &legacy_load,
+        load: &truncated_load,
         kv_prefix_bloom: Vec::new(),
         kv_block_tokens: 0,
         hardware: None,
@@ -1738,18 +1768,73 @@ fn legacy_bincode_fallback_decodes_peer_register_and_heartbeat() {
     };
     let mut hb_body = vec![WIRE_VERSION, MessageType::PeerHeartbeat as u8];
     hb_body.extend_from_slice(&codec().serialize(&hb_v2).unwrap());
-    match decode_frame_body(&hb_body).unwrap() {
-        Message::PeerHeartbeat(hb) => {
-            assert_eq!(hb.load.ram_used_mb, 512);
-            assert_eq!(hb.load.process_rss_mb, 0);
-            assert_eq!(hb.link_rtt_ms, Some(2.0));
-        }
-        other => panic!("expected PeerHeartbeat, got {other:?}"),
+    assert!(
+        matches!(
+            decode_frame_body(&hb_body),
+            Err(ProtocolError::Serialization(_))
+        ),
+        "a truncated v6 PeerHeartbeat must fail closed"
+    );
+
+    // The complete v6 frames still round-trip with `allocation_request`, `hardware`,
+    // `link_rtt_ms` and `wire_quant` intact.
+    let full_reg = Message::PeerRegister(PeerRegister {
+        admission: None,
+        capability: capability(),
+        role: NodeRole::ComputeWorker,
+        load: LoadMetrics {
+            ram_used_mb: 512,
+            process_rss_mb: 1450,
+            process_commit_mb: 1620,
+            host_ram_used_mb: 9800,
+            ..LoadMetrics::default()
+        },
+        knowledge: None,
+        kv_prefix_bloom: vec![0xABCD; 16],
+        kv_block_tokens: 16,
+        allocation_request: crate::AllocationRequest::Manual { start: 0, end: 8 },
+        hardware: Some(crate::WorkerHardwareTelemetry::default()),
+        link_rtt_ms: Some(1.5),
+        wire_quant: Some(crate::WireQuantMode::Int8),
+    });
+    let decoded_reg = decode_frame(&encode_frame(&full_reg).unwrap()).unwrap();
+    assert_eq!(decoded_reg, full_reg);
+    if let Message::PeerRegister(r) = decoded_reg {
+        assert_eq!(r.load.process_rss_mb, 1450);
+        assert_eq!(
+            r.allocation_request,
+            crate::AllocationRequest::Manual { start: 0, end: 8 }
+        );
+        assert!(r.hardware.is_some());
+        assert_eq!(r.link_rtt_ms, Some(1.5));
+        assert_eq!(r.wire_quant, Some(crate::WireQuantMode::Int8));
+    }
+
+    let full_hb = Message::PeerHeartbeat(PeerHeartbeat {
+        capability: capability(),
+        load: LoadMetrics {
+            ram_used_mb: 512,
+            process_rss_mb: 1450,
+            process_commit_mb: 1620,
+            host_ram_used_mb: 9800,
+            ..LoadMetrics::default()
+        },
+        kv_prefix_bloom: vec![0x1234; 16],
+        kv_block_tokens: 16,
+        hardware: Some(crate::WorkerHardwareTelemetry::default()),
+        link_rtt_ms: Some(2.0),
+    });
+    let decoded_hb = decode_frame(&encode_frame(&full_hb).unwrap()).unwrap();
+    assert_eq!(decoded_hb, full_hb);
+    if let Message::PeerHeartbeat(hb) = decoded_hb {
+        assert_eq!(hb.load.process_rss_mb, 1450);
+        assert!(hb.hardware.is_some());
+        assert_eq!(hb.link_rtt_ms, Some(2.0));
     }
 }
 
 #[test]
-fn decodes_legacy_register_ack_and_rejects_truncated_cluster_assignment_response() {
+fn truncated_v6_register_ack_and_cluster_assignment_responses_fail_closed() {
     use bincode::Options;
     let codec = || {
         bincode::DefaultOptions::new()
@@ -1759,29 +1844,31 @@ fn decodes_legacy_register_ack_and_rejects_truncated_cluster_assignment_response
     };
 
     #[derive(Serialize)]
-    struct LegacyRegisterAck {
+    struct TruncatedRegisterAck {
         accepted: bool,
         reason: String,
         self_record: Option<PeerRecord>,
         peers: Vec<PeerRecord>,
     }
 
-    let ack_legacy = LegacyRegisterAck {
+    let ack_truncated = TruncatedRegisterAck {
         accepted: true,
         reason: "ok".into(),
         self_record: Some(record()),
         peers: vec![record()],
     };
+    // `ack_truncated` is a v6 `RegisterAck` truncated right before `wire_quant`. The
+    // removed fallback used to accept it and hand back `wire_quant: None`, silently
+    // dropping the quant policy the coordinator enforces.
     let mut ack_body = vec![WIRE_VERSION, MessageType::RegisterAck as u8];
-    ack_body.extend_from_slice(&codec().serialize(&ack_legacy).unwrap());
-    match decode_frame_body(&ack_body).unwrap() {
-        Message::RegisterAck(ack) => {
-            assert!(ack.accepted);
-            assert_eq!(ack.reason, "ok");
-            assert_eq!(ack.wire_quant, None);
-        }
-        other => panic!("expected RegisterAck, got {other:?}"),
-    }
+    ack_body.extend_from_slice(&codec().serialize(&ack_truncated).unwrap());
+    assert!(
+        matches!(
+            decode_frame_body(&ack_body),
+            Err(ProtocolError::Serialization(_))
+        ),
+        "a truncated v6 RegisterAck must not decode as wire_quant: None"
+    );
 
     #[derive(Serialize)]
     struct LegacyClusterAssignmentResponseV2 {
@@ -1859,7 +1946,7 @@ fn decodes_legacy_register_ack_and_rejects_truncated_cluster_assignment_response
 }
 
 #[test]
-fn terminal_sampling_forward_request_and_response_roundtrip_and_legacy_compat() {
+fn terminal_sampling_forward_request_and_response_round_trip() {
     let sample_params = TerminalSampleParams {
         temperature: 0.7,
         top_p: 0.9,

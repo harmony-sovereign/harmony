@@ -86,164 +86,6 @@ fn ser_into<T: Serialize>(buf: &mut BytesMut, value: &T) -> Result<()> {
     Ok(())
 }
 
-#[derive(Deserialize)]
-struct LoadMetricsLegacyOwned {
-    cpu_load_pct: f32,
-    ram_used_mb: u32,
-    active_sessions: u32,
-    tokens_per_sec: f32,
-    queue_depth: u32,
-    rolling_tok_per_sec: f32,
-    kv_compressed_bytes: u64,
-    kv_fp16_equiv_bytes: u64,
-    forward_steps_total: u64,
-    tokens_processed_total: u64,
-    kv_quant_mode: crate::KvQuantMode,
-    kv_compression_ratio: f32,
-    kv_saved_bytes: u64,
-}
-
-impl From<LoadMetricsLegacyOwned> for LoadMetrics {
-    fn from(v: LoadMetricsLegacyOwned) -> Self {
-        Self {
-            cpu_load_pct: v.cpu_load_pct,
-            ram_used_mb: v.ram_used_mb,
-            active_sessions: v.active_sessions,
-            tokens_per_sec: v.tokens_per_sec,
-            queue_depth: v.queue_depth,
-            rolling_tok_per_sec: v.rolling_tok_per_sec,
-            kv_compressed_bytes: v.kv_compressed_bytes,
-            kv_fp16_equiv_bytes: v.kv_fp16_equiv_bytes,
-            forward_steps_total: v.forward_steps_total,
-            tokens_processed_total: v.tokens_processed_total,
-            kv_quant_mode: v.kv_quant_mode,
-            kv_compression_ratio: v.kv_compression_ratio,
-            kv_saved_bytes: v.kv_saved_bytes,
-            process_rss_mb: 0,
-            process_commit_mb: 0,
-            host_ram_used_mb: 0,
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct PeerRegisterLegacyOwned {
-    capability: crate::PeerCapability,
-    role: crate::NodeRole,
-    load: LoadMetricsLegacyOwned,
-    knowledge: Option<PublishCentroids>,
-    admission: Option<AdmissionProof>,
-    kv_prefix_bloom: Vec<u64>,
-    kv_block_tokens: u16,
-}
-
-#[derive(Deserialize)]
-struct PeerRegisterLegacyV2Owned {
-    capability: crate::PeerCapability,
-    role: crate::NodeRole,
-    load: LoadMetricsLegacyOwned,
-    knowledge: Option<PublishCentroids>,
-    admission: Option<AdmissionProof>,
-    kv_prefix_bloom: Vec<u64>,
-    kv_block_tokens: u16,
-    allocation_request: crate::AllocationRequest,
-    hardware: Option<crate::WorkerHardwareTelemetry>,
-    link_rtt_ms: Option<f32>,
-}
-
-#[derive(Deserialize)]
-struct PeerRegisterLegacyV3Owned {
-    capability: crate::PeerCapability,
-    role: crate::NodeRole,
-    load: LoadMetrics,
-    knowledge: Option<PublishCentroids>,
-    admission: Option<AdmissionProof>,
-    kv_prefix_bloom: Vec<u64>,
-    kv_block_tokens: u16,
-    allocation_request: crate::AllocationRequest,
-    hardware: Option<crate::WorkerHardwareTelemetry>,
-    link_rtt_ms: Option<f32>,
-}
-
-#[derive(Deserialize)]
-struct RegisterAckLegacyOwned {
-    accepted: bool,
-    reason: String,
-    self_record: Option<crate::PeerRecord>,
-    peers: Vec<crate::PeerRecord>,
-}
-
-#[derive(Deserialize)]
-struct PeerHeartbeatLegacyOwned {
-    capability: crate::PeerCapability,
-    load: LoadMetricsLegacyOwned,
-    kv_prefix_bloom: Vec<u64>,
-    kv_block_tokens: u16,
-}
-
-#[derive(Deserialize)]
-struct PeerHeartbeatLegacyV2Owned {
-    capability: crate::PeerCapability,
-    load: LoadMetricsLegacyOwned,
-    kv_prefix_bloom: Vec<u64>,
-    kv_block_tokens: u16,
-    hardware: Option<crate::WorkerHardwareTelemetry>,
-    link_rtt_ms: Option<f32>,
-}
-
-#[derive(Deserialize)]
-struct GetClusterAssignmentRequestLegacyOwned {
-    peer_id: crate::PeerId,
-    allocation_request: crate::AllocationRequest,
-    hardware: crate::WorkerHardwareTelemetry,
-    link_rtt_ms: Option<f32>,
-    total_layers_hint: Option<u16>,
-    model_hash: Option<String>,
-    currently_loaded_range: Option<LayerRange>,
-}
-
-#[derive(Serialize)]
-struct ForwardRequestControl<'a> {
-    session_id: SessionId,
-    sequence_offset: SequenceOffset,
-    layer_range: LayerRange,
-    remaining_hops: &'a [PipelineHop],
-    verify_draft_tokens: &'a Option<Vec<u32>>,
-    discard_output: bool,
-    repetition_penalty: f32,
-    penalty_tokens: &'a [u32],
-    draft_id: Option<DraftId>,
-    draft_probs: &'a [f32],
-    adapter_id: &'a Option<String>,
-    early_exit_threshold: f32,
-    grammar: &'a Option<GrammarConstraint>,
-    prompt_token_len: u32,
-    wire_dtype: Option<WireDType>,
-    scale_factors: &'a Option<Vec<f32>>,
-    block_size: Option<u16>,
-}
-
-#[derive(Deserialize)]
-struct ForwardRequestControlOwned {
-    session_id: SessionId,
-    sequence_offset: SequenceOffset,
-    layer_range: LayerRange,
-    remaining_hops: Vec<PipelineHop>,
-    verify_draft_tokens: Option<Vec<u32>>,
-    discard_output: bool,
-    repetition_penalty: f32,
-    penalty_tokens: Vec<u32>,
-    draft_id: Option<DraftId>,
-    draft_probs: Vec<f32>,
-    adapter_id: Option<String>,
-    early_exit_threshold: f32,
-    grammar: Option<GrammarConstraint>,
-    prompt_token_len: u32,
-    wire_dtype: Option<WireDType>,
-    scale_factors: Option<Vec<f32>>,
-    block_size: Option<u16>,
-}
-
 #[derive(Serialize)]
 struct ForwardRequestControlV5Ext<'a> {
     session_id: SessionId,
@@ -289,118 +131,6 @@ struct ForwardRequestControlV5ExtOwned {
 }
 
 #[derive(Serialize)]
-struct ForwardResponseControl<'a> {
-    session_id: SessionId,
-    sequence_offset: SequenceOffset,
-    layer_range: LayerRange,
-    compute_micros: u64,
-    verification: &'a Option<VerificationResult>,
-    early_exit: Option<EarlyExitDecision>,
-    stage_kv_stored_bytes: u64,
-    stage_kv_fp16_bytes: u64,
-    scale_factors: &'a Option<Vec<f32>>,
-    block_size: Option<u16>,
-}
-
-#[derive(Deserialize)]
-struct ForwardResponseControlOwned {
-    session_id: SessionId,
-    sequence_offset: SequenceOffset,
-    layer_range: LayerRange,
-    compute_micros: u64,
-    verification: Option<VerificationResult>,
-    early_exit: Option<EarlyExitDecision>,
-    stage_kv_stored_bytes: u64,
-    stage_kv_fp16_bytes: u64,
-    scale_factors: Option<Vec<f32>>,
-    block_size: Option<u16>,
-}
-
-#[derive(Serialize)]
-struct StageHopTelemetryV5<'a> {
-    peer_id: &'a crate::PeerId,
-    layer_range: LayerRange,
-    compute_micros: u64,
-    downstream_network_micros: u64,
-    outbound_wire_dtype: Option<WireDType>,
-    outbound_wire_bytes: u64,
-}
-
-#[derive(Deserialize)]
-struct StageHopTelemetryV5Owned {
-    peer_id: crate::PeerId,
-    layer_range: LayerRange,
-    compute_micros: u64,
-    downstream_network_micros: u64,
-    outbound_wire_dtype: Option<WireDType>,
-    outbound_wire_bytes: u64,
-}
-
-impl From<StageHopTelemetryV5Owned> for StageHopTelemetry {
-    fn from(v: StageHopTelemetryV5Owned) -> Self {
-        Self {
-            peer_id: v.peer_id,
-            layer_range: v.layer_range,
-            compute_micros: v.compute_micros,
-            downstream_network_micros: v.downstream_network_micros,
-            outbound_wire_dtype: v.outbound_wire_dtype,
-            outbound_wire_bytes: v.outbound_wire_bytes,
-            retransmits: 0,
-            loss_rate: 0.0,
-            effective_mtu: 0,
-            offload_h2d_ms: 0.0,
-            ram_offloaded_layers: 0,
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct ForwardResponseControlV5Ext<'a> {
-    session_id: SessionId,
-    sequence_offset: SequenceOffset,
-    layer_range: LayerRange,
-    compute_micros: u64,
-    verification: &'a Option<VerificationResult>,
-    early_exit: Option<EarlyExitDecision>,
-    stage_kv_stored_bytes: u64,
-    stage_kv_fp16_bytes: u64,
-    scale_factors: &'a Option<Vec<f32>>,
-    block_size: Option<u16>,
-    stage_telemetry: Vec<StageHopTelemetryV5<'a>>,
-}
-
-#[derive(Serialize)]
-struct ForwardResponseControlV5Ext2<'a> {
-    session_id: SessionId,
-    sequence_offset: SequenceOffset,
-    layer_range: LayerRange,
-    compute_micros: u64,
-    verification: &'a Option<VerificationResult>,
-    early_exit: Option<EarlyExitDecision>,
-    stage_kv_stored_bytes: u64,
-    stage_kv_fp16_bytes: u64,
-    scale_factors: &'a Option<Vec<f32>>,
-    block_size: Option<u16>,
-    stage_telemetry: &'a [StageHopTelemetry],
-}
-
-#[derive(Serialize)]
-struct ForwardResponseControlV5Ext3<'a> {
-    session_id: SessionId,
-    sequence_offset: SequenceOffset,
-    layer_range: LayerRange,
-    compute_micros: u64,
-    verification: &'a Option<VerificationResult>,
-    early_exit: Option<EarlyExitDecision>,
-    stage_kv_stored_bytes: u64,
-    stage_kv_fp16_bytes: u64,
-    scale_factors: &'a Option<Vec<f32>>,
-    block_size: Option<u16>,
-    stage_telemetry: &'a [StageHopTelemetry],
-    moe_telemetry: Option<crate::moe::MoeTelemetrySnapshot>,
-}
-
-#[derive(Serialize)]
 struct ForwardResponseControlV5Ext4<'a> {
     session_id: SessionId,
     sequence_offset: SequenceOffset,
@@ -415,65 +145,6 @@ struct ForwardResponseControlV5Ext4<'a> {
     stage_telemetry: &'a [StageHopTelemetry],
     moe_telemetry: Option<crate::moe::MoeTelemetrySnapshot>,
     terminal_logprobs: &'a [crate::TokenLogprob],
-}
-
-#[derive(Deserialize)]
-struct ForwardResponseLegacyOwned {
-    session_id: SessionId,
-    sequence_offset: SequenceOffset,
-    layer_range: LayerRange,
-    activations: TensorPayload,
-    compute_micros: u64,
-    verification: Option<VerificationResult>,
-    early_exit: Option<EarlyExitDecision>,
-    stage_kv_stored_bytes: u64,
-    stage_kv_fp16_bytes: u64,
-}
-
-#[derive(Deserialize)]
-struct ForwardResponseControlV5ExtOwned {
-    session_id: SessionId,
-    sequence_offset: SequenceOffset,
-    layer_range: LayerRange,
-    compute_micros: u64,
-    verification: Option<VerificationResult>,
-    early_exit: Option<EarlyExitDecision>,
-    stage_kv_stored_bytes: u64,
-    stage_kv_fp16_bytes: u64,
-    scale_factors: Option<Vec<f32>>,
-    block_size: Option<u16>,
-    stage_telemetry: Vec<StageHopTelemetryV5Owned>,
-}
-
-#[derive(Deserialize)]
-struct ForwardResponseControlV5Ext2Owned {
-    session_id: SessionId,
-    sequence_offset: SequenceOffset,
-    layer_range: LayerRange,
-    compute_micros: u64,
-    verification: Option<VerificationResult>,
-    early_exit: Option<EarlyExitDecision>,
-    stage_kv_stored_bytes: u64,
-    stage_kv_fp16_bytes: u64,
-    scale_factors: Option<Vec<f32>>,
-    block_size: Option<u16>,
-    stage_telemetry: Vec<StageHopTelemetry>,
-}
-
-#[derive(Deserialize)]
-struct ForwardResponseControlV5Ext3Owned {
-    session_id: SessionId,
-    sequence_offset: SequenceOffset,
-    layer_range: LayerRange,
-    compute_micros: u64,
-    verification: Option<VerificationResult>,
-    early_exit: Option<EarlyExitDecision>,
-    stage_kv_stored_bytes: u64,
-    stage_kv_fp16_bytes: u64,
-    scale_factors: Option<Vec<f32>>,
-    block_size: Option<u16>,
-    stage_telemetry: Vec<StageHopTelemetry>,
-    moe_telemetry: Option<crate::moe::MoeTelemetrySnapshot>,
 }
 
 #[derive(Deserialize)]
@@ -568,189 +239,72 @@ pub fn encode_frame_chunks(msg: &Message) -> Result<Vec<Bytes>> {
         Message::ForwardRequest(req) => {
             let (_, block_size) =
                 crate::activation::WireTensorDType::from_data_type(&req.activations.dtype);
-            let chunks = if req.terminal_sample.is_some() {
-                let ctrl = ForwardRequestControlV5Ext {
-                    session_id: req.session_id,
-                    sequence_offset: req.sequence_offset,
-                    layer_range: req.layer_range,
-                    remaining_hops: &req.remaining_hops,
-                    verify_draft_tokens: &req.verify_draft_tokens,
-                    discard_output: req.discard_output,
-                    repetition_penalty: req.repetition_penalty,
-                    penalty_tokens: &req.penalty_tokens,
-                    draft_id: req.draft_id,
-                    draft_probs: &req.draft_probs,
-                    adapter_id: &req.adapter_id,
-                    early_exit_threshold: req.early_exit_threshold,
-                    grammar: &req.grammar,
-                    prompt_token_len: req.prompt_token_len,
-                    wire_dtype: req.wire_dtype,
-                    scale_factors: &req.activations.scale_factors,
-                    block_size,
-                    terminal_sample: &req.terminal_sample,
-                };
-                encode_binary_activation_chunks(
-                    MessageType::ForwardRequestBin,
-                    &ctrl,
-                    req.session_id,
-                    &req.activations,
-                )?
-            } else {
-                let ctrl = ForwardRequestControl {
-                    session_id: req.session_id,
-                    sequence_offset: req.sequence_offset,
-                    layer_range: req.layer_range,
-                    remaining_hops: &req.remaining_hops,
-                    verify_draft_tokens: &req.verify_draft_tokens,
-                    discard_output: req.discard_output,
-                    repetition_penalty: req.repetition_penalty,
-                    penalty_tokens: &req.penalty_tokens,
-                    draft_id: req.draft_id,
-                    draft_probs: &req.draft_probs,
-                    adapter_id: &req.adapter_id,
-                    early_exit_threshold: req.early_exit_threshold,
-                    grammar: &req.grammar,
-                    prompt_token_len: req.prompt_token_len,
-                    wire_dtype: req.wire_dtype,
-                    scale_factors: &req.activations.scale_factors,
-                    block_size,
-                };
-                encode_binary_activation_chunks(
-                    MessageType::ForwardRequestBin,
-                    &ctrl,
-                    req.session_id,
-                    &req.activations,
-                )?
+            // Single canonical control layout for `ForwardRequestBin`. The extended
+            // control (`ForwardRequestControlV5Ext`) is emitted unconditionally, so the
+            // decoder can be strict: a shorter control block is then only reachable as a
+            // truncated/forged frame and must fail closed instead of silently decoding
+            // as `terminal_sample: None`.
+            let ctrl = ForwardRequestControlV5Ext {
+                session_id: req.session_id,
+                sequence_offset: req.sequence_offset,
+                layer_range: req.layer_range,
+                remaining_hops: &req.remaining_hops,
+                verify_draft_tokens: &req.verify_draft_tokens,
+                discard_output: req.discard_output,
+                repetition_penalty: req.repetition_penalty,
+                penalty_tokens: &req.penalty_tokens,
+                draft_id: req.draft_id,
+                draft_probs: &req.draft_probs,
+                adapter_id: &req.adapter_id,
+                early_exit_threshold: req.early_exit_threshold,
+                grammar: &req.grammar,
+                prompt_token_len: req.prompt_token_len,
+                wire_dtype: req.wire_dtype,
+                scale_factors: &req.activations.scale_factors,
+                block_size,
+                terminal_sample: &req.terminal_sample,
             };
-            if let Some(chunks) = chunks {
+            if let Some(chunks) = encode_binary_activation_chunks(
+                MessageType::ForwardRequestBin,
+                &ctrl,
+                req.session_id,
+                &req.activations,
+            )? {
                 return Ok(chunks);
             }
         }
         Message::ForwardResponse(resp) => {
             let (_, block_size) =
                 crate::activation::WireTensorDType::from_data_type(&resp.activations.dtype);
-            let chunks = if !resp.terminal_logprobs.is_empty() {
-                let ctrl = ForwardResponseControlV5Ext4 {
-                    session_id: resp.session_id,
-                    sequence_offset: resp.sequence_offset,
-                    layer_range: resp.layer_range,
-                    compute_micros: resp.compute_micros,
-                    verification: &resp.verification,
-                    early_exit: resp.early_exit,
-                    stage_kv_stored_bytes: resp.stage_kv_stored_bytes,
-                    stage_kv_fp16_bytes: resp.stage_kv_fp16_bytes,
-                    scale_factors: &resp.activations.scale_factors,
-                    block_size,
-                    stage_telemetry: &resp.stage_telemetry,
-                    moe_telemetry: resp.moe_telemetry,
-                    terminal_logprobs: &resp.terminal_logprobs,
-                };
-                encode_binary_activation_chunks(
-                    MessageType::ForwardResponseBin,
-                    &ctrl,
-                    resp.session_id,
-                    &resp.activations,
-                )?
-            } else if resp.stage_telemetry.is_empty() {
-                let ctrl = ForwardResponseControl {
-                    session_id: resp.session_id,
-                    sequence_offset: resp.sequence_offset,
-                    layer_range: resp.layer_range,
-                    compute_micros: resp.compute_micros,
-                    verification: &resp.verification,
-                    early_exit: resp.early_exit,
-                    stage_kv_stored_bytes: resp.stage_kv_stored_bytes,
-                    stage_kv_fp16_bytes: resp.stage_kv_fp16_bytes,
-                    scale_factors: &resp.activations.scale_factors,
-                    block_size,
-                };
-                encode_binary_activation_chunks(
-                    MessageType::ForwardResponseBin,
-                    &ctrl,
-                    resp.session_id,
-                    &resp.activations,
-                )?
-            } else if resp.moe_telemetry.is_some() {
-                let ctrl = ForwardResponseControlV5Ext3 {
-                    session_id: resp.session_id,
-                    sequence_offset: resp.sequence_offset,
-                    layer_range: resp.layer_range,
-                    compute_micros: resp.compute_micros,
-                    verification: &resp.verification,
-                    early_exit: resp.early_exit,
-                    stage_kv_stored_bytes: resp.stage_kv_stored_bytes,
-                    stage_kv_fp16_bytes: resp.stage_kv_fp16_bytes,
-                    scale_factors: &resp.activations.scale_factors,
-                    block_size,
-                    stage_telemetry: &resp.stage_telemetry,
-                    moe_telemetry: resp.moe_telemetry,
-                };
-                encode_binary_activation_chunks(
-                    MessageType::ForwardResponseBin,
-                    &ctrl,
-                    resp.session_id,
-                    &resp.activations,
-                )?
-            } else if resp.stage_telemetry.iter().any(|s| {
-                s.retransmits != 0
-                    || s.loss_rate != 0.0
-                    || s.effective_mtu != 0
-                    || s.offload_h2d_ms != 0.0
-                    || s.ram_offloaded_layers != 0
-            }) {
-                let ctrl = ForwardResponseControlV5Ext2 {
-                    session_id: resp.session_id,
-                    sequence_offset: resp.sequence_offset,
-                    layer_range: resp.layer_range,
-                    compute_micros: resp.compute_micros,
-                    verification: &resp.verification,
-                    early_exit: resp.early_exit,
-                    stage_kv_stored_bytes: resp.stage_kv_stored_bytes,
-                    stage_kv_fp16_bytes: resp.stage_kv_fp16_bytes,
-                    scale_factors: &resp.activations.scale_factors,
-                    block_size,
-                    stage_telemetry: &resp.stage_telemetry,
-                };
-                encode_binary_activation_chunks(
-                    MessageType::ForwardResponseBin,
-                    &ctrl,
-                    resp.session_id,
-                    &resp.activations,
-                )?
-            } else {
-                let v5_hops: Vec<StageHopTelemetryV5<'_>> = resp
-                    .stage_telemetry
-                    .iter()
-                    .map(|s| StageHopTelemetryV5 {
-                        peer_id: &s.peer_id,
-                        layer_range: s.layer_range,
-                        compute_micros: s.compute_micros,
-                        downstream_network_micros: s.downstream_network_micros,
-                        outbound_wire_dtype: s.outbound_wire_dtype,
-                        outbound_wire_bytes: s.outbound_wire_bytes,
-                    })
-                    .collect();
-                let ctrl = ForwardResponseControlV5Ext {
-                    session_id: resp.session_id,
-                    sequence_offset: resp.sequence_offset,
-                    layer_range: resp.layer_range,
-                    compute_micros: resp.compute_micros,
-                    verification: &resp.verification,
-                    early_exit: resp.early_exit,
-                    stage_kv_stored_bytes: resp.stage_kv_stored_bytes,
-                    stage_kv_fp16_bytes: resp.stage_kv_fp16_bytes,
-                    scale_factors: &resp.activations.scale_factors,
-                    block_size,
-                    stage_telemetry: v5_hops,
-                };
-                encode_binary_activation_chunks(
-                    MessageType::ForwardResponseBin,
-                    &ctrl,
-                    resp.session_id,
-                    &resp.activations,
-                )?
+            // Single canonical control layout for `ForwardResponseBin`: the widest
+            // variant (`ForwardResponseControlV5Ext4`) is emitted unconditionally. The
+            // decoder can then be strict, so a shorter control block can only be a
+            // truncated/forged frame — it must fail closed instead of silently decoding
+            // with `moe_telemetry: None` / `terminal_logprobs: []` or with the per-hop
+            // `retransmits`/`loss_rate`/`effective_mtu`/`offload_h2d_ms`/
+            // `ram_offloaded_layers` fields zeroed out. Emitting the widest control also
+            // stops `moe_telemetry` from shadowing those per-hop link stats.
+            let ctrl = ForwardResponseControlV5Ext4 {
+                session_id: resp.session_id,
+                sequence_offset: resp.sequence_offset,
+                layer_range: resp.layer_range,
+                compute_micros: resp.compute_micros,
+                verification: &resp.verification,
+                early_exit: resp.early_exit,
+                stage_kv_stored_bytes: resp.stage_kv_stored_bytes,
+                stage_kv_fp16_bytes: resp.stage_kv_fp16_bytes,
+                scale_factors: &resp.activations.scale_factors,
+                block_size,
+                stage_telemetry: &resp.stage_telemetry,
+                moe_telemetry: resp.moe_telemetry,
+                terminal_logprobs: &resp.terminal_logprobs,
             };
-            if let Some(chunks) = chunks {
+            if let Some(chunks) = encode_binary_activation_chunks(
+                MessageType::ForwardResponseBin,
+                &ctrl,
+                resp.session_id,
+                &resp.activations,
+            )? {
                 return Ok(chunks);
             }
         }
@@ -965,37 +519,12 @@ pub fn decode_frame_body_bytes_with_limit(body: Bytes, max_len: usize) -> Result
         MessageType::ForwardRequestBin => {
             let (ctrl_end, hdr, data) = decode_binary_activation_parts(&body)?;
             let ctrl_slice = &body[HEADER_BYTES + 4..ctrl_end];
-            let ctrl = if let Ok(ext) =
-                de_with_limit::<ForwardRequestControlV5ExtOwned>(ctrl_slice, effective_max)
-            {
-                ext
-            } else {
-                let legacy: ForwardRequestControlOwned = de_bin_ctrl_with_limit(
-                    MessageType::ForwardRequestBin,
-                    ctrl_slice,
-                    effective_max,
-                )?;
-                ForwardRequestControlV5ExtOwned {
-                    session_id: legacy.session_id,
-                    sequence_offset: legacy.sequence_offset,
-                    layer_range: legacy.layer_range,
-                    remaining_hops: legacy.remaining_hops,
-                    verify_draft_tokens: legacy.verify_draft_tokens,
-                    discard_output: legacy.discard_output,
-                    repetition_penalty: legacy.repetition_penalty,
-                    penalty_tokens: legacy.penalty_tokens,
-                    draft_id: legacy.draft_id,
-                    draft_probs: legacy.draft_probs,
-                    adapter_id: legacy.adapter_id,
-                    early_exit_threshold: legacy.early_exit_threshold,
-                    grammar: legacy.grammar,
-                    prompt_token_len: legacy.prompt_token_len,
-                    wire_dtype: legacy.wire_dtype,
-                    scale_factors: legacy.scale_factors,
-                    block_size: legacy.block_size,
-                    terminal_sample: None,
-                }
-            };
+            // Fail closed: the encoder always emits the extended control
+            // (`ForwardRequestControlV5Ext`), so a shorter control block here can only be
+            // a truncated/forged v6 frame. The removed 17-field fallback would have
+            // re-materialised it as `terminal_sample: None`.
+            let ctrl: ForwardRequestControlV5ExtOwned =
+                de_bin_ctrl_with_limit(MessageType::ForwardRequestBin, ctrl_slice, effective_max)?;
             let dtype = hdr.dtype.to_data_type(ctrl.block_size)?;
             let activations = TensorPayload {
                 shape: hdr.shape_vec(),
@@ -1027,135 +556,35 @@ pub fn decode_frame_body_bytes_with_limit(body: Bytes, max_len: usize) -> Result
         MessageType::ForwardResponseBin => {
             let (ctrl_end, hdr, data) = decode_binary_activation_parts(&body)?;
             let ctrl_slice = &body[HEADER_BYTES + 4..ctrl_end];
-            let (
-                session_id,
-                sequence_offset,
-                layer_range,
-                compute_micros,
-                verification,
-                early_exit,
-                stage_kv_stored_bytes,
-                stage_kv_fp16_bytes,
-                scale_factors,
-                block_size,
-                stage_telemetry,
-                moe_telemetry,
-                terminal_logprobs,
-            ) = if let Ok(ext4) =
-                de_with_limit::<ForwardResponseControlV5Ext4Owned>(ctrl_slice, effective_max)
-            {
-                (
-                    ext4.session_id,
-                    ext4.sequence_offset,
-                    ext4.layer_range,
-                    ext4.compute_micros,
-                    ext4.verification,
-                    ext4.early_exit,
-                    ext4.stage_kv_stored_bytes,
-                    ext4.stage_kv_fp16_bytes,
-                    ext4.scale_factors,
-                    ext4.block_size,
-                    ext4.stage_telemetry,
-                    ext4.moe_telemetry,
-                    ext4.terminal_logprobs,
-                )
-            } else if let Ok(ext3) =
-                de_with_limit::<ForwardResponseControlV5Ext3Owned>(ctrl_slice, effective_max)
-            {
-                (
-                    ext3.session_id,
-                    ext3.sequence_offset,
-                    ext3.layer_range,
-                    ext3.compute_micros,
-                    ext3.verification,
-                    ext3.early_exit,
-                    ext3.stage_kv_stored_bytes,
-                    ext3.stage_kv_fp16_bytes,
-                    ext3.scale_factors,
-                    ext3.block_size,
-                    ext3.stage_telemetry,
-                    ext3.moe_telemetry,
-                    Vec::new(),
-                )
-            } else if let Ok(ext2) =
-                de_with_limit::<ForwardResponseControlV5Ext2Owned>(ctrl_slice, effective_max)
-            {
-                (
-                    ext2.session_id,
-                    ext2.sequence_offset,
-                    ext2.layer_range,
-                    ext2.compute_micros,
-                    ext2.verification,
-                    ext2.early_exit,
-                    ext2.stage_kv_stored_bytes,
-                    ext2.stage_kv_fp16_bytes,
-                    ext2.scale_factors,
-                    ext2.block_size,
-                    ext2.stage_telemetry,
-                    None,
-                    Vec::new(),
-                )
-            } else if let Ok(ext) =
-                de_with_limit::<ForwardResponseControlV5ExtOwned>(ctrl_slice, effective_max)
-            {
-                (
-                    ext.session_id,
-                    ext.sequence_offset,
-                    ext.layer_range,
-                    ext.compute_micros,
-                    ext.verification,
-                    ext.early_exit,
-                    ext.stage_kv_stored_bytes,
-                    ext.stage_kv_fp16_bytes,
-                    ext.scale_factors,
-                    ext.block_size,
-                    ext.stage_telemetry.into_iter().map(Into::into).collect(),
-                    None,
-                    Vec::new(),
-                )
-            } else {
-                let legacy: ForwardResponseControlOwned = de_bin_ctrl_with_limit(
-                    MessageType::ForwardResponseBin,
-                    ctrl_slice,
-                    effective_max,
-                )?;
-                (
-                    legacy.session_id,
-                    legacy.sequence_offset,
-                    legacy.layer_range,
-                    legacy.compute_micros,
-                    legacy.verification,
-                    legacy.early_exit,
-                    legacy.stage_kv_stored_bytes,
-                    legacy.stage_kv_fp16_bytes,
-                    legacy.scale_factors,
-                    legacy.block_size,
-                    Vec::new(),
-                    None,
-                    Vec::new(),
-                )
-            };
-            let dtype = hdr.dtype.to_data_type(block_size)?;
+            // Fail closed: the encoder always emits the widest control
+            // (`ForwardResponseControlV5Ext4`), so a shorter control block here can only
+            // be a truncated/forged v6 frame. The removed ext/ext2/ext3/plain fallbacks
+            // would have silently dropped `moe_telemetry` / `terminal_logprobs` and
+            // zeroed the per-hop `retransmits`, `loss_rate`, `effective_mtu`,
+            // `offload_h2d_ms` and `ram_offloaded_layers` fields.
+            let ctrl: ForwardResponseControlV5Ext4Owned =
+                de_bin_ctrl_with_limit(MessageType::ForwardResponseBin, ctrl_slice, effective_max)?;
+            let dtype = hdr.dtype.to_data_type(ctrl.block_size)?;
             let activations = TensorPayload {
                 shape: hdr.shape_vec(),
                 dtype,
                 data,
-                scale_factors,
+                scale_factors: ctrl.scale_factors,
                 sequence_offset: hdr.seq_pos,
             };
             Ok(Message::ForwardResponse(ForwardResponse {
-                session_id,
-                sequence_offset,
-                layer_range,
+                session_id: ctrl.session_id,
+                sequence_offset: ctrl.sequence_offset,
+                layer_range: ctrl.layer_range,
                 activations,
-                compute_micros,
-                verification,
-                early_exit,
-                stage_kv_stored_bytes,
-                stage_kv_fp16_bytes,
-                stage_telemetry,
-                moe_telemetry,
-                terminal_logprobs,
+                compute_micros: ctrl.compute_micros,
+                verification: ctrl.verification,
+                early_exit: ctrl.early_exit,
+                stage_kv_stored_bytes: ctrl.stage_kv_stored_bytes,
+                stage_kv_fp16_bytes: ctrl.stage_kv_fp16_bytes,
+                stage_telemetry: ctrl.stage_telemetry,
+                moe_telemetry: ctrl.moe_telemetry,
+                terminal_logprobs: ctrl.terminal_logprobs,
             }))
         }
         MessageType::VerifyBatchRequestBin => {
@@ -1235,101 +664,22 @@ pub fn decode_frame_body_with_limit(body: &[u8], max_len: usize) -> Result<Messa
     }
 
     Ok(match kind {
-        MessageType::PeerRegister => {
-            if let Ok(reg) = de_with_limit::<PeerRegister>(payload, effective_max) {
-                Message::PeerRegister(reg)
-            } else if let Ok(v3) =
-                de_with_limit::<PeerRegisterLegacyV3Owned>(payload, effective_max)
-            {
-                Message::PeerRegister(PeerRegister {
-                    capability: v3.capability,
-                    role: v3.role,
-                    load: v3.load,
-                    knowledge: v3.knowledge,
-                    admission: v3.admission,
-                    kv_prefix_bloom: v3.kv_prefix_bloom,
-                    kv_block_tokens: v3.kv_block_tokens,
-                    allocation_request: v3.allocation_request,
-                    hardware: v3.hardware,
-                    link_rtt_ms: v3.link_rtt_ms,
-                    wire_quant: None,
-                })
-            } else if let Ok(v2) =
-                de_with_limit::<PeerRegisterLegacyV2Owned>(payload, effective_max)
-            {
-                Message::PeerRegister(PeerRegister {
-                    capability: v2.capability,
-                    role: v2.role,
-                    load: v2.load.into(),
-                    knowledge: v2.knowledge,
-                    admission: v2.admission,
-                    kv_prefix_bloom: v2.kv_prefix_bloom,
-                    kv_block_tokens: v2.kv_block_tokens,
-                    allocation_request: v2.allocation_request,
-                    hardware: v2.hardware,
-                    link_rtt_ms: v2.link_rtt_ms,
-                    wire_quant: None,
-                })
-            } else {
-                let legacy: PeerRegisterLegacyOwned =
-                    de_bin_ctrl_with_limit(MessageType::PeerRegister, payload, effective_max)?;
-                Message::PeerRegister(PeerRegister {
-                    capability: legacy.capability,
-                    role: legacy.role,
-                    load: legacy.load.into(),
-                    knowledge: legacy.knowledge,
-                    admission: legacy.admission,
-                    kv_prefix_bloom: legacy.kv_prefix_bloom,
-                    kv_block_tokens: legacy.kv_block_tokens,
-                    allocation_request: crate::AllocationRequest::Auto,
-                    hardware: None,
-                    link_rtt_ms: None,
-                    wire_quant: None,
-                })
-            }
-        }
-        MessageType::RegisterAck => {
-            if let Ok(ack) = de_with_limit::<RegisterAck>(payload, effective_max) {
-                Message::RegisterAck(ack)
-            } else {
-                let legacy: RegisterAckLegacyOwned =
-                    de_bin_ctrl_with_limit(MessageType::RegisterAck, payload, effective_max)?;
-                Message::RegisterAck(RegisterAck {
-                    accepted: legacy.accepted,
-                    reason: legacy.reason,
-                    self_record: legacy.self_record,
-                    peers: legacy.peers,
-                    wire_quant: None,
-                })
-            }
-        }
-        MessageType::PeerHeartbeat => {
-            if let Ok(hb) = de_with_limit::<PeerHeartbeat>(payload, effective_max) {
-                Message::PeerHeartbeat(hb)
-            } else if let Ok(v2) =
-                de_with_limit::<PeerHeartbeatLegacyV2Owned>(payload, effective_max)
-            {
-                Message::PeerHeartbeat(PeerHeartbeat {
-                    capability: v2.capability,
-                    load: v2.load.into(),
-                    kv_prefix_bloom: v2.kv_prefix_bloom,
-                    kv_block_tokens: v2.kv_block_tokens,
-                    hardware: v2.hardware,
-                    link_rtt_ms: v2.link_rtt_ms,
-                })
-            } else {
-                let legacy: PeerHeartbeatLegacyOwned =
-                    de_bin_ctrl_with_limit(MessageType::PeerHeartbeat, payload, effective_max)?;
-                Message::PeerHeartbeat(PeerHeartbeat {
-                    capability: legacy.capability,
-                    load: legacy.load.into(),
-                    kv_prefix_bloom: legacy.kv_prefix_bloom,
-                    kv_block_tokens: legacy.kv_block_tokens,
-                    hardware: None,
-                    link_rtt_ms: None,
-                })
-            }
-        }
+        // Fail closed: `WIRE_VERSION = 6` has no rolling compatibility with pre-v6
+        // layouts (they are rejected at the version gate above), so a shorter payload
+        // here can only be a truncated/forged v6 frame. The removed v0/v2/v3 fallbacks
+        // would have re-materialised the missing tail as `allocation_request: Auto`
+        // (silently dropping a worker's `Manual` claim), `hardware: None`,
+        // `link_rtt_ms: None`, `wire_quant: None` plus zeroed `process_rss_mb` /
+        // `process_commit_mb` / `host_ram_used_mb`.
+        MessageType::PeerRegister => Message::PeerRegister(de!(payload)?),
+        // Fail closed (see `PeerRegister`): the removed fallback would have decoded a
+        // truncated v6 ack with `wire_quant: None`, downgrading the quant policy the
+        // coordinator enforces.
+        MessageType::RegisterAck => Message::RegisterAck(de!(payload)?),
+        // Fail closed (see `PeerRegister`): the removed fallbacks would have decoded a
+        // truncated v6 heartbeat with `hardware: None`, `link_rtt_ms: None` and zeroed
+        // `process_rss_mb` / `process_commit_mb` / `host_ram_used_mb`.
+        MessageType::PeerHeartbeat => Message::PeerHeartbeat(de!(payload)?),
         MessageType::Ping => Message::Ping(de!(payload)?),
         MessageType::Pong => Message::Pong(de!(payload)?),
         MessageType::ClaimLayersRequest => Message::ClaimLayersRequest(de!(payload)?),
@@ -1337,28 +687,11 @@ pub fn decode_frame_body_with_limit(body: &[u8], max_len: usize) -> Result<Messa
         MessageType::PeerDirectorySync => Message::PeerDirectorySync(de!(payload)?),
         MessageType::PublishCentroids => Message::PublishCentroids(de!(payload)?),
         MessageType::ForwardRequest => Message::ForwardRequest(de!(payload)?),
-        MessageType::ForwardResponse => {
-            if let Ok(resp) = de_with_limit::<ForwardResponse>(payload, effective_max) {
-                Message::ForwardResponse(resp)
-            } else {
-                let legacy: ForwardResponseLegacyOwned =
-                    de_bin_ctrl_with_limit(MessageType::ForwardResponse, payload, effective_max)?;
-                Message::ForwardResponse(ForwardResponse {
-                    session_id: legacy.session_id,
-                    sequence_offset: legacy.sequence_offset,
-                    layer_range: legacy.layer_range,
-                    activations: legacy.activations,
-                    compute_micros: legacy.compute_micros,
-                    verification: legacy.verification,
-                    early_exit: legacy.early_exit,
-                    stage_kv_stored_bytes: legacy.stage_kv_stored_bytes,
-                    stage_kv_fp16_bytes: legacy.stage_kv_fp16_bytes,
-                    stage_telemetry: Vec::new(),
-                    moe_telemetry: None,
-                    terminal_logprobs: Vec::new(),
-                })
-            }
-        }
+        // Fail closed (see `PeerRegister`): the tag-17 bincode encoder always writes the
+        // complete `ForwardResponse`, so the removed 9-field fallback was only reachable
+        // by a truncated v6 frame and would have dropped `stage_telemetry`,
+        // `moe_telemetry` and `terminal_logprobs`.
+        MessageType::ForwardResponse => Message::ForwardResponse(de!(payload)?),
         MessageType::VerifyBatchRequest => Message::VerifyBatchRequest(de!(payload)?),
         MessageType::VerifyBatchResponse => Message::VerifyBatchResponse(de!(payload)?),
         MessageType::EvictCacheRequest => Message::EvictCacheRequest(de!(payload)?),
@@ -1390,26 +723,11 @@ pub fn decode_frame_body_with_limit(body: &[u8], max_len: usize) -> Result<Messa
         MessageType::RagDocDeleteResponse => Message::RagDocDeleteResponse(de!(payload)?),
         MessageType::SplitSliceRequest => Message::SplitSliceRequest(de!(payload)?),
         MessageType::SplitSliceResponse => Message::SplitSliceResponse(de!(payload)?),
+        // Fail closed (see `PeerRegister`): the removed 7-field fallback would have
+        // dropped `model_spec_hint` from a truncated v6 request, letting the planner
+        // assign against the wrong model spec.
         MessageType::GetClusterAssignmentRequest => {
-            if let Ok(req) = de_with_limit::<GetClusterAssignmentRequest>(payload, effective_max) {
-                Message::GetClusterAssignmentRequest(req)
-            } else {
-                let legacy: GetClusterAssignmentRequestLegacyOwned = de_bin_ctrl_with_limit(
-                    MessageType::GetClusterAssignmentRequest,
-                    payload,
-                    effective_max,
-                )?;
-                Message::GetClusterAssignmentRequest(GetClusterAssignmentRequest {
-                    peer_id: legacy.peer_id,
-                    allocation_request: legacy.allocation_request,
-                    hardware: legacy.hardware,
-                    link_rtt_ms: legacy.link_rtt_ms,
-                    total_layers_hint: legacy.total_layers_hint,
-                    model_hash: legacy.model_hash,
-                    currently_loaded_range: legacy.currently_loaded_range,
-                    model_spec_hint: None,
-                })
-            }
+            Message::GetClusterAssignmentRequest(de!(payload)?)
         }
         // Fail closed: no legacy fallback. `WIRE_VERSION = 6` has no rolling
         // compatibility with v5 frames (they are rejected at the version gate above),
