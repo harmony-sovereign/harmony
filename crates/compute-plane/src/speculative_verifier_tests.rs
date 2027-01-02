@@ -1,6 +1,9 @@
 //! Unit and statistical equivalence tests for [`SpeculativeVerifier`] and [`AutoThrottleController`].
 
-use super::{AutoThrottleController, DeterministicRng, SamplingParams, SpeculativeVerifier};
+use super::{
+    sample_terminal_row, AutoThrottleController, DeterministicRng, SamplingParams,
+    SpeculativeVerifier,
+};
 
 #[test]
 fn sampling_params_validation_rejects_invalid_bounds() {
@@ -265,4 +268,31 @@ fn residual_and_bonus_zero_prob_branches_and_finite_throttle() {
     // Finite AutoThrottleController::for_pld
     let ctrl = AutoThrottleController::for_pld(0.25);
     assert!(!ctrl.is_throttled());
+}
+
+#[test]
+fn terminal_sample_with_top_logprobs_matches_verify_and_returns_sorted_logprobs() {
+    let params = SamplingParams {
+        temperature: 0.7,
+        top_p: 0.9,
+        top_k: 40,
+        repetition_penalty: 1.1,
+        stop_tokens: Vec::new(),
+    };
+    let logits = [0.2_f32, 3.1, -0.5, 1.8, 2.4, -1.2];
+    let penalty_tokens = [1_u32, 4];
+    let seed = 0x1234_5678_9ABC_DEF0;
+
+    let mut verifier = SpeculativeVerifier::new(params.clone(), seed).unwrap();
+    let expected = verifier.verify(&[], &logits, 6, &penalty_tokens).unwrap();
+
+    let (sampled, top_lps) =
+        sample_terminal_row(&logits, &params, seed, &penalty_tokens, Some(3)).unwrap();
+    assert_eq!(sampled, expected.emitted_tokens[0]);
+    assert_eq!(top_lps.len(), 3);
+    assert!(top_lps[0].logprob >= top_lps[1].logprob);
+    assert!(top_lps[1].logprob >= top_lps[2].logprob);
+    assert!(top_lps
+        .iter()
+        .all(|lp| lp.logprob <= 0.0 && lp.logprob.is_finite()));
 }

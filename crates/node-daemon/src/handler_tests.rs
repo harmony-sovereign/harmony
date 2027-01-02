@@ -36,6 +36,7 @@ fn forward_req(offset: u32, tokens: u32, range: LayerRange) -> Message {
         grammar: None,
         prompt_token_len: 0,
         wire_dtype: None,
+        terminal_sample: None,
     })
 }
 
@@ -107,6 +108,7 @@ async fn accepts_int8_input_and_rejects_wrong_layer_range() {
         grammar: None,
         prompt_token_len: 0,
         wire_dtype: None,
+        terminal_sample: None,
     });
     assert!(matches!(
         h.handle(&"p".into(), req).await,
@@ -378,6 +380,7 @@ async fn terminal_stage_verifies_in_the_forward_call() {
             grammar: None,
             prompt_token_len: 0,
             wire_dtype: None,
+            terminal_sample: None,
         })
     };
 
@@ -684,6 +687,7 @@ async fn forward_and_verify_reject_invalid_activations_and_bound_kv_sessions() {
         grammar: None,
         prompt_token_len: 0,
         wire_dtype: None,
+        terminal_sample: None,
     });
     assert_eq!(
         code(&h.handle(&"p".into(), bad_rank_req).await),
@@ -1114,6 +1118,7 @@ async fn chained_two_stage_forward_reports_both_stages_compute_micros_network_mi
         grammar: None,
         prompt_token_len: 0,
         wire_dtype: Some(protocol::WireDType::Int8PerToken),
+        terminal_sample: None,
     });
 
     let reply = h0.handle(&"gateway-peer".into(), req).await;
@@ -1264,6 +1269,7 @@ async fn forward_respects_negotiated_target_wire_dtype_when_wire_dtype_is_none_a
         grammar: None,
         prompt_token_len: 0,
         wire_dtype: None,
+        terminal_sample: None,
     });
 
     let reply = h0.handle(&"gateway-peer".into(), req).await;

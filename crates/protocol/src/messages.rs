@@ -8,8 +8,8 @@ use crate::{
     AdapterDescriptor, AllocationObjective, AllocationRequest, ClusterModelSpec, DataType, DraftId,
     EarlyExitDecision, ExecutionMode, GrammarConstraint, KvSessionSnapshot, LayerOverlap,
     LayerRange, NodeRole, PeerCapability, PeerId, PeerLayerAssignment, PlannerState,
-    SequenceOffset, SessionId, SpeculativeBatch, TensorPayload, TurboQuantVector,
-    VerificationResult, WireDType, WorkerHardwareTelemetry,
+    SequenceOffset, SessionId, SpeculativeBatch, TensorPayload, TerminalSampleParams, TokenLogprob,
+    TurboQuantVector, VerificationResult, WireDType, WorkerHardwareTelemetry,
 };
 use serde::{Deserialize, Serialize};
 
@@ -260,6 +260,11 @@ pub struct ForwardRequest {
     /// Preferred wire activation dtype for non-terminal hops along this forward pipeline.
     #[serde(default)]
     pub wire_dtype: Option<WireDType>,
+    /// Optional terminal-stage sampling parameters; when set (and `verify_draft_tokens` is `None`),
+    /// the terminal stage samples locally and returns the token in `ForwardResponse::verification`
+    /// with an empty `0`-byte `activations` tensor instead of full-vocab `Fp32` logits.
+    #[serde(default)]
+    pub terminal_sample: Option<TerminalSampleParams>,
 }
 
 /// One downstream stage of a chained forward. `listen_addr` is only a dial
@@ -325,6 +330,9 @@ pub struct ForwardResponse {
     /// Aggregated Hybrid MoE runtime telemetry across traversed stages (if MoE is active).
     #[serde(default)]
     pub moe_telemetry: Option<crate::moe::MoeTelemetrySnapshot>,
+    /// Optional top-k logprobs returned when `ForwardRequest::terminal_sample.top_logprobs` was set.
+    #[serde(default)]
+    pub terminal_logprobs: Vec<TokenLogprob>,
 }
 
 impl ForwardResponse {
@@ -348,6 +356,7 @@ impl ForwardResponse {
             stage_kv_fp16_bytes: 0,
             stage_telemetry: Vec::new(),
             moe_telemetry: None,
+            terminal_logprobs: Vec::new(),
         }
     }
 }

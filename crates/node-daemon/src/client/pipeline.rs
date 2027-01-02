@@ -267,6 +267,7 @@ impl SwarmClient {
         draft_probs: &[f32],
         early_exit_sync: Option<&SkippedLayerKvBuffer>,
         early_exit_threshold: f32,
+        terminal_sample: Option<protocol::TerminalSampleParams>,
     ) -> Result<PipelineOut> {
         let can_chain = chained
             && route.len() > 1
@@ -286,6 +287,7 @@ impl SwarmClient {
                     draft_id,
                     draft_probs,
                     early_exit_threshold,
+                    terminal_sample,
                 )
                 .await;
         }
@@ -320,12 +322,14 @@ impl SwarmClient {
             let input = trace.is_some().then(|| stage_input.clone());
             let is_last = i + 1 == route.len();
             let verify_here = is_last.then(|| verify.map(<[u32]>::to_vec)).flatten();
-            let rep_pen = if verify_here.is_some() {
+            let terminal_sample_here = is_last.then(|| terminal_sample.clone()).flatten();
+            let needs_terminal_eval = verify_here.is_some() || terminal_sample_here.is_some();
+            let rep_pen = if needs_terminal_eval {
                 repetition_penalty
             } else {
                 1.0
             };
-            let pen_toks = if verify_here.is_some()
+            let pen_toks = if needs_terminal_eval
                 && ((rep_pen - 1.0).abs() > 1e-6 || self.cfg.grammar.is_some())
             {
                 penalty_tokens.to_vec()
@@ -351,13 +355,14 @@ impl SwarmClient {
                 },
                 adapter_id: self.cfg.adapter_id.clone(),
                 early_exit_threshold,
-                grammar: if is_last && verify_here.is_some() {
+                grammar: if is_last && needs_terminal_eval {
                     self.cfg.grammar.clone()
                 } else {
                     None
                 },
                 prompt_token_len: self.cfg.prompt_token_len,
                 wire_dtype: req_wire_dtype,
+                terminal_sample: terminal_sample_here,
             });
             let stage_timeout =
                 resolve_single_stage_timeout(&self.cfg, self.net.transport().request_timeout());
@@ -498,6 +503,7 @@ impl SwarmClient {
         draft_id: Option<DraftId>,
         draft_probs: &[f32],
         early_exit_threshold: f32,
+        terminal_sample: Option<protocol::TerminalSampleParams>,
     ) -> Result<PipelineOut> {
         let first = &route[0];
         let hops: Vec<PipelineHop> = route[1..]
@@ -512,17 +518,19 @@ impl SwarmClient {
         if remote {
             tally.add(&activations);
         }
-        let rep_pen = if verify.is_some() {
+        let needs_terminal_eval = verify.is_some() || terminal_sample.is_some();
+        let rep_pen = if needs_terminal_eval {
             repetition_penalty
         } else {
             1.0
         };
-        let pen_toks =
-            if verify.is_some() && ((rep_pen - 1.0).abs() > 1e-6 || self.cfg.grammar.is_some()) {
-                penalty_tokens.to_vec()
-            } else {
-                Vec::new()
-            };
+        let pen_toks = if needs_terminal_eval
+            && ((rep_pen - 1.0).abs() > 1e-6 || self.cfg.grammar.is_some())
+        {
+            penalty_tokens.to_vec()
+        } else {
+            Vec::new()
+        };
         let req_wire_dtype = self.effective_request_wire_dtype(route);
         let request = Message::ForwardRequest(ForwardRequest {
             session_id: session,
@@ -542,13 +550,14 @@ impl SwarmClient {
             },
             adapter_id: self.cfg.adapter_id.clone(),
             early_exit_threshold,
-            grammar: if verify.is_some() {
+            grammar: if needs_terminal_eval {
                 self.cfg.grammar.clone()
             } else {
                 None
             },
             prompt_token_len: self.cfg.prompt_token_len,
             wire_dtype: req_wire_dtype,
+            terminal_sample,
         });
         // The nested exchange crosses every stage, so it gets a hop budget each.
         let timeout = resolve_chained_forward_timeout(
@@ -752,6 +761,7 @@ impl SwarmClient {
                         grammar: None,
                         prompt_token_len: 0,
                         wire_dtype: req_wire_dtype,
+                        terminal_sample: None,
                     });
                     let (net, local, peer, range) = (
                         self.net.clone(),
@@ -851,6 +861,7 @@ impl SwarmClient {
                     grammar: None,
                     prompt_token_len: 0,
                     wire_dtype: req_wire_dtype,
+                    terminal_sample: None,
                 });
                 let stage0_reply = call_stage_within(
                     &self.net,
@@ -896,6 +907,7 @@ impl SwarmClient {
                     grammar: None,
                     prompt_token_len: 0,
                     wire_dtype: req_wire_dtype,
+                    terminal_sample: None,
                 });
                 let net = self.net.clone();
                 let local = self.local.clone();
@@ -967,6 +979,7 @@ impl SwarmClient {
                     &[],
                     None,
                     1.0,
+                    None,
                 )
                 .await
                 .with_context(|| format!("prefill chunk {start}..{end}"))?;
@@ -1523,6 +1536,13 @@ impl SwarmClient {
         };
         let chained = st.chain && !audited && !st.early_exit_sync.has_pending_catchup();
         let fused = self.cfg.fused_verify && !draft.is_empty();
+        let terminal_sample = draft.is_empty().then(|| protocol::TerminalSampleParams {
+            temperature: self.cfg.temperature,
+            top_p: self.cfg.top_p,
+            top_k: u32::try_from(self.cfg.top_k).unwrap_or(u32::MAX),
+            seed: st.session.0 ^ (st.round_index as u64),
+            top_logprobs: self.cfg.top_logprobs,
+        });
         let pen_tokens = verification_context_tail(
             &st.context,
             self.cfg.repetition_penalty,
@@ -1552,6 +1572,7 @@ impl SwarmClient {
                 &draft_probs,
                 Some(&st.early_exit_sync),
                 early_exit_threshold,
+                terminal_sample,
             )
             .await
             .with_context(|| format!("round {}", st.run.report.rounds))
@@ -1632,31 +1653,34 @@ impl SwarmClient {
         }
         let result =
             if draft.is_empty() {
-                // PLD bypassed / no n-gram match on token-input model: sample 1 token directly from terminal logits.
-                let logits_payload = out.activations;
-                let vocab_size =
-                    logits_payload.shape.get(2).copied().ok_or_else(|| {
+                if let Some(ver) = out.verification {
+                    // Terminal stage sampled locally and returned compact VerificationResult.
+                    ver
+                } else {
+                    // Rolling-upgrade fallback: legacy worker returned raw Fp32 logits.
+                    let logits_payload = out.activations;
+                    let vocab_size = logits_payload.shape.get(2).copied().ok_or_else(|| {
                         StepError::Stage(anyhow!("missing vocab dimension in logits"))
                     })? as usize;
-                let logits = logits_payload
-                    .to_f32()
-                    .map_err(|e| StepError::Stage(e.into()))?;
-                let verifier = st
-                    .pld_verifier
-                    .as_mut()
-                    .ok_or_else(|| StepError::Fatal(anyhow!("missing PLD verifier")))?;
-                let outcome = verifier
-                    .verify(&[], &logits, vocab_size, &pen_tokens)
-                    .map_err(|e| StepError::Stage(e.into()))?;
-                let tok =
-                    outcome.emitted_tokens.first().copied().ok_or_else(|| {
+                    let logits = logits_payload
+                        .to_f32()
+                        .map_err(|e| StepError::Stage(e.into()))?;
+                    let verifier = st
+                        .pld_verifier
+                        .as_mut()
+                        .ok_or_else(|| StepError::Fatal(anyhow!("missing PLD verifier")))?;
+                    let outcome = verifier
+                        .verify(&[], &logits, vocab_size, &pen_tokens)
+                        .map_err(|e| StepError::Stage(e.into()))?;
+                    let tok = outcome.emitted_tokens.first().copied().ok_or_else(|| {
                         StepError::Stage(anyhow!("PLD verifier emitted 0 tokens"))
                     })?;
-                VerificationResult {
-                    accepted_count: 0,
-                    batch_size: 0,
-                    correction_token: Some(tok),
-                    output_activations: None,
+                    VerificationResult {
+                        accepted_count: 0,
+                        batch_size: 0,
+                        correction_token: Some(tok),
+                        output_activations: None,
+                    }
                 }
             } else if fused {
                 // The terminal stage already verified: no extra hop.

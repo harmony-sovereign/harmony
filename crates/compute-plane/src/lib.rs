@@ -89,8 +89,8 @@ pub use speculation::{
     verify_disco_candidates, ProgressiveSpeculationPolicy, SpeculationContext, SpeculationPolicy,
 };
 pub use speculative_verifier::{
-    AutoThrottleController, DeterministicRng, SamplingParams, SpeculativeVerifier,
-    SpeculativeVerifyOutcome,
+    sample_terminal_row, AutoThrottleController, DeterministicRng, SamplingParams,
+    SpeculativeVerifier, SpeculativeVerifyOutcome,
 };
 pub use tokenizer::{
     load_tokenizer, load_tokenizer_with_security, sanitize_chat_control_tokens,

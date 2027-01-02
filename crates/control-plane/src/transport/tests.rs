@@ -450,6 +450,7 @@ async fn test_binary_activation_scatter_gather_round_trips_over_pooled_quic_stre
                     stage_kv_fp16_bytes: 0,
                     stage_telemetry: Vec::new(),
                     moe_telemetry: None,
+                    terminal_logprobs: Vec::new(),
                 }),
                 other => other,
             }
@@ -496,6 +497,7 @@ async fn test_binary_activation_scatter_gather_round_trips_over_pooled_quic_stre
             grammar: None,
             prompt_token_len: 0,
             wire_dtype: Some(protocol::WireDType::Int8PerToken),
+            terminal_sample: None,
         });
         let reply = client.request(&peer, &req).await.unwrap();
         match reply {
@@ -602,6 +604,7 @@ async fn unadmitted_peer_oversized_frame_disconnects_before_allocation() {
         grammar: None,
         prompt_token_len: 0,
         wire_dtype: None,
+        terminal_sample: None,
     });
     let err = client
         .request(&peer, &oversized_req)
@@ -815,6 +818,7 @@ async fn test_aswt_wire_telemetry_counters() {
                     stage_kv_fp16_bytes: 0,
                     stage_telemetry: Vec::new(),
                     moe_telemetry: None,
+                    terminal_logprobs: Vec::new(),
                 }),
                 _ => Message::Ack(Ack),
             }
@@ -860,6 +864,7 @@ async fn test_aswt_wire_telemetry_counters() {
             grammar: None,
             prompt_token_len: 0,
             wire_dtype: Some(wire_dtype),
+            terminal_sample: None,
         })
     };
 
@@ -1203,6 +1208,7 @@ async fn wifi_impairment_10pct_loss_25ms_jitter_1280_mtu_preserves_control_and_a
                     stage_kv_fp16_bytes: 0,
                     stage_telemetry: Vec::new(),
                     moe_telemetry: None,
+                    terminal_logprobs: Vec::new(),
                 }),
                 other => other,
             }
@@ -1246,6 +1252,7 @@ async fn wifi_impairment_10pct_loss_25ms_jitter_1280_mtu_preserves_control_and_a
         grammar: None,
         prompt_token_len: 16,
         wire_dtype: Some(protocol::WireDType::F16),
+        terminal_sample: None,
     });
 
     let act_resp = client.request(&peer, &act_req).await.unwrap();

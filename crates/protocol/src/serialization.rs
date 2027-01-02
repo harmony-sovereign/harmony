@@ -297,6 +297,50 @@ struct ForwardRequestControlOwned {
 }
 
 #[derive(Serialize)]
+struct ForwardRequestControlV5Ext<'a> {
+    session_id: SessionId,
+    sequence_offset: SequenceOffset,
+    layer_range: LayerRange,
+    remaining_hops: &'a [PipelineHop],
+    verify_draft_tokens: &'a Option<Vec<u32>>,
+    discard_output: bool,
+    repetition_penalty: f32,
+    penalty_tokens: &'a [u32],
+    draft_id: Option<DraftId>,
+    draft_probs: &'a [f32],
+    adapter_id: &'a Option<String>,
+    early_exit_threshold: f32,
+    grammar: &'a Option<GrammarConstraint>,
+    prompt_token_len: u32,
+    wire_dtype: Option<WireDType>,
+    scale_factors: &'a Option<Vec<f32>>,
+    block_size: Option<u16>,
+    terminal_sample: &'a Option<crate::TerminalSampleParams>,
+}
+
+#[derive(Deserialize)]
+struct ForwardRequestControlV5ExtOwned {
+    session_id: SessionId,
+    sequence_offset: SequenceOffset,
+    layer_range: LayerRange,
+    remaining_hops: Vec<PipelineHop>,
+    verify_draft_tokens: Option<Vec<u32>>,
+    discard_output: bool,
+    repetition_penalty: f32,
+    penalty_tokens: Vec<u32>,
+    draft_id: Option<DraftId>,
+    draft_probs: Vec<f32>,
+    adapter_id: Option<String>,
+    early_exit_threshold: f32,
+    grammar: Option<GrammarConstraint>,
+    prompt_token_len: u32,
+    wire_dtype: Option<WireDType>,
+    scale_factors: Option<Vec<f32>>,
+    block_size: Option<u16>,
+    terminal_sample: Option<crate::TerminalSampleParams>,
+}
+
+#[derive(Serialize)]
 struct ForwardResponseControl<'a> {
     session_id: SessionId,
     sequence_offset: SequenceOffset,
@@ -408,6 +452,23 @@ struct ForwardResponseControlV5Ext3<'a> {
     moe_telemetry: Option<crate::moe::MoeTelemetrySnapshot>,
 }
 
+#[derive(Serialize)]
+struct ForwardResponseControlV5Ext4<'a> {
+    session_id: SessionId,
+    sequence_offset: SequenceOffset,
+    layer_range: LayerRange,
+    compute_micros: u64,
+    verification: &'a Option<VerificationResult>,
+    early_exit: Option<EarlyExitDecision>,
+    stage_kv_stored_bytes: u64,
+    stage_kv_fp16_bytes: u64,
+    scale_factors: &'a Option<Vec<f32>>,
+    block_size: Option<u16>,
+    stage_telemetry: &'a [StageHopTelemetry],
+    moe_telemetry: Option<crate::moe::MoeTelemetrySnapshot>,
+    terminal_logprobs: &'a [crate::TokenLogprob],
+}
+
 #[derive(Deserialize)]
 struct ForwardResponseLegacyOwned {
     session_id: SessionId,
@@ -465,6 +526,23 @@ struct ForwardResponseControlV5Ext3Owned {
     block_size: Option<u16>,
     stage_telemetry: Vec<StageHopTelemetry>,
     moe_telemetry: Option<crate::moe::MoeTelemetrySnapshot>,
+}
+
+#[derive(Deserialize)]
+struct ForwardResponseControlV5Ext4Owned {
+    session_id: SessionId,
+    sequence_offset: SequenceOffset,
+    layer_range: LayerRange,
+    compute_micros: u64,
+    verification: Option<VerificationResult>,
+    early_exit: Option<EarlyExitDecision>,
+    stage_kv_stored_bytes: u64,
+    stage_kv_fp16_bytes: u64,
+    scale_factors: Option<Vec<f32>>,
+    block_size: Option<u16>,
+    stage_telemetry: Vec<StageHopTelemetry>,
+    moe_telemetry: Option<crate::moe::MoeTelemetrySnapshot>,
+    terminal_logprobs: Vec<crate::TokenLogprob>,
 }
 
 #[derive(Serialize)]
@@ -542,38 +620,90 @@ pub fn encode_frame_chunks(msg: &Message) -> Result<Vec<Bytes>> {
         Message::ForwardRequest(req) => {
             let (_, block_size) =
                 crate::activation::WireTensorDType::from_data_type(&req.activations.dtype);
-            let ctrl = ForwardRequestControl {
-                session_id: req.session_id,
-                sequence_offset: req.sequence_offset,
-                layer_range: req.layer_range,
-                remaining_hops: &req.remaining_hops,
-                verify_draft_tokens: &req.verify_draft_tokens,
-                discard_output: req.discard_output,
-                repetition_penalty: req.repetition_penalty,
-                penalty_tokens: &req.penalty_tokens,
-                draft_id: req.draft_id,
-                draft_probs: &req.draft_probs,
-                adapter_id: &req.adapter_id,
-                early_exit_threshold: req.early_exit_threshold,
-                grammar: &req.grammar,
-                prompt_token_len: req.prompt_token_len,
-                wire_dtype: req.wire_dtype,
-                scale_factors: &req.activations.scale_factors,
-                block_size,
+            let chunks = if req.terminal_sample.is_some() {
+                let ctrl = ForwardRequestControlV5Ext {
+                    session_id: req.session_id,
+                    sequence_offset: req.sequence_offset,
+                    layer_range: req.layer_range,
+                    remaining_hops: &req.remaining_hops,
+                    verify_draft_tokens: &req.verify_draft_tokens,
+                    discard_output: req.discard_output,
+                    repetition_penalty: req.repetition_penalty,
+                    penalty_tokens: &req.penalty_tokens,
+                    draft_id: req.draft_id,
+                    draft_probs: &req.draft_probs,
+                    adapter_id: &req.adapter_id,
+                    early_exit_threshold: req.early_exit_threshold,
+                    grammar: &req.grammar,
+                    prompt_token_len: req.prompt_token_len,
+                    wire_dtype: req.wire_dtype,
+                    scale_factors: &req.activations.scale_factors,
+                    block_size,
+                    terminal_sample: &req.terminal_sample,
+                };
+                encode_binary_activation_chunks(
+                    MessageType::ForwardRequestBin,
+                    &ctrl,
+                    req.session_id,
+                    &req.activations,
+                )?
+            } else {
+                let ctrl = ForwardRequestControl {
+                    session_id: req.session_id,
+                    sequence_offset: req.sequence_offset,
+                    layer_range: req.layer_range,
+                    remaining_hops: &req.remaining_hops,
+                    verify_draft_tokens: &req.verify_draft_tokens,
+                    discard_output: req.discard_output,
+                    repetition_penalty: req.repetition_penalty,
+                    penalty_tokens: &req.penalty_tokens,
+                    draft_id: req.draft_id,
+                    draft_probs: &req.draft_probs,
+                    adapter_id: &req.adapter_id,
+                    early_exit_threshold: req.early_exit_threshold,
+                    grammar: &req.grammar,
+                    prompt_token_len: req.prompt_token_len,
+                    wire_dtype: req.wire_dtype,
+                    scale_factors: &req.activations.scale_factors,
+                    block_size,
+                };
+                encode_binary_activation_chunks(
+                    MessageType::ForwardRequestBin,
+                    &ctrl,
+                    req.session_id,
+                    &req.activations,
+                )?
             };
-            if let Some(chunks) = encode_binary_activation_chunks(
-                MessageType::ForwardRequestBin,
-                &ctrl,
-                req.session_id,
-                &req.activations,
-            )? {
+            if let Some(chunks) = chunks {
                 return Ok(chunks);
             }
         }
         Message::ForwardResponse(resp) => {
             let (_, block_size) =
                 crate::activation::WireTensorDType::from_data_type(&resp.activations.dtype);
-            let chunks = if resp.stage_telemetry.is_empty() {
+            let chunks = if !resp.terminal_logprobs.is_empty() {
+                let ctrl = ForwardResponseControlV5Ext4 {
+                    session_id: resp.session_id,
+                    sequence_offset: resp.sequence_offset,
+                    layer_range: resp.layer_range,
+                    compute_micros: resp.compute_micros,
+                    verification: &resp.verification,
+                    early_exit: resp.early_exit,
+                    stage_kv_stored_bytes: resp.stage_kv_stored_bytes,
+                    stage_kv_fp16_bytes: resp.stage_kv_fp16_bytes,
+                    scale_factors: &resp.activations.scale_factors,
+                    block_size,
+                    stage_telemetry: &resp.stage_telemetry,
+                    moe_telemetry: resp.moe_telemetry,
+                    terminal_logprobs: &resp.terminal_logprobs,
+                };
+                encode_binary_activation_chunks(
+                    MessageType::ForwardResponseBin,
+                    &ctrl,
+                    resp.session_id,
+                    &resp.activations,
+                )?
+            } else if resp.stage_telemetry.is_empty() {
                 let ctrl = ForwardResponseControl {
                     session_id: resp.session_id,
                     sequence_offset: resp.sequence_offset,
@@ -886,11 +1016,38 @@ pub fn decode_frame_body_bytes_with_limit(body: Bytes, max_len: usize) -> Result
     match kind {
         MessageType::ForwardRequestBin => {
             let (ctrl_end, hdr, data) = decode_binary_activation_parts(&body)?;
-            let ctrl: ForwardRequestControlOwned = de_bin_ctrl_with_limit(
-                MessageType::ForwardRequestBin,
-                &body[HEADER_BYTES + 4..ctrl_end],
-                effective_max,
-            )?;
+            let ctrl_slice = &body[HEADER_BYTES + 4..ctrl_end];
+            let ctrl = if let Ok(ext) =
+                de_with_limit::<ForwardRequestControlV5ExtOwned>(ctrl_slice, effective_max)
+            {
+                ext
+            } else {
+                let legacy: ForwardRequestControlOwned = de_bin_ctrl_with_limit(
+                    MessageType::ForwardRequestBin,
+                    ctrl_slice,
+                    effective_max,
+                )?;
+                ForwardRequestControlV5ExtOwned {
+                    session_id: legacy.session_id,
+                    sequence_offset: legacy.sequence_offset,
+                    layer_range: legacy.layer_range,
+                    remaining_hops: legacy.remaining_hops,
+                    verify_draft_tokens: legacy.verify_draft_tokens,
+                    discard_output: legacy.discard_output,
+                    repetition_penalty: legacy.repetition_penalty,
+                    penalty_tokens: legacy.penalty_tokens,
+                    draft_id: legacy.draft_id,
+                    draft_probs: legacy.draft_probs,
+                    adapter_id: legacy.adapter_id,
+                    early_exit_threshold: legacy.early_exit_threshold,
+                    grammar: legacy.grammar,
+                    prompt_token_len: legacy.prompt_token_len,
+                    wire_dtype: legacy.wire_dtype,
+                    scale_factors: legacy.scale_factors,
+                    block_size: legacy.block_size,
+                    terminal_sample: None,
+                }
+            };
             let dtype = hdr.dtype.to_data_type(ctrl.block_size)?;
             let activations = TensorPayload {
                 shape: hdr.shape_vec(),
@@ -916,6 +1073,7 @@ pub fn decode_frame_body_bytes_with_limit(body: Bytes, max_len: usize) -> Result
                 grammar: ctrl.grammar,
                 prompt_token_len: ctrl.prompt_token_len,
                 wire_dtype: ctrl.wire_dtype,
+                terminal_sample: ctrl.terminal_sample,
             }))
         }
         MessageType::ForwardResponseBin => {
@@ -934,7 +1092,26 @@ pub fn decode_frame_body_bytes_with_limit(body: Bytes, max_len: usize) -> Result
                 block_size,
                 stage_telemetry,
                 moe_telemetry,
-            ) = if let Ok(ext3) =
+                terminal_logprobs,
+            ) = if let Ok(ext4) =
+                de_with_limit::<ForwardResponseControlV5Ext4Owned>(ctrl_slice, effective_max)
+            {
+                (
+                    ext4.session_id,
+                    ext4.sequence_offset,
+                    ext4.layer_range,
+                    ext4.compute_micros,
+                    ext4.verification,
+                    ext4.early_exit,
+                    ext4.stage_kv_stored_bytes,
+                    ext4.stage_kv_fp16_bytes,
+                    ext4.scale_factors,
+                    ext4.block_size,
+                    ext4.stage_telemetry,
+                    ext4.moe_telemetry,
+                    ext4.terminal_logprobs,
+                )
+            } else if let Ok(ext3) =
                 de_with_limit::<ForwardResponseControlV5Ext3Owned>(ctrl_slice, effective_max)
             {
                 (
@@ -950,6 +1127,7 @@ pub fn decode_frame_body_bytes_with_limit(body: Bytes, max_len: usize) -> Result
                     ext3.block_size,
                     ext3.stage_telemetry,
                     ext3.moe_telemetry,
+                    Vec::new(),
                 )
             } else if let Ok(ext2) =
                 de_with_limit::<ForwardResponseControlV5Ext2Owned>(ctrl_slice, effective_max)
@@ -967,6 +1145,7 @@ pub fn decode_frame_body_bytes_with_limit(body: Bytes, max_len: usize) -> Result
                     ext2.block_size,
                     ext2.stage_telemetry,
                     None,
+                    Vec::new(),
                 )
             } else if let Ok(ext) =
                 de_with_limit::<ForwardResponseControlV5ExtOwned>(ctrl_slice, effective_max)
@@ -984,6 +1163,7 @@ pub fn decode_frame_body_bytes_with_limit(body: Bytes, max_len: usize) -> Result
                     ext.block_size,
                     ext.stage_telemetry.into_iter().map(Into::into).collect(),
                     None,
+                    Vec::new(),
                 )
             } else {
                 let legacy: ForwardResponseControlOwned = de_bin_ctrl_with_limit(
@@ -1004,6 +1184,7 @@ pub fn decode_frame_body_bytes_with_limit(body: Bytes, max_len: usize) -> Result
                     legacy.block_size,
                     Vec::new(),
                     None,
+                    Vec::new(),
                 )
             };
             let dtype = hdr.dtype.to_data_type(block_size)?;
@@ -1026,6 +1207,7 @@ pub fn decode_frame_body_bytes_with_limit(body: Bytes, max_len: usize) -> Result
                 stage_kv_fp16_bytes,
                 stage_telemetry,
                 moe_telemetry,
+                terminal_logprobs,
             }))
         }
         MessageType::VerifyBatchRequestBin => {
@@ -1225,6 +1407,7 @@ pub fn decode_frame_body_with_limit(body: &[u8], max_len: usize) -> Result<Messa
                     stage_kv_fp16_bytes: legacy.stage_kv_fp16_bytes,
                     stage_telemetry: Vec::new(),
                     moe_telemetry: None,
+                    terminal_logprobs: Vec::new(),
                 })
             }
         }

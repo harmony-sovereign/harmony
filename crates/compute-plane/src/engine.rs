@@ -282,6 +282,50 @@ impl InferenceEngine for MockBackend {
         })
     }
 
+    async fn sample_terminal_logits(
+        &self,
+        activations: TensorPayload,
+        params: &protocol::TerminalSampleParams,
+        repetition_penalty: f32,
+        penalty_tokens: Vec<u32>,
+        _grammar: Option<&GrammarConstraint>,
+        _prompt_token_len: u32,
+    ) -> protocol::Result<(u32, Vec<protocol::TokenLogprob>)> {
+        if self.reference_target {
+            return Ok((
+                reference_token(activations.sequence_offset.wrapping_add(1)),
+                Vec::new(),
+            ));
+        }
+        if activations.dtype != DataType::Fp32 || activations.shape.len() != 3 {
+            return Err(ProtocolError::Backend(
+                "terminal sampling needs Fp32 logits [1, rows, vocab]".into(),
+            ));
+        }
+        let rows = activations.shape[1] as usize;
+        let vocab = activations.shape[2] as usize;
+        if rows == 0 || vocab == 0 {
+            return Err(ProtocolError::Backend("empty logits shape".into()));
+        }
+        let logits = activations.to_f32()?;
+        let last_row = &logits[(rows - 1) * vocab..rows * vocab];
+        let sampling = crate::SamplingParams {
+            temperature: params.temperature,
+            top_p: params.top_p,
+            top_k: params.top_k as usize,
+            repetition_penalty,
+            stop_tokens: Vec::new(),
+        };
+        crate::sample_terminal_row(
+            last_row,
+            &sampling,
+            params.seed,
+            &penalty_tokens,
+            params.top_logprobs,
+        )
+        .map_err(|e| ProtocolError::Backend(e.to_string()))
+    }
+
     async fn verify_speculative_batch_constrained(
         &self,
         draft_tokens: Vec<u32>,

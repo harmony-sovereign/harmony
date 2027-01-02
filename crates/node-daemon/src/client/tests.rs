@@ -550,6 +550,7 @@ async fn prefill_failure_with_zero_committed_tokens_allocates_fresh_session_with
                         stage_kv_fp16_bytes: 0,
                         stage_telemetry: Vec::new(),
                         moe_telemetry: None,
+                        terminal_logprobs: Vec::new(),
                     })
                 }
                 _ => Message::error(RpcErrorCode::Unsupported, "unsupported"),
@@ -986,6 +987,7 @@ async fn offset_mismatch_rewinds_directly_over_direct_chaining_without_relay_or_
                         stage_kv_fp16_bytes: 0,
                         stage_telemetry: Vec::new(),
                         moe_telemetry: None,
+                        terminal_logprobs: Vec::new(),
                     })
                 }
                 other => panic!("unexpected: {other:?}"),
@@ -1148,6 +1150,7 @@ async fn handler_timeout_with_all_stages_alive_retries_bounded_without_pipeline_
                         stage_kv_fp16_bytes: 0,
                         stage_telemetry: Vec::new(),
                         moe_telemetry: None,
+                        terminal_logprobs: Vec::new(),
                     })
                 }
                 other => panic!("unexpected: {other:?}"),
@@ -1302,4 +1305,369 @@ async fn client_disconnect_after_failover_session_rotation_cancels_rotated_sessi
     assert!(active_sessions.lock().unwrap().is_empty());
     client_net.shutdown().await;
     net.shutdown().await;
+}
+
+#[tokio::test]
+async fn undrafted_token_input_decode_samples_on_terminal_stage_with_under_256_bytes_wire_payload()
+{
+    use async_trait::async_trait;
+    use control_plane::NetworkDiscovery;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const VOCAB: usize = 151_936;
+    const STEPS: u32 = 90;
+
+    struct LargeVocabStage {
+        terminal: bool,
+        forward_calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl protocol::InferenceEngine for LargeVocabStage {
+        async fn load_layer_slice(&mut self, _start: u16, _end: u16) -> protocol::Result<()> {
+            Ok(())
+        }
+        async fn forward_activations(
+            &mut self,
+            activations: TensorPayload,
+            _session_id: SessionId,
+        ) -> protocol::Result<TensorPayload> {
+            self.forward_calls.fetch_add(1, Ordering::Relaxed);
+            let seq_len = activations.shape.get(1).copied().unwrap_or(1);
+            if !self.terminal {
+                let vals = vec![0.5_f32; (seq_len as usize) * 8];
+                return Ok(TensorPayload::from_f32(vec![1, seq_len, 8], &vals)
+                    .with_sequence_offset(activations.sequence_offset));
+            }
+            let mut logits = vec![-10.0_f32; (seq_len as usize) * VOCAB];
+            for r in 0..(seq_len as usize) {
+                let target = ((activations.sequence_offset as usize) + r + 7) % VOCAB;
+                logits[r * VOCAB + target] = 10.0;
+            }
+            Ok(
+                TensorPayload::from_f32(vec![1, seq_len, VOCAB as u32], &logits)
+                    .with_sequence_offset(activations.sequence_offset),
+            )
+        }
+        async fn verify_speculative_batch(
+            &self,
+            _draft_tokens: Vec<u32>,
+            _activations: TensorPayload,
+        ) -> protocol::Result<protocol::VerificationResult> {
+            unreachable!("not used when draft is empty")
+        }
+        async fn evict_kv_cache(
+            &mut self,
+            _session_id: SessionId,
+            _before_offset: u32,
+        ) -> protocol::Result<()> {
+            Ok(())
+        }
+        async fn sample_terminal_logits(
+            &self,
+            activations: TensorPayload,
+            params: &protocol::TerminalSampleParams,
+            repetition_penalty: f32,
+            penalty_tokens: Vec<u32>,
+            _grammar: Option<&protocol::GrammarConstraint>,
+            _prompt_token_len: u32,
+        ) -> protocol::Result<(u32, Vec<protocol::TokenLogprob>)> {
+            let logits = activations.to_f32()?;
+            let sampling = compute_plane::SamplingParams {
+                temperature: params.temperature,
+                top_p: params.top_p,
+                top_k: params.top_k as usize,
+                repetition_penalty,
+                stop_tokens: Vec::new(),
+            };
+            compute_plane::sample_terminal_row(
+                &logits,
+                &sampling,
+                params.seed,
+                &penalty_tokens,
+                params.top_logprobs,
+            )
+            .map_err(|e| protocol::ProtocolError::Backend(e.to_string()))
+        }
+    }
+
+    let plan = control_plane::LayerPlan {
+        total_layers: 32,
+        layer_mem_mb: 16,
+        max_slice_layers: 16,
+        vocab_fingerprint: 1,
+    };
+    let s0_calls = Arc::new(AtomicUsize::new(0));
+    let s1_calls = Arc::new(AtomicUsize::new(0));
+
+    let s0_handler = Arc::new(
+        NodeHandler::new(
+            Arc::new(tokio::sync::Mutex::new(Box::new(LargeVocabStage {
+                terminal: false,
+                forward_calls: s0_calls.clone(),
+            }))),
+            Arc::new(std::sync::RwLock::new(Some(LayerRange {
+                start: 0,
+                end: 16,
+            }))),
+            Arc::new(latency_engine::ActivationQuantizer::new(8)),
+            false,
+        )
+        .with_total_layers(32),
+    );
+    let s0_net = control_plane::ControlPlaneNetwork::start(
+        control_plane::NetworkConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            plan,
+            ..Default::default()
+        },
+        s0_handler.clone(),
+    )
+    .await
+    .unwrap();
+    s0_handler.attach_network(&s0_net);
+    let s0_addr = s0_net.local_addr().unwrap();
+
+    let s1_handler = Arc::new(
+        NodeHandler::new(
+            Arc::new(tokio::sync::Mutex::new(Box::new(LargeVocabStage {
+                terminal: true,
+                forward_calls: s1_calls.clone(),
+            }))),
+            Arc::new(std::sync::RwLock::new(Some(LayerRange {
+                start: 16,
+                end: 32,
+            }))),
+            Arc::new(latency_engine::ActivationQuantizer::new(8)),
+            false,
+        )
+        .with_total_layers(32),
+    );
+    let s1_net = control_plane::ControlPlaneNetwork::start(
+        control_plane::NetworkConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            plan,
+            ..Default::default()
+        },
+        s1_handler.clone(),
+    )
+    .await
+    .unwrap();
+    s1_handler.attach_network(&s1_net);
+    let s1_addr = s1_net.local_addr().unwrap();
+
+    let mut client_net = control_plane::ControlPlaneNetwork::start(
+        control_plane::NetworkConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            plan,
+            ..Default::default()
+        },
+        Arc::new(NodeHandler::new(
+            Arc::new(tokio::sync::Mutex::new(Box::new(
+                compute_plane::MockBackend::new(),
+            ))),
+            Arc::new(std::sync::RwLock::new(None)),
+            Arc::new(latency_engine::ActivationQuantizer::new(8)),
+            false,
+        )),
+    )
+    .await
+    .unwrap();
+    client_net
+        .bootstrap(vec![
+            format!("{}@{}", s0_net.local_peer_id(), s0_addr),
+            format!("{}@{}", s1_net.local_peer_id(), s1_addr),
+        ])
+        .await
+        .unwrap();
+
+    let direct_req = Message::ForwardRequest(protocol::ForwardRequest {
+        session_id: SessionId(55),
+        sequence_offset: protocol::SequenceOffset(0),
+        layer_range: LayerRange { start: 16, end: 32 },
+        activations: TensorPayload::from_f32(vec![1, 1, 8], &[0.5; 8]),
+        remaining_hops: Vec::new(),
+        verify_draft_tokens: None,
+        discard_output: false,
+        repetition_penalty: 1.0,
+        penalty_tokens: Vec::new(),
+        draft_id: None,
+        draft_probs: Vec::new(),
+        adapter_id: None,
+        early_exit_threshold: 1.0,
+        grammar: None,
+        prompt_token_len: 0,
+        wire_dtype: None,
+        terminal_sample: Some(protocol::TerminalSampleParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            seed: 55,
+            top_logprobs: None,
+        }),
+    });
+    let reply = client_net
+        .transport()
+        .request(&s1_net.local_peer_id().clone(), &direct_req)
+        .await
+        .unwrap();
+    let encoded_reply_len = protocol::serialization::encode_frame(&reply).unwrap().len();
+    match reply {
+        Message::ForwardResponse(resp) => {
+            assert_eq!(resp.activations.wire_bytes(), 0);
+            assert_eq!(
+                resp.verification.as_ref().and_then(|v| v.correction_token),
+                Some(7)
+            );
+            assert!(
+                encoded_reply_len < 256,
+                "expected < 256 byte wire response, got {encoded_reply_len}"
+            );
+        }
+        other => panic!("expected ForwardResponse, got {other:?}"),
+    }
+
+    let route = vec![
+        PeerCapability {
+            listen_addr: s0_addr.to_string(),
+            total_layers: Some(32),
+            vocab_fingerprint: 1,
+            token_input: true,
+            ..stage(s0_net.local_peer_id(), 0, 16)
+        },
+        PeerCapability {
+            listen_addr: s1_addr.to_string(),
+            total_layers: Some(32),
+            vocab_fingerprint: 1,
+            ..stage(s1_net.local_peer_id(), 16, 32)
+        },
+    ];
+    let client = SwarmClient::new(
+        client_net.clone(),
+        ClientConfig {
+            total_layers: 32,
+            hidden_dim: 8,
+            ..Default::default()
+        },
+        None,
+    );
+    let drafter = compute_plane::MockBackend::new();
+    let report = client
+        .generate_pipeline(&route, SessionId(77), &[1, 2, 3], STEPS, &drafter)
+        .await
+        .unwrap();
+    assert_eq!(report.tokens.len(), STEPS as usize);
+    assert!(
+        report.activation_bytes_wire < 64 * 1024,
+        "expected KB-scale total activation_bytes_wire (< 64 KiB for 90 steps), got {}",
+        report.activation_bytes_wire
+    );
+
+    client_net.shutdown().await;
+    s1_net.shutdown().await;
+    s0_net.shutdown().await;
+}
+
+#[tokio::test]
+async fn terminal_sampling_preserves_greedy_and_stochastic_top_p_top_k_grammar_parity() {
+    use protocol::InferenceEngine;
+    let mut cfg = compute_plane::CandleConfig::tiny();
+    cfg.vocab_size = 256;
+    cfg.hidden_size = 16;
+    cfg.intermediate_size = 32;
+    cfg.n_layers = 2;
+    cfg.n_heads = 2;
+    cfg.n_kv_heads = 2;
+    cfg.head_dim = 8;
+    cfg.max_positions = 128;
+    let tokenizer = compute_plane::ByteFallbackTokenizer;
+    let mut engine = compute_plane::CandleSliceBackend::from_tiny_config(cfg.clone(), 42)
+        .unwrap()
+        .with_tokenizer(&tokenizer);
+    engine.load_layer_slice(0, 2).await.unwrap();
+
+    let prompt = [1_u32, 5, 9];
+    let out = engine
+        .forward_activations_with_options(
+            TensorPayload::from_token_ids(&prompt),
+            SessionId(101),
+            protocol::ForwardExecOptions {
+                logits_mode: protocol::LogitsMode::LastTokenOnly,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let logits = out.to_f32().unwrap();
+    let vocab = cfg.vocab_size;
+
+    let greedy_params = protocol::TerminalSampleParams {
+        temperature: 0.0,
+        top_p: 1.0,
+        top_k: 0,
+        seed: 101,
+        top_logprobs: None,
+    };
+    let (tok_term, lps) = engine
+        .sample_terminal_logits(out.clone(), &greedy_params, 1.0, Vec::new(), None, 3)
+        .await
+        .unwrap();
+    assert!(lps.is_empty());
+    let mut gw =
+        compute_plane::SpeculativeVerifier::new(compute_plane::SamplingParams::default(), 101)
+            .unwrap();
+    let gw_out = gw.verify(&[], &logits, vocab, &[]).unwrap();
+    assert_eq!(tok_term, gw_out.emitted_tokens[0]);
+
+    let stoch_params = protocol::TerminalSampleParams {
+        temperature: 0.7,
+        top_p: 0.9,
+        top_k: 40,
+        seed: 101 ^ 7,
+        top_logprobs: Some(3),
+    };
+    let pen = vec![1_u32, 5, 9, 12];
+    let (tok_term_s, lps_s) = engine
+        .sample_terminal_logits(out.clone(), &stoch_params, 1.1, pen.clone(), None, 3)
+        .await
+        .unwrap();
+    assert_eq!(lps_s.len(), 3);
+    let mut gw_s = compute_plane::SpeculativeVerifier::new(
+        compute_plane::SamplingParams {
+            temperature: 0.7,
+            top_p: 0.9,
+            top_k: 40,
+            repetition_penalty: 1.1,
+            stop_tokens: Vec::new(),
+        },
+        101 ^ 7,
+    )
+    .unwrap();
+    let gw_s_out = gw_s.verify(&[], &logits, vocab, &pen).unwrap();
+    assert_eq!(tok_term_s, gw_s_out.emitted_tokens[0]);
+
+    let json_grammar = protocol::GrammarConstraint::JsonObject;
+    let (tok_term_g, _) = engine
+        .sample_terminal_logits(
+            out.clone(),
+            &greedy_params,
+            1.0,
+            Vec::new(),
+            Some(&json_grammar),
+            3,
+        )
+        .await
+        .unwrap();
+    let ver_g = engine
+        .verify_speculative_batch_constrained(
+            Vec::new(),
+            out,
+            1.0,
+            Vec::new(),
+            Some(&json_grammar),
+            3,
+        )
+        .await
+        .unwrap();
+    assert_eq!(Some(tok_term_g), ver_g.correction_token);
 }

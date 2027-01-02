@@ -3,7 +3,7 @@
 
 use crate::{
     AdapterDescriptor, EarlyExitDecision, GrammarConstraint, KvMemoryStats, KvSessionSnapshot,
-    Result, SessionId, TensorPayload, VerificationResult,
+    Result, SessionId, TensorPayload, TerminalSampleParams, TokenLogprob, VerificationResult,
 };
 use async_trait::async_trait;
 
@@ -169,6 +169,22 @@ pub trait InferenceEngine: Send + Sync {
             penalty_tokens,
         )
         .await
+    }
+
+    /// Sample a single token (and optional top-k logprobs) from terminal logits `[1, 1, vocab]`
+    /// using `params`, applying `repetition_penalty` and optional [`GrammarConstraint`].
+    async fn sample_terminal_logits(
+        &self,
+        _activations: TensorPayload,
+        _params: &TerminalSampleParams,
+        _repetition_penalty: f32,
+        _penalty_tokens: Vec<u32>,
+        _grammar: Option<&GrammarConstraint>,
+        _prompt_token_len: u32,
+    ) -> Result<(u32, Vec<TokenLogprob>)> {
+        Err(crate::ProtocolError::Unsupported(
+            "terminal logits sampling is unsupported by this engine".into(),
+        ))
     }
 
     /// Roll `session_id`'s KV cache back: discard entries at positions

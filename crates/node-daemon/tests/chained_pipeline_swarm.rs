@@ -228,6 +228,7 @@ async fn stages_refuse_hops_they_cannot_vouch_for() {
             grammar: None,
             prompt_token_len: 0,
             wire_dtype: None,
+            terminal_sample: None,
         });
         let transport = net.transport();
         let first = first.clone();

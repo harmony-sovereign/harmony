@@ -134,6 +134,8 @@ pub struct ClientConfig {
     pub top_p: f32,
     /// Top-k cutoff (`0` = disabled).
     pub top_k: usize,
+    /// Optional number of top-k logprobs to request from terminal sampling.
+    pub top_logprobs: Option<u8>,
 }
 
 impl Default for ClientConfig {
@@ -176,6 +178,7 @@ impl Default for ClientConfig {
             temperature: 0.0,
             top_p: 1.0,
             top_k: 0,
+            top_logprobs: None,
         }
     }
 }

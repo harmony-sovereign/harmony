@@ -933,6 +933,7 @@ async fn unauthenticated_peer_blocked_from_claim_layers_directory_sync_and_data_
                 grammar: None,
                 prompt_token_len: 0,
                 wire_dtype: None,
+                terminal_sample: None,
             }),
         )
         .await
@@ -997,6 +998,7 @@ async fn unauthenticated_peer_blocked_from_claim_layers_directory_sync_and_data_
                 grammar: None,
                 prompt_token_len: 0,
                 wire_dtype: None,
+                terminal_sample: None,
             }),
         )
         .await
@@ -1168,6 +1170,7 @@ async fn control_handler_reject_if_unadmitted_fails_closed_when_network_unset() 
                 grammar: None,
                 prompt_token_len: 0,
                 wire_dtype: None,
+                terminal_sample: None,
             }),
         )
         .await;

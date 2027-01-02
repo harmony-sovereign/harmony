@@ -31,6 +31,7 @@ impl RequestHandler for EchoForwardHandler {
                 stage_kv_fp16_bytes: 0,
                 stage_telemetry: Vec::new(),
                 moe_telemetry: None,
+                terminal_logprobs: Vec::new(),
             }),
             other => Message::sanitized_error(
                 RpcErrorCode::Unsupported,
@@ -134,6 +135,7 @@ async fn stage_chain_transport_validates_inputs_and_admits_on_demand_without_gos
         grammar: None,
         prompt_token_len: 1,
         wire_dtype: None,
+        terminal_sample: None,
     };
 
     // Guard checks: no network, empty hops, non-contiguous range, self-loop.
@@ -216,6 +218,7 @@ impl RequestHandler for ChainingEchoHandler {
                             ram_offloaded_layers: 0,
                         }],
                         moe_telemetry: None,
+                        terminal_logprobs: Vec::new(),
                     });
                 }
                 let mut reply = StageChainTransport::forward_next_hop(
@@ -237,6 +240,7 @@ impl RequestHandler for ChainingEchoHandler {
                         grammar: req.grammar,
                         prompt_token_len: req.prompt_token_len,
                         wire_dtype: req.wire_dtype,
+                        terminal_sample: req.terminal_sample,
                     },
                 )
                 .await;
@@ -327,6 +331,7 @@ async fn stage_chain_transport_n_stage_chains_3_4_10_complete_with_zero_gossip()
                 grammar: None,
                 prompt_token_len: 1,
                 wire_dtype: None,
+                terminal_sample: None,
             },
         )
         .await;
@@ -403,6 +408,7 @@ async fn stage_chain_transport_unreachable_hop_returns_route_failed_without_pois
             grammar: None,
             prompt_token_len: 1,
             wire_dtype: None,
+            terminal_sample: None,
         },
     )
     .await;
@@ -475,6 +481,7 @@ async fn stage_chain_transport_handles_unexpected_reply_and_remote_error() {
         grammar: None,
         prompt_token_len: 1,
         wire_dtype: None,
+        terminal_sample: None,
     };
 
     let ack_reply = StageChainTransport::forward_next_hop(
@@ -567,6 +574,7 @@ async fn stage_chain_transport_retries_transient_timeout_and_fails_cleanly() {
             grammar: None,
             prompt_token_len: 1,
             wire_dtype: None,
+            terminal_sample: None,
         },
     )
     .await;

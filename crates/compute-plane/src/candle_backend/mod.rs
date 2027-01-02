@@ -857,6 +857,84 @@ impl InferenceEngine for CandleSliceBackend {
         .await
     }
 
+    async fn sample_terminal_logits(
+        &self,
+        activations: TensorPayload,
+        params: &protocol::TerminalSampleParams,
+        repetition_penalty: f32,
+        penalty_tokens: Vec<u32>,
+        grammar: Option<&GrammarConstraint>,
+        prompt_token_len: u32,
+    ) -> protocol::Result<(u32, Vec<protocol::TokenLogprob>)> {
+        let inner = self.inner.clone();
+        let params = params.clone();
+        let grammar_owned = grammar.cloned();
+        let vocab_table = self.vocab_table.clone();
+        blocking(move || {
+            let guard = lock(&inner);
+            if !guard.is_terminal() {
+                return Err(engine_err(
+                    "unsupported: only the terminal stage can sample terminal logits",
+                ));
+            }
+            let vocab = guard.cfg.vocab_size;
+            drop(guard);
+            if activations.dtype != DataType::Fp32 || activations.shape.len() != 3 {
+                return Err(engine_err(
+                    "terminal sampling needs Fp32 logits [1, rows, vocab]",
+                ));
+            }
+            if activations.shape[2] as usize != vocab {
+                return Err(engine_err(
+                    "logit width disagrees with the model vocabulary",
+                ));
+            }
+            let rows = activations.shape[1] as usize;
+            if rows == 0 {
+                return Err(engine_err("terminal sampling needs at least 1 logit row"));
+            }
+            let logits = activations
+                .to_f32()
+                .map_err(|e| engine_err(e.to_string()))?;
+            let last_row = &logits[(rows - 1) * vocab..rows * vocab];
+            let sampling = crate::SamplingParams {
+                temperature: params.temperature,
+                top_p: params.top_p,
+                top_k: params.top_k as usize,
+                repetition_penalty,
+                stop_tokens: Vec::new(),
+            };
+            if let (Some(g), Some(table)) = (grammar_owned, vocab_table.as_deref()) {
+                let masker = JsonGrammarMasker::from_constraint(g).map_err(engine_err)?;
+                let gen_count = (activations.sequence_offset as usize)
+                    .saturating_add(1)
+                    .saturating_sub(prompt_token_len as usize);
+                let gen_prefix = &penalty_tokens[penalty_tokens.len().saturating_sub(gen_count)..];
+                let gen_str = table.decode_tokens(gen_prefix);
+                let mut masked = last_row.to_vec();
+                masker.mask_logits(table, &gen_str, &mut masked);
+                crate::sample_terminal_row(
+                    &masked,
+                    &sampling,
+                    params.seed,
+                    &penalty_tokens,
+                    params.top_logprobs,
+                )
+                .map_err(|e| engine_err(e.to_string()))
+            } else {
+                crate::sample_terminal_row(
+                    last_row,
+                    &sampling,
+                    params.seed,
+                    &penalty_tokens,
+                    params.top_logprobs,
+                )
+                .map_err(|e| engine_err(e.to_string()))
+            }
+        })
+        .await
+    }
+
     async fn evict_kv_cache(
         &mut self,
         session_id: SessionId,

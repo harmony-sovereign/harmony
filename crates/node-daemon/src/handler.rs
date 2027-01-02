@@ -641,6 +641,7 @@ impl NodeHandler {
             grammar,
             prompt_token_len,
             wire_dtype,
+            terminal_sample,
         } = req;
         let target_peer_for_wire = remaining_hops
             .first()
@@ -796,12 +797,17 @@ impl NodeHandler {
         }
 
         let started = Instant::now();
-        let logits_mode = crate::client::session_gc::resolve_handler_logits_mode(
-            terminal,
-            discard_output,
-            verify_draft_tokens.as_deref(),
-            seq_len,
-        );
+        let logits_mode = if terminal && terminal_sample.is_some() && verify_draft_tokens.is_none()
+        {
+            protocol::LogitsMode::LastTokenOnly
+        } else {
+            crate::client::session_gc::resolve_handler_logits_mode(
+                terminal,
+                discard_output,
+                verify_draft_tokens.as_deref(),
+                seq_len,
+            )
+        };
         let exec_options = protocol::ForwardExecOptions {
             adapter_id: adapter_id.clone(),
             wire_dtype: self
@@ -839,8 +845,9 @@ impl NodeHandler {
 
         // Fused verification: the terminal stage checks the drafts against its
         // own logits, which therefore never leave this node.
-        let verification = match (&verify_draft_tokens, terminal) {
-            (Some(tokens), true) => {
+        let mut terminal_logprobs = Vec::new();
+        let verification = match (&verify_draft_tokens, &terminal_sample, terminal) {
+            (Some(tokens), _, true) => {
                 let verify_input =
                     match crate::early_exit_handler::tail_verify_input(&output, tokens.len()) {
                         Ok(sliced) => sliced,
@@ -861,6 +868,34 @@ impl NodeHandler {
                 };
                 match verdict {
                     Ok(result) => Some(result),
+                    Err(e) => return protocol_error(e),
+                }
+            }
+            (None, Some(sample_params), true) => {
+                let sampled = {
+                    let engine = state.engine.lock().await;
+                    engine
+                        .sample_terminal_logits(
+                            output.clone(),
+                            sample_params,
+                            repetition_penalty,
+                            penalty_tokens.clone(),
+                            grammar.as_ref(),
+                            prompt_token_len,
+                        )
+                        .await
+                };
+                match sampled {
+                    Ok((tok, top_lps)) => {
+                        terminal_logprobs = top_lps;
+                        Some(protocol::VerificationResult {
+                            accepted_count: 0,
+                            batch_size: 0,
+                            correction_token: Some(tok),
+                            output_activations: None,
+                        })
+                    }
+                    Err(ProtocolError::Unsupported(_)) => None,
                     Err(e) => return protocol_error(e),
                 }
             }
@@ -936,6 +971,7 @@ impl NodeHandler {
                 stage_kv_fp16_bytes: local_kv.fp16_equivalent_bytes,
                 stage_telemetry: vec![stage_hop],
                 moe_telemetry: local_moe,
+                terminal_logprobs,
             });
             if let Some(id) = draft_id {
                 self.dedup
@@ -1025,6 +1061,7 @@ impl NodeHandler {
                 stage_kv_fp16_bytes: local_kv.fp16_equivalent_bytes,
                 stage_telemetry: vec![stage_hop],
                 moe_telemetry: local_moe,
+                terminal_logprobs: Vec::new(),
             });
             if let Some(id) = draft_id {
                 self.dedup
@@ -1054,6 +1091,7 @@ impl NodeHandler {
                 grammar,
                 prompt_token_len,
                 wire_dtype,
+                terminal_sample,
             )
             .await;
         let downstream_elapsed_micros = downstream_started.elapsed().as_micros() as u64;
@@ -1146,6 +1184,7 @@ impl NodeHandler {
         grammar: Option<GrammarConstraint>,
         prompt_token_len: u32,
         wire_dtype: Option<WireDType>,
+        terminal_sample: Option<protocol::TerminalSampleParams>,
     ) -> Message {
         crate::stage_chain::StageChainTransport::forward_next_hop(
             self.network().as_ref(),
@@ -1166,6 +1205,7 @@ impl NodeHandler {
                 grammar,
                 prompt_token_len,
                 wire_dtype,
+                terminal_sample,
             },
         )
         .await

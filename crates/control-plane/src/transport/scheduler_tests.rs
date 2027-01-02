@@ -91,6 +91,7 @@ fn stream_class_priorities_and_message_mapping() {
         grammar: None,
         prompt_token_len: 1,
         wire_dtype: None,
+        terminal_sample: None,
     });
     assert_eq!(StreamClass::for_message(&fwd), StreamClass::Activation);
 

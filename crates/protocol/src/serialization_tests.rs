@@ -2,7 +2,8 @@ use super::*;
 use crate::{
     AdapterDescriptor, ComputeSpecialization, DataType, DraftId, EarlyExitDecision, ExecutionMode,
     GrammarConstraint, LayerRange, NodeRole, PeerCapability, SequenceOffset, SessionId,
-    SpeculativeBatch, TensorPayload, VerificationResult, ACTIVATION_WIRE_VERSION,
+    SpeculativeBatch, TensorPayload, TerminalSampleParams, TokenLogprob, VerificationResult,
+    ACTIVATION_WIRE_VERSION,
 };
 
 fn adapter_descriptor() -> AdapterDescriptor {
@@ -248,6 +249,7 @@ fn all_messages() -> Vec<Message> {
             }),
             prompt_token_len: 7,
             wire_dtype: Some(crate::WireDType::F16),
+            terminal_sample: None,
         }),
         Message::ForwardResponse(ForwardResponse {
             session_id: SessionId(1),
@@ -266,6 +268,7 @@ fn all_messages() -> Vec<Message> {
             stage_kv_fp16_bytes: 4915,
             stage_telemetry: Vec::new(),
             moe_telemetry: None,
+            terminal_logprobs: Vec::new(),
         }),
         Message::ForwardResponse(ForwardResponse::early_exit(
             SessionId(1),
@@ -302,6 +305,7 @@ fn all_messages() -> Vec<Message> {
             stage_kv_fp16_bytes: 0,
             stage_telemetry: Vec::new(),
             moe_telemetry: None,
+            terminal_logprobs: Vec::new(),
         }),
         Message::VerifyBatchRequest(VerifyBatchRequest {
             batch: SpeculativeBatch {
@@ -742,6 +746,7 @@ fn binary_activation_frames_51_to_53_round_trip_and_zero_copy_decode() {
         grammar: None,
         prompt_token_len: 9,
         wire_dtype: Some(crate::WireDType::F16),
+        terminal_sample: None,
     });
 
     let chunks = encode_frame_chunks(&fwd_req).expect("encode ForwardRequestBin");
@@ -789,6 +794,7 @@ fn binary_activation_frames_51_to_53_round_trip_and_zero_copy_decode() {
         stage_kv_fp16_bytes: 2048,
         stage_telemetry: Vec::new(),
         moe_telemetry: None,
+        terminal_logprobs: Vec::new(),
     });
     let resp_chunks = encode_frame_chunks(&fwd_resp).unwrap();
     assert_eq!(resp_chunks[0][5], 52);
@@ -850,6 +856,7 @@ fn binary_activation_frame_fails_fast_on_bad_magic_or_version() {
         grammar: None,
         prompt_token_len: 0,
         wire_dtype: None,
+        terminal_sample: None,
     });
     let chunks = encode_frame_chunks(&req).unwrap();
     let mut body = bytes::BytesMut::from(&chunks[0][LEN_PREFIX_BYTES..]);
@@ -915,6 +922,7 @@ fn forward_response_bin_decodes_both_extended_stage_telemetry_and_legacy_v0_1_3_
         stage_kv_fp16_bytes: 1024,
         stage_telemetry: vec![hop0.clone(), hop1.clone()],
         moe_telemetry: None,
+        terminal_logprobs: Vec::new(),
     });
     let ext_chunks = encode_frame_chunks(&extended).unwrap();
     let mut ext_body = bytes::BytesMut::from(&ext_chunks[0][LEN_PREFIX_BYTES..]);
@@ -977,6 +985,7 @@ fn rejects_trailing_bytes_in_binary_activation_control_headers() {
         grammar: None,
         prompt_token_len: 3,
         wire_dtype: Some(WireDType::F16),
+        terminal_sample: None,
     });
     let chunks = encode_frame_chunks(&fwd_req).unwrap();
     let mut body = bytes::BytesMut::from(&chunks[0][LEN_PREFIX_BYTES..]);
@@ -1173,6 +1182,7 @@ fn binary_activation_int8_sets_flag_quant_int8_and_decodes_legacy_planar() {
         grammar: None,
         prompt_token_len: 0,
         wire_dtype: Some(crate::WireDType::Int8PerToken),
+        terminal_sample: None,
     });
 
     let chunks = encode_frame_chunks(&req).expect("encode ForwardRequestBin Int8");
@@ -1238,6 +1248,7 @@ fn aswt_int8_and_fp16_prefill_23_tokens_and_single_token_decode_round_trip() {
             grammar: None,
             prompt_token_len: 23,
             wire_dtype: Some(wire_dtype),
+            terminal_sample: None,
         });
         let p_chunks = encode_frame_chunks(&prefill_req).unwrap();
         assert_eq!(
@@ -1271,6 +1282,7 @@ fn aswt_int8_and_fp16_prefill_23_tokens_and_single_token_decode_round_trip() {
                 grammar: None,
                 prompt_token_len: 23,
                 wire_dtype: Some(wire_dtype),
+                terminal_sample: None,
             });
             let req_chunks = encode_frame_chunks(&fwd_req).unwrap();
             assert_eq!(
@@ -1302,6 +1314,7 @@ fn aswt_int8_and_fp16_prefill_23_tokens_and_single_token_decode_round_trip() {
                     ram_offloaded_layers: 4,
                 }],
                 moe_telemetry: None,
+                terminal_logprobs: Vec::new(),
             });
             let resp_chunks = encode_frame_chunks(&fwd_resp).unwrap();
             assert_eq!(
@@ -1813,4 +1826,81 @@ fn decodes_legacy_register_ack_and_cluster_assignment_without_wire_quant() {
     let encoded = encode_frame(&ack_new).unwrap();
     let decoded = decode_frame(&encoded).unwrap();
     assert_eq!(decoded, ack_new);
+}
+
+#[test]
+fn terminal_sampling_forward_request_and_response_roundtrip_and_legacy_compat() {
+    let sample_params = TerminalSampleParams {
+        temperature: 0.7,
+        top_p: 0.9,
+        top_k: 40,
+        seed: 0xDEAD_BEEF_CAFE_BABE,
+        top_logprobs: Some(3),
+    };
+    let req = Message::ForwardRequest(ForwardRequest {
+        session_id: SessionId(7),
+        sequence_offset: SequenceOffset(12),
+        layer_range: LayerRange { start: 0, end: 16 },
+        activations: TensorPayload::from_token_ids(&[42]),
+        remaining_hops: Vec::new(),
+        verify_draft_tokens: None,
+        discard_output: false,
+        repetition_penalty: 1.1,
+        penalty_tokens: vec![1, 2, 3],
+        draft_id: Some(DraftId(9)),
+        draft_probs: Vec::new(),
+        adapter_id: None,
+        early_exit_threshold: 1.0,
+        grammar: None,
+        prompt_token_len: 10,
+        wire_dtype: Some(WireDType::Int8PerToken),
+        terminal_sample: Some(sample_params.clone()),
+    });
+    let encoded = encode_frame(&req).unwrap();
+    let decoded = decode_frame(&encoded).unwrap();
+    assert_eq!(decoded, req);
+
+    let resp = Message::ForwardResponse(ForwardResponse {
+        session_id: SessionId(7),
+        sequence_offset: SequenceOffset(12),
+        layer_range: LayerRange { start: 16, end: 32 },
+        activations: TensorPayload::new(vec![1, 0, 0], DataType::Fp32, Vec::new()),
+        compute_micros: 1200,
+        verification: Some(VerificationResult {
+            accepted_count: 0,
+            batch_size: 0,
+            correction_token: Some(99),
+            output_activations: None,
+        }),
+        early_exit: None,
+        stage_kv_stored_bytes: 1024,
+        stage_kv_fp16_bytes: 2048,
+        stage_telemetry: vec![StageHopTelemetry {
+            peer_id: "p1".into(),
+            layer_range: LayerRange { start: 16, end: 32 },
+            compute_micros: 1200,
+            downstream_network_micros: 0,
+            outbound_wire_dtype: None,
+            outbound_wire_bytes: 0,
+            retransmits: 0,
+            loss_rate: 0.0,
+            effective_mtu: 0,
+            offload_h2d_ms: 0.0,
+            ram_offloaded_layers: 0,
+        }],
+        moe_telemetry: None,
+        terminal_logprobs: vec![
+            TokenLogprob {
+                token_id: 99,
+                logprob: -0.15,
+            },
+            TokenLogprob {
+                token_id: 42,
+                logprob: -2.3,
+            },
+        ],
+    });
+    let resp_encoded = encode_frame(&resp).unwrap();
+    let resp_decoded = decode_frame(&resp_encoded).unwrap();
+    assert_eq!(resp_decoded, resp);
 }

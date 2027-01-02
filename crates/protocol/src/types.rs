@@ -1075,6 +1075,31 @@ pub struct VerificationResult {
     pub output_activations: Option<TensorPayload>,
 }
 
+/// Parameters for terminal-stage single-token sampling (avoids returning full-vocab `Fp32` logits).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TerminalSampleParams {
+    /// Sampling temperature (`0.0` = greedy argmax; `> 0.0` = stochastic).
+    pub temperature: f32,
+    /// Nucleus sampling threshold in `(0.0, 1.0]` (`1.0` = disabled).
+    pub top_p: f32,
+    /// Top-k cutoff (`0` = disabled).
+    pub top_k: u32,
+    /// Deterministic PRNG seed for this sampling step.
+    pub seed: u64,
+    /// Optional number of top-k logprobs to return alongside the sampled token.
+    #[serde(default)]
+    pub top_logprobs: Option<u8>,
+}
+
+/// Compact `(token_id, logprob)` pair returned when `top_logprobs` is requested.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TokenLogprob {
+    /// Vocabulary token ID.
+    pub token_id: u32,
+    /// Natural log-probability under the active sampling distribution.
+    pub logprob: f32,
+}
+
 /// LSH centroid record published to DHT for federated retrieval.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LshCentroidRecord {
