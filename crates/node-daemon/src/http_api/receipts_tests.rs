@@ -371,6 +371,14 @@ async fn receipt_helpers_and_semantic_cache_hit_cover_all_branches() {
         draft_bypassed_steps: 0,
         hop_amortization_ratio: 1.0,
         moe_telemetry: compute_plane::MoeStepTelemetry::default(),
+        queue_wait_ms: 0.0,
+        recovery_ms: 0.0,
+        recovery_reason: None,
+        replayed_tokens: 0,
+        relay_fallback_used: false,
+        prefill_latency_ms: 0.0,
+        decode_latency_ms: 0.0,
+        decode_tokens_per_second: 0.0,
     };
     let signed = super::build_completion_receipt(&state, &ctx, "repo/model", "t-1", &completion)
         .expect("signed receipt");

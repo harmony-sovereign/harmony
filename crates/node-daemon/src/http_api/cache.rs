@@ -91,6 +91,14 @@ pub struct CachedCompletion {
     pub draft_bypassed_steps: u64,
     pub hop_amortization_ratio: f64,
     pub moe_telemetry: compute_plane::MoeStepTelemetry,
+    pub queue_wait_ms: f64,
+    pub recovery_ms: f64,
+    pub recovery_reason: Option<String>,
+    pub replayed_tokens: u32,
+    pub relay_fallback_used: bool,
+    pub prefill_latency_ms: f64,
+    pub decode_latency_ms: f64,
+    pub decode_tokens_per_second: f64,
 }
 
 /// Error propagated from a singleflight leader execution to coalesced followers.
@@ -587,7 +595,7 @@ pub(super) fn telemetry_json(
     let retransmits: u64 = c.stages.iter().map(|s| s.retransmits).sum();
     let ram_offloaded_layers: u16 = c.stages.iter().map(|s| s.ram_offloaded_layers).sum();
     let offload_h2d_ms: f32 = c.stages.iter().map(|s| s.offload_h2d_ms).sum();
-    json!({
+    let mut obj = json!({
         "ttft_ms": c.ttft_ms,
         "total_latency_ms": c.total_latency_ms,
         "compute_latency_ms": c.compute_latency_ms,
@@ -623,7 +631,27 @@ pub(super) fn telemetry_json(
         "moe_branch_imbalance_ms": c.moe_telemetry.moe_branch_imbalance_ms,
         "moe_migration_bytes": c.moe_telemetry.moe_migration_bytes,
         "moe_thrash_fallbacks": c.moe_telemetry.moe_thrash_fallbacks,
-    })
+    });
+    if let Some(map) = obj.as_object_mut() {
+        map.insert("queue_wait_ms".to_string(), json!(c.queue_wait_ms));
+        map.insert("recovery_ms".to_string(), json!(c.recovery_ms));
+        map.insert("recovery_reason".to_string(), json!(c.recovery_reason));
+        map.insert("replayed_tokens".to_string(), json!(c.replayed_tokens));
+        map.insert(
+            "relay_fallback_used".to_string(),
+            json!(c.relay_fallback_used),
+        );
+        map.insert(
+            "prefill_latency_ms".to_string(),
+            json!(c.prefill_latency_ms),
+        );
+        map.insert("decode_latency_ms".to_string(), json!(c.decode_latency_ms));
+        map.insert(
+            "decode_tokens_per_second".to_string(),
+            json!(c.decode_tokens_per_second),
+        );
+    }
+    obj
 }
 
 pub(super) fn json_completion_response(

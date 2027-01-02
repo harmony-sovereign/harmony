@@ -903,3 +903,403 @@ fn wifi_and_int8_align_prefill_chunk_and_gateway_fp16_does_not_force_workers() {
         .unwrap()
         .block_on(gw_net.shutdown());
 }
+
+#[tokio::test]
+async fn offset_mismatch_rewinds_directly_over_direct_chaining_without_relay_or_rebuild() {
+    use control_plane::NetworkDiscovery;
+    struct Stage0Handler {
+        net: Arc<std::sync::Mutex<Option<Arc<control_plane::ControlPlaneNetwork>>>>,
+        stage1: protocol::PeerId,
+        seen: Arc<std::sync::Mutex<Vec<(u32, bool)>>>,
+        rejected_once: std::sync::atomic::AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl control_plane::RequestHandler for Stage0Handler {
+        async fn handle(&self, _: &protocol::PeerId, msg: protocol::Message) -> protocol::Message {
+            match msg {
+                protocol::Message::Ping(p) => {
+                    protocol::Message::Pong(protocol::Pong { nonce: p.nonce })
+                }
+                protocol::Message::ForwardRequest(req) => {
+                    self.seen
+                        .lock()
+                        .unwrap()
+                        .push((req.sequence_offset.0, !req.remaining_hops.is_empty()));
+                    if req.sequence_offset.0 == 5
+                        && !self
+                            .rejected_once
+                            .swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return protocol::Message::Error(protocol::RpcError {
+                            code: protocol::RpcErrorCode::BadRequest,
+                            message: "OffsetMismatch (cache holds 0 tokens, request starts at 5)"
+                                .to_string(),
+                        });
+                    }
+                    let next_net = self.net.lock().unwrap().clone().unwrap();
+                    let next_req = protocol::Message::ForwardRequest(protocol::ForwardRequest {
+                        layer_range: protocol::LayerRange { start: 4, end: 8 },
+                        remaining_hops: Vec::new(),
+                        ..req
+                    });
+                    next_net
+                        .transport()
+                        .request(&self.stage1, &next_req)
+                        .await
+                        .unwrap()
+                }
+                other => panic!("unexpected: {other:?}"),
+            }
+        }
+    }
+    struct Stage1Handler;
+    #[async_trait::async_trait]
+    impl control_plane::RequestHandler for Stage1Handler {
+        async fn handle(&self, _: &protocol::PeerId, msg: protocol::Message) -> protocol::Message {
+            match msg {
+                protocol::Message::Ping(p) => {
+                    protocol::Message::Pong(protocol::Pong { nonce: p.nonce })
+                }
+                protocol::Message::ForwardRequest(req) => {
+                    let seq = req.activations.shape.get(1).copied().unwrap_or(1);
+                    let acts = if req.discard_output {
+                        protocol::TensorPayload::new(
+                            vec![0],
+                            protocol::DataType::Fp32,
+                            Vec::<u8>::new(),
+                        )
+                    } else {
+                        protocol::TensorPayload::from_f32(
+                            vec![1, seq, 16],
+                            &vec![0.1; (seq as usize) * 16],
+                        )
+                    };
+                    protocol::Message::ForwardResponse(protocol::ForwardResponse {
+                        session_id: req.session_id,
+                        sequence_offset: req.sequence_offset,
+                        layer_range: req.layer_range,
+                        activations: acts,
+                        verification: None,
+                        early_exit: None,
+                        compute_micros: 100,
+                        stage_kv_stored_bytes: 0,
+                        stage_kv_fp16_bytes: 0,
+                        stage_telemetry: Vec::new(),
+                        moe_telemetry: None,
+                    })
+                }
+                other => panic!("unexpected: {other:?}"),
+            }
+        }
+    }
+
+    let plan = control_plane::LayerPlan {
+        total_layers: 8,
+        layer_mem_mb: 16,
+        max_slice_layers: 8,
+        vocab_fingerprint: 1,
+    };
+    let net1 = control_plane::ControlPlaneNetwork::start(
+        control_plane::NetworkConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            plan,
+            ..Default::default()
+        },
+        Arc::new(Stage1Handler),
+    )
+    .await
+    .unwrap();
+    let addr1 = net1.local_addr().unwrap();
+    let cap1 = PeerCapability {
+        listen_addr: addr1.to_string(),
+        total_layers: Some(8),
+        vocab_fingerprint: 1,
+        ..stage(net1.local_peer_id(), 4, 8)
+    };
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let h0 = Arc::new(Stage0Handler {
+        net: Arc::new(std::sync::Mutex::new(None)),
+        stage1: cap1.peer_id.clone(),
+        seen: seen.clone(),
+        rejected_once: std::sync::atomic::AtomicBool::new(false),
+    });
+    let mut net0 = control_plane::ControlPlaneNetwork::start(
+        control_plane::NetworkConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            plan,
+            ..Default::default()
+        },
+        h0.clone(),
+    )
+    .await
+    .unwrap();
+    let addr0 = net0.local_addr().unwrap();
+    *h0.net.lock().unwrap() = Some(net0.clone());
+    net0.bootstrap(vec![format!("{}@{}", cap1.peer_id, addr1)])
+        .await
+        .unwrap();
+    let cap0 = PeerCapability {
+        listen_addr: addr0.to_string(),
+        total_layers: Some(8),
+        vocab_fingerprint: 1,
+        token_input: true,
+        ..stage(net0.local_peer_id(), 0, 4)
+    };
+    let mut client_net = control_plane::ControlPlaneNetwork::start(
+        control_plane::NetworkConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            plan,
+            ..Default::default()
+        },
+        Arc::new(Stage1Handler),
+    )
+    .await
+    .unwrap();
+    client_net
+        .bootstrap(vec![
+            format!("{}@{}", cap0.peer_id, addr0),
+            format!("{}@{}", cap1.peer_id, addr1),
+        ])
+        .await
+        .unwrap();
+    let client = SwarmClient::new(
+        client_net.clone(),
+        ClientConfig {
+            direct_chaining: true,
+            draft_k: 1,
+            total_layers: 8,
+            hidden_dim: 4,
+            ..Default::default()
+        },
+        None,
+    );
+    let report = client
+        .generate_with_commit_hook_and_cached_prefix(
+            &GenerationTarget::Pipeline(vec![cap0, cap1]),
+            SessionId(42),
+            &[1, 2, 3, 4, 5, 6],
+            5,
+            1,
+            &compute_plane::MockBackend::new(),
+            None,
+        )
+        .await
+        .expect("rewind succeeds");
+    assert!(report.failovers.is_empty());
+    assert!(!report.relay_fallback_used);
+    assert_eq!(
+        report.recovery_reason.as_deref(),
+        Some("offset_mismatch_rewind")
+    );
+    assert_eq!(report.replayed_tokens, 5);
+    let offsets = seen.lock().unwrap().clone();
+    assert_eq!(offsets[0], (5, true));
+    assert_eq!(offsets[1], (0, true));
+    client_net.shutdown().await;
+    net0.shutdown().await;
+    net1.shutdown().await;
+}
+
+#[tokio::test]
+async fn handler_timeout_with_all_stages_alive_retries_bounded_without_pipeline_rebuild() {
+    use control_plane::NetworkDiscovery;
+    struct TimeoutOnceHandler {
+        timed_out_once: std::sync::atomic::AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl control_plane::RequestHandler for TimeoutOnceHandler {
+        async fn handle(&self, _: &protocol::PeerId, msg: protocol::Message) -> protocol::Message {
+            match msg {
+                protocol::Message::Ping(p) => {
+                    protocol::Message::Pong(protocol::Pong { nonce: p.nonce })
+                }
+                protocol::Message::ForwardRequest(req) => {
+                    if !self
+                        .timed_out_once
+                        .swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return protocol::Message::Error(protocol::RpcError {
+                            code: protocol::RpcErrorCode::Internal,
+                            message: "handler timed out".to_string(),
+                        });
+                    }
+                    let seq = req.activations.shape.get(1).copied().unwrap_or(1);
+                    let acts = if req.discard_output {
+                        protocol::TensorPayload::new(
+                            vec![0],
+                            protocol::DataType::Fp32,
+                            Vec::<u8>::new(),
+                        )
+                    } else {
+                        protocol::TensorPayload::from_f32(
+                            vec![1, seq, 16],
+                            &vec![0.2; (seq as usize) * 16],
+                        )
+                    };
+                    protocol::Message::ForwardResponse(protocol::ForwardResponse {
+                        session_id: req.session_id,
+                        sequence_offset: req.sequence_offset,
+                        layer_range: req.layer_range,
+                        activations: acts,
+                        verification: None,
+                        early_exit: None,
+                        compute_micros: 50,
+                        stage_kv_stored_bytes: 0,
+                        stage_kv_fp16_bytes: 0,
+                        stage_telemetry: Vec::new(),
+                        moe_telemetry: None,
+                    })
+                }
+                other => panic!("unexpected: {other:?}"),
+            }
+        }
+    }
+
+    let plan = control_plane::LayerPlan {
+        total_layers: 8,
+        layer_mem_mb: 16,
+        max_slice_layers: 8,
+        vocab_fingerprint: 1,
+    };
+    let net0 = control_plane::ControlPlaneNetwork::start(
+        control_plane::NetworkConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            plan,
+            ..Default::default()
+        },
+        Arc::new(TimeoutOnceHandler {
+            timed_out_once: std::sync::atomic::AtomicBool::new(false),
+        }),
+    )
+    .await
+    .unwrap();
+    let addr0 = net0.local_addr().unwrap();
+    let cap0 = PeerCapability {
+        listen_addr: addr0.to_string(),
+        total_layers: Some(8),
+        vocab_fingerprint: 1,
+        token_input: true,
+        ..stage(net0.local_peer_id(), 0, 8)
+    };
+    let mut client_net = control_plane::ControlPlaneNetwork::start(
+        control_plane::NetworkConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            plan,
+            ..Default::default()
+        },
+        Arc::new(TimeoutOnceHandler {
+            timed_out_once: std::sync::atomic::AtomicBool::new(true),
+        }),
+    )
+    .await
+    .unwrap();
+    client_net
+        .bootstrap(vec![format!("{}@{}", cap0.peer_id, addr0)])
+        .await
+        .unwrap();
+    let client = SwarmClient::new(
+        client_net.clone(),
+        ClientConfig {
+            direct_chaining: true,
+            draft_k: 1,
+            total_layers: 8,
+            hidden_dim: 4,
+            ..Default::default()
+        },
+        None,
+    );
+    let report = client
+        .generate_pipeline(
+            &[cap0],
+            SessionId(77),
+            &[1, 2, 3],
+            2,
+            &compute_plane::MockBackend::new(),
+        )
+        .await
+        .expect("overload retry succeeds");
+    assert!(report.failovers.is_empty());
+    assert!(!report.relay_fallback_used);
+    assert_eq!(report.tokens.len(), 2);
+    client_net.shutdown().await;
+    net0.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_disconnect_after_failover_session_rotation_cancels_rotated_session_and_leaves_zero_leases(
+) {
+    use control_plane::NetworkDiscovery;
+    let active_sessions = Arc::new(std::sync::Mutex::new(std::collections::HashSet::from([
+        100u64, 200u64,
+    ])));
+    struct CancelTrackingHandler {
+        active_sessions: Arc<std::sync::Mutex<std::collections::HashSet<u64>>>,
+    }
+    #[async_trait::async_trait]
+    impl control_plane::RequestHandler for CancelTrackingHandler {
+        async fn handle(&self, _: &protocol::PeerId, msg: protocol::Message) -> protocol::Message {
+            if let protocol::Message::CancelSessionRequest(req) = msg {
+                self.active_sessions
+                    .lock()
+                    .unwrap()
+                    .remove(&req.session_id.0);
+            }
+            protocol::Message::Ack(protocol::Ack)
+        }
+    }
+    let plan = control_plane::LayerPlan {
+        total_layers: 8,
+        layer_mem_mb: 16,
+        max_slice_layers: 8,
+        vocab_fingerprint: 1,
+    };
+    let net = control_plane::ControlPlaneNetwork::start(
+        control_plane::NetworkConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            plan,
+            ..Default::default()
+        },
+        Arc::new(CancelTrackingHandler {
+            active_sessions: active_sessions.clone(),
+        }),
+    )
+    .await
+    .unwrap();
+    let addr = net.local_addr().unwrap();
+    let cap = PeerCapability {
+        listen_addr: addr.to_string(),
+        total_layers: Some(8),
+        vocab_fingerprint: 1,
+        ..stage(net.local_peer_id(), 0, 8)
+    };
+    let mut client_net = control_plane::ControlPlaneNetwork::start(
+        control_plane::NetworkConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            plan,
+            ..Default::default()
+        },
+        Arc::new(CancelTrackingHandler {
+            active_sessions: active_sessions.clone(),
+        }),
+    )
+    .await
+    .unwrap();
+    client_net
+        .bootstrap(vec![format!("{}@{}", cap.peer_id, addr)])
+        .await
+        .unwrap();
+    let client = SwarmClient::new(client_net.clone(), ClientConfig::default(), None);
+
+    let handle =
+        super::ActiveSessionHandle::new(GenerationTarget::Pipeline(vec![cap]), SessionId(100));
+    handle.rotate_session(SessionId(200));
+    handle.mark_cancelled();
+    if let Some((target, sessions)) = handle.take_for_cancel() {
+        for sid in sessions {
+            client.broadcast_cancel(&target, sid).await;
+        }
+    }
+    assert!(active_sessions.lock().unwrap().is_empty());
+    client_net.shutdown().await;
+    net.shutdown().await;
+}

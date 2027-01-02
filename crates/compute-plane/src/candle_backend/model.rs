@@ -1445,7 +1445,7 @@ impl MoeLayer {
                                     single_expert_bytes,
                                     Some(&mut p),
                                 )
-                                .map_err(&to_candle_err);
+                                .map_err(to_candle_err);
                             profile_cell.set(p);
                             let cached = cached_res?;
                             self.exec_expert_linear_with_cached(
@@ -1454,7 +1454,7 @@ impl MoeLayer {
                                 &tok_tensor_dev,
                                 h.device(),
                             )
-                            .map_err(&to_candle_err)
+                            .map_err(to_candle_err)
                         },
                         || {
                             let tok_cpu = tok_tensor_dev.to_device(&Device::Cpu)?;
@@ -1468,7 +1468,7 @@ impl MoeLayer {
                                     false,
                                     Some(&mut p),
                                 )
-                                .map_err(&to_candle_err);
+                                .map_err(to_candle_err);
                             profile_cell.set(p);
                             let cached = cached_res?;
                             self.exec_expert_linear_with_cached(
@@ -1477,7 +1477,7 @@ impl MoeLayer {
                                 &tok_cpu,
                                 &Device::Cpu,
                             )
-                            .map_err(&to_candle_err)
+                            .map_err(to_candle_err)
                         },
                     )?;
                     *ctx.profile = profile_cell.get();
@@ -1522,8 +1522,8 @@ impl MoeLayer {
 
         ctx.ext.record_split_step(&decision, ctx.offload_tel, 0, 0);
         if t == 1 {
-            let cpu_obs = (cpu_exec_count > 0).then(|| cpu_exec_ms_sum / cpu_exec_count as f64);
-            let gpu_obs = (gpu_exec_count > 0).then(|| gpu_exec_ms_sum / gpu_exec_count as f64);
+            let cpu_obs = (cpu_exec_count > 0).then_some(cpu_exec_ms_sum / cpu_exec_count as f64);
+            let gpu_obs = (gpu_exec_count > 0).then_some(gpu_exec_ms_sum / gpu_exec_count as f64);
             ctx.splitter.observe_step_latencies(cpu_obs, gpu_obs);
         }
 

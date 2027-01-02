@@ -2909,6 +2909,14 @@ async fn test_swarm_status_exposes_planner_rss_standby_and_hop_wire_dtypes() {
         draft_bypassed_steps: 0,
         hop_amortization_ratio: 0.0,
         moe_telemetry: compute_plane::MoeStepTelemetry::default(),
+        queue_wait_ms: 0.0,
+        recovery_ms: 0.0,
+        recovery_reason: None,
+        replayed_tokens: 0,
+        relay_fallback_used: false,
+        prefill_latency_ms: 0.0,
+        decode_latency_ms: 0.0,
+        decode_tokens_per_second: 0.0,
     });
 
     let resp = status(
@@ -2947,4 +2955,96 @@ async fn test_swarm_status_exposes_planner_rss_standby_and_hop_wire_dtypes() {
     assert!(remote.get("standby_reason_code").is_some());
 
     state.net.shutdown().await;
+}
+
+#[test]
+fn prefix_session_cache_ttl_and_exclusive_checkout_prevent_stale_or_concurrent_desync() {
+    let route = vec![
+        protocol::PeerId::from("gpu-0"),
+        protocol::PeerId::from("gpu-1"),
+    ];
+    assert_eq!(
+        PrefixSessionCache::ttl_for_worker_session_ttl_secs(600),
+        Duration::from_secs(480)
+    );
+    assert_eq!(
+        PrefixSessionCache::ttl_for_worker_session_ttl_secs(100),
+        Duration::from_secs(80)
+    );
+
+    let mut cache = PrefixSessionCache::with_ttl(8, Duration::from_secs(480));
+    cache.remember(1, None, vec![10, 11, 12], SessionId(7), route.clone());
+
+    // First caller checks out SessionId(7) exclusively.
+    let first = cache.checkout_best_match(1, None, &[10, 11, 12, 13]);
+    assert_eq!(first, Some((SessionId(7), 3, route.clone())));
+
+    // Second concurrent caller with identical prefix must NOT get the same SessionId.
+    let second = cache.checkout_best_match(1, None, &[10, 11, 12, 13]);
+    assert_eq!(second, None);
+
+    // Expired entry is never handed out.
+    let mut short_cache = PrefixSessionCache::with_ttl(8, Duration::from_millis(15));
+    short_cache.remember(1, None, vec![10, 11, 12], SessionId(9), route);
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(
+        short_cache.checkout_best_match(1, None, &[10, 11, 12, 13]),
+        None
+    );
+}
+
+#[test]
+fn chat_completion_finished_reconciles_prefill_decode_recovery_and_queue_wait_ms() {
+    let completion = super::cache::CachedCompletion {
+        text: "ok".to_string(),
+        prompt_tokens: 16,
+        tokens_generated: 4,
+        ttft_ms: 120.0,
+        total_latency_ms: 220.0,
+        compute_latency_ms: 180.0,
+        network_latency_ms: 25.0,
+        tokens_per_second: 18.18,
+        acceptance_rate: 1.0,
+        stage_hops: 2,
+        cross_host_hops: 1,
+        wire_quant: "aswt-int8",
+        wire_bytes: 1024,
+        stages: Vec::new(),
+        kv_quant_mode: "turboquant",
+        kv_compression_ratio: 4.5,
+        early_exit_layer: None,
+        active_adapter: None,
+        rag_route_peers: Vec::new(),
+        tool_calls: None,
+        proposed_draft_tokens: 0,
+        accepted_draft_tokens: 0,
+        draft_steps: 0,
+        draft_bypassed_steps: 0,
+        hop_amortization_ratio: 1.0,
+        moe_telemetry: compute_plane::MoeStepTelemetry::default(),
+        queue_wait_ms: 5.0,
+        recovery_ms: 15.0,
+        recovery_reason: Some("offset_mismatch_rewind".to_string()),
+        replayed_tokens: 16,
+        relay_fallback_used: false,
+        prefill_latency_ms: 100.0,
+        decode_latency_ms: 100.0,
+        decode_tokens_per_second: 40.0,
+    };
+    let v = super::cache::telemetry_json(
+        &completion,
+        CacheHitKind::None,
+        super::scheduler::QueueTier::Consumer,
+    );
+    assert_eq!(v["queue_wait_ms"].as_f64(), Some(5.0));
+    assert_eq!(v["recovery_ms"].as_f64(), Some(15.0));
+    assert_eq!(
+        v["recovery_reason"].as_str(),
+        Some("offset_mismatch_rewind")
+    );
+    assert_eq!(v["replayed_tokens"].as_u64(), Some(16));
+    assert_eq!(v["relay_fallback_used"].as_bool(), Some(false));
+    assert_eq!(v["prefill_latency_ms"].as_f64(), Some(100.0));
+    assert_eq!(v["decode_latency_ms"].as_f64(), Some(100.0));
+    assert_eq!(v["decode_tokens_per_second"].as_f64(), Some(40.0));
 }

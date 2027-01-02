@@ -170,29 +170,61 @@ struct PrefixSessionEntry {
     cached_prefix_tokens: Vec<u32>,
     session_id: SessionId,
     pinned_route: Vec<protocol::PeerId>,
+    last_used_at: Instant,
+    session_epoch: u64,
 }
 
 #[derive(Debug, Clone)]
 struct PrefixSessionCache {
     cap: usize,
+    ttl: Duration,
+    next_epoch: u64,
     entries: VecDeque<PrefixSessionEntry>,
 }
 
 impl PrefixSessionCache {
     fn new(cap: usize) -> Self {
+        Self::with_ttl(cap, Self::ttl_for_worker_session_ttl_secs(600))
+    }
+
+    fn with_ttl(cap: usize, ttl: Duration) -> Self {
         Self {
             cap: cap.max(1),
+            ttl,
+            next_epoch: 1,
             entries: VecDeque::new(),
         }
     }
 
-    fn best_match(
+    /// Clamp gateway prefix-session TTL strictly below worker `session_ttl_secs`
+    /// (`min(worker_ttl * 80%, 480s)`) so idle-reaped worker sessions are never reused.
+    fn ttl_for_worker_session_ttl_secs(worker_ttl_secs: u64) -> Duration {
+        if worker_ttl_secs == 0 {
+            return Duration::from_secs(480);
+        }
+        let clamped_secs = ((worker_ttl_secs.saturating_mul(4)) / 5).clamp(1, 480);
+        Duration::from_secs(clamped_secs)
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        if self.ttl.is_zero() {
+            return;
+        }
+        let ttl = self.ttl;
+        self.entries
+            .retain(|entry| now.saturating_duration_since(entry.last_used_at) < ttl);
+    }
+
+    /// Exclusively check out (pop) the longest matching prefix entry that has not expired.
+    /// Concurrent callers with the same prefix will never share the same `SessionId`.
+    fn checkout_best_match(
         &mut self,
         vocab_fingerprint: u64,
         adapter_id: Option<&str>,
         prompt_tokens: &[u32],
     ) -> Option<(SessionId, usize, Vec<protocol::PeerId>)> {
-        let mut best: Option<(usize, SessionId, usize)> = None;
+        self.prune_expired(Instant::now());
+        let mut best: Option<(usize, u64, SessionId, usize)> = None;
         for (idx, entry) in self.entries.iter().enumerate() {
             if entry.vocab_fingerprint != vocab_fingerprint
                 || entry.adapter_id.as_deref() != adapter_id
@@ -203,17 +235,25 @@ impl PrefixSessionCache {
             if prefix.len() > prompt_tokens.len() || !prompt_tokens.starts_with(prefix) {
                 continue;
             }
-            if best.is_none_or(|(best_len, _, _)| prefix.len() > best_len) {
-                best = Some((prefix.len(), entry.session_id, idx));
+            if best.is_none_or(|(best_len, best_epoch, _, _)| {
+                (prefix.len(), entry.session_epoch) > (best_len, best_epoch)
+            }) {
+                best = Some((prefix.len(), entry.session_epoch, entry.session_id, idx));
             }
         }
-        let (prefix_len, session_id, idx) = best?;
-        let pinned_route = self.entries.remove(idx).map(|entry| {
-            let route = entry.pinned_route.clone();
-            self.entries.push_back(entry);
-            route
-        })?;
-        Some((session_id, prefix_len, pinned_route))
+        let (prefix_len, _epoch, session_id, idx) = best?;
+        let entry = self.entries.remove(idx)?;
+        Some((session_id, prefix_len, entry.pinned_route))
+    }
+
+    #[cfg(test)]
+    fn best_match(
+        &mut self,
+        vocab_fingerprint: u64,
+        adapter_id: Option<&str>,
+        prompt_tokens: &[u32],
+    ) -> Option<(SessionId, usize, Vec<protocol::PeerId>)> {
+        self.checkout_best_match(vocab_fingerprint, adapter_id, prompt_tokens)
     }
 
     fn remember(
@@ -227,18 +267,24 @@ impl PrefixSessionCache {
         if cached_prefix_tokens.is_empty() {
             return;
         }
+        let now = Instant::now();
+        self.prune_expired(now);
         self.entries.retain(|entry| {
             entry.session_id != session_id
                 && !(entry.vocab_fingerprint == vocab_fingerprint
                     && entry.adapter_id == adapter_id
                     && entry.cached_prefix_tokens == cached_prefix_tokens)
         });
+        let session_epoch = self.next_epoch;
+        self.next_epoch = self.next_epoch.wrapping_add(1);
         self.entries.push_back(PrefixSessionEntry {
             vocab_fingerprint,
             adapter_id,
             cached_prefix_tokens,
             session_id,
             pinned_route,
+            last_used_at: now,
+            session_epoch,
         });
         while self.entries.len() > self.cap {
             let _ = self.entries.pop_front();
