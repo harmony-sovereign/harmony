@@ -127,52 +127,115 @@ fn t2_budget_replay_enforces_ceiling_hysteresis_and_cooldown() {
 }
 
 #[test]
-fn rag_prefill_640_tokens_does_not_pollute_pool_or_evict_hot_decode_experts() {
-    let pool_cap = 6152 * MIB;
-    let expert_bytes: u64 = 2_800_000;
-    let mut pool = BoundedGpuExpertPool::new(pool_cap);
-    let mut policy = VramFirstAdaptivePolicy::new(VramFirstAdaptiveConfig::default());
+fn prefill_promotes_above_reserve_then_uses_transient_scratch_below_reserve() {
+    let expert_bytes = 3 * MIB;
+    let reserve = 6 * MIB;
+    let mut pool = BoundedGpuExpertPool::new(12 * MIB);
+    let mut policy = VramFirstAdaptivePolicy::new(VramFirstAdaptiveConfig {
+        prefill_threshold: 2,
+        prefill_scratch_reserve_bytes: reserve,
+        max_promotions_per_layer_step: 2,
+        ..VramFirstAdaptiveConfig::default()
+    });
 
-    for layer_idx in 0..28u16 {
-        let ctx = ExpertStepContext {
-            layer_idx,
-            num_experts: 128,
-            seq_len: 1,
-            routed_experts: &[5, 6],
-            single_expert_bytes: expert_bytes,
-            legacy_resident_cutoff: 64,
-        };
-        let plan = policy.decide_step(&ctx, &pool);
-        for &e in &plan.promote_experts {
-            pool.insert_gpu_within_budget(layer_idx, e, (), expert_bytes);
-        }
+    let prefill_ctx = ExpertStepContext {
+        layer_idx: 0,
+        num_experts: 8,
+        seq_len: 8,
+        routed_experts: &[1, 2],
+        single_expert_bytes: expert_bytes,
+        legacy_resident_cutoff: 4,
+    };
+    let p1 = policy.decide_step(&prefill_ctx, &pool);
+    assert_eq!(p1.branch_of(1), Some(StepExpertBranch::GpuPromote));
+    assert_eq!(p1.branch_of(2), Some(StepExpertBranch::GpuPromote));
+    for &e in &p1.promote_experts {
+        pool.insert_gpu_within_budget(0, e, (), expert_bytes);
     }
-    let pre_prefill_used = pool.used_bytes();
 
-    let all_experts: Vec<u16> = (0..128).collect();
-    for _chunk in 0..10 {
-        for layer_idx in 0..28u16 {
-            let ctx = ExpertStepContext {
-                layer_idx,
-                num_experts: 128,
-                seq_len: 64,
-                routed_experts: &all_experts,
+    let prefill_ctx2 = ExpertStepContext {
+        layer_idx: 0,
+        num_experts: 8,
+        seq_len: 8,
+        routed_experts: &[3],
+        single_expert_bytes: expert_bytes,
+        legacy_resident_cutoff: 4,
+    };
+    let p2 = policy.decide_step(&prefill_ctx2, &pool);
+    assert_eq!(p2.branch_of(3), Some(StepExpertBranch::GpuTransientScratch));
+    assert!(p2.promote_experts.is_empty());
+}
+
+#[test]
+fn adaptive_policy_decays_unrouted_and_deduplicates_routed_experts() {
+    let mut policy = VramFirstAdaptivePolicy::new(VramFirstAdaptiveConfig {
+        ewma_decay: 0.25,
+        ..VramFirstAdaptiveConfig::default()
+    });
+    let pool: BoundedGpuExpertPool<()> = BoundedGpuExpertPool::new(64 * MIB);
+    let ctx = ExpertStepContext {
+        layer_idx: 1,
+        num_experts: 8,
+        seq_len: 1,
+        routed_experts: &[4, 4, 4],
+        single_expert_bytes: MIB,
+        legacy_resident_cutoff: 2,
+    };
+    let _ = policy.decide_step(&ctx, &pool);
+    assert!((policy.ewma_score(1, 4) - 0.25).abs() < 1e-9);
+
+    let _ = policy.decide_step(
+        &ExpertStepContext {
+            routed_experts: &[5],
+            ..ctx
+        },
+        &pool,
+    );
+    assert!((policy.ewma_score(1, 4) - 0.1875).abs() < 1e-9);
+}
+
+#[test]
+fn hysteresis_cap_allows_replacement_after_victim_cools_from_deadlock_zone() {
+    let expert_bytes = 3 * MIB;
+    let mut pool = BoundedGpuExpertPool::new(6 * MIB);
+    let mut policy = VramFirstAdaptivePolicy::new(VramFirstAdaptiveConfig {
+        ewma_decay: 0.25,
+        max_promotions_per_layer_step: 1,
+        hysteresis_ratio: 1.25,
+        cooldown_steps: 1,
+        ..VramFirstAdaptiveConfig::default()
+    });
+
+    pool.insert_gpu_within_budget(0, 1, (), expert_bytes);
+    pool.insert_gpu_within_budget(0, 2, (), expert_bytes);
+    pool.set_resident_ewma(0, 1, 0.9);
+    pool.set_resident_ewma(0, 2, 0.9);
+
+    for _ in 0..12 {
+        let _ = policy.decide_step(
+            &ExpertStepContext {
+                layer_idx: 0,
+                num_experts: 8,
+                seq_len: 1,
+                routed_experts: &[3],
                 single_expert_bytes: expert_bytes,
-                legacy_resident_cutoff: 64,
-            };
-            let plan = policy.decide_step(&ctx, &pool);
-            assert!(
-                plan.promote_experts.is_empty(),
-                "prefill must not pollute resident GPU expert pool"
-            );
-            assert!(plan.transient_scratch_experts.len() >= 126);
-        }
+                legacy_resident_cutoff: 2,
+            },
+            &pool,
+        );
     }
-
-    assert_eq!(pool.used_bytes(), pre_prefill_used);
-    assert_eq!(pool.stats().evictions, 0);
-    assert!(pool.contains_gpu(0, 5));
-    assert!(pool.contains_gpu(27, 6));
+    let promote = policy.decide_step(
+        &ExpertStepContext {
+            layer_idx: 0,
+            num_experts: 8,
+            seq_len: 1,
+            routed_experts: &[3],
+            single_expert_bytes: expert_bytes,
+            legacy_resident_cutoff: 2,
+        },
+        &pool,
+    );
+    assert_eq!(promote.branch_of(3), Some(StepExpertBranch::GpuPromote));
 }
 
 #[test]

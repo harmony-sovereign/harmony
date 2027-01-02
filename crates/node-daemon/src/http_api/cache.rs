@@ -592,15 +592,16 @@ pub(super) fn telemetry_json(
     cache_hit: CacheHitKind,
     queue_tier: QueueTier,
 ) -> Value {
+    let is_hit = cache_hit != CacheHitKind::None;
     let retransmits: u64 = c.stages.iter().map(|s| s.retransmits).sum();
     let ram_offloaded_layers: u16 = c.stages.iter().map(|s| s.ram_offloaded_layers).sum();
     let offload_h2d_ms: f32 = c.stages.iter().map(|s| s.offload_h2d_ms).sum();
     let mut obj = json!({
-        "ttft_ms": c.ttft_ms,
-        "total_latency_ms": c.total_latency_ms,
-        "compute_latency_ms": c.compute_latency_ms,
-        "network_latency_ms": c.network_latency_ms,
-        "tokens_per_second": c.tokens_per_second,
+        "ttft_ms": if is_hit { 0.0 } else { c.ttft_ms },
+        "total_latency_ms": if is_hit { 0.0 } else { c.total_latency_ms },
+        "compute_latency_ms": if is_hit { 0.0 } else { c.compute_latency_ms },
+        "network_latency_ms": if is_hit { 0.0 } else { c.network_latency_ms },
+        "tokens_per_second": if is_hit { 0.0 } else { c.tokens_per_second },
         "acceptance_rate": c.acceptance_rate,
         "stage_hops": c.stage_hops,
         "cross_host_hops": c.cross_host_hops,
@@ -633,22 +634,45 @@ pub(super) fn telemetry_json(
         "moe_thrash_fallbacks": c.moe_telemetry.moe_thrash_fallbacks,
     });
     if let Some(map) = obj.as_object_mut() {
-        map.insert("queue_wait_ms".to_string(), json!(c.queue_wait_ms));
-        map.insert("recovery_ms".to_string(), json!(c.recovery_ms));
-        map.insert("recovery_reason".to_string(), json!(c.recovery_reason));
-        map.insert("replayed_tokens".to_string(), json!(c.replayed_tokens));
+        map.insert(
+            "queue_wait_ms".to_string(),
+            json!(if is_hit { 0.0 } else { c.queue_wait_ms }),
+        );
+        map.insert(
+            "recovery_ms".to_string(),
+            json!(if is_hit { 0.0 } else { c.recovery_ms }),
+        );
+        map.insert(
+            "recovery_reason".to_string(),
+            json!(if is_hit {
+                None::<&str>
+            } else {
+                c.recovery_reason.as_deref()
+            }),
+        );
+        map.insert(
+            "replayed_tokens".to_string(),
+            json!(if is_hit { 0 } else { c.replayed_tokens }),
+        );
         map.insert(
             "relay_fallback_used".to_string(),
-            json!(c.relay_fallback_used),
+            json!(if is_hit { false } else { c.relay_fallback_used }),
         );
         map.insert(
             "prefill_latency_ms".to_string(),
-            json!(c.prefill_latency_ms),
+            json!(if is_hit { 0.0 } else { c.prefill_latency_ms }),
         );
-        map.insert("decode_latency_ms".to_string(), json!(c.decode_latency_ms));
+        map.insert(
+            "decode_latency_ms".to_string(),
+            json!(if is_hit { 0.0 } else { c.decode_latency_ms }),
+        );
         map.insert(
             "decode_tokens_per_second".to_string(),
-            json!(c.decode_tokens_per_second),
+            json!(if is_hit {
+                0.0
+            } else {
+                c.decode_tokens_per_second
+            }),
         );
     }
     obj

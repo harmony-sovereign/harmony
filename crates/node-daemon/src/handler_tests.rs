@@ -1,6 +1,7 @@
 use super::*;
 use compute_plane::{reference_token, MockBackend};
 use protocol::SpeculativeBatch;
+use std::time::Duration;
 
 const RANGE: LayerRange = LayerRange { start: 0, end: 8 };
 
@@ -311,6 +312,38 @@ async fn chained_forwards_need_a_network_and_a_sane_hop_list() {
         code(&h.handle(&"p".into(), chained(too_many)).await),
         Some(RpcErrorCode::BadRequest)
     );
+}
+
+#[tokio::test]
+async fn cancel_session_sets_flag_without_waiting_for_state_lock() {
+    let h = handler(true).await;
+    let _state_guard = h.state.lock().await;
+    let req = Message::CancelSessionRequest(CancelSessionRequest {
+        session_id: SessionId(1),
+    });
+    let response = tokio::time::timeout(Duration::from_millis(50), h.handle(&"p".into(), req))
+        .await
+        .expect("cancel_session should not block on state lock");
+    assert_eq!(response, Message::Ack(protocol::Ack));
+    assert!(h.session_cancelled(SessionId(1)));
+}
+
+#[tokio::test]
+async fn dropped_forward_marks_session_cancelled_flag() {
+    let h = handler(true).await;
+    let engine = {
+        let state = h.state.lock().await;
+        Arc::clone(&state.engine)
+    };
+    let _engine_guard = engine.lock().await;
+    let peer = "p".to_string();
+    let fut = h.handle(&peer, forward_req(0, 2, RANGE));
+    let timed_out = tokio::time::timeout(Duration::from_millis(20), fut).await;
+    assert!(
+        timed_out.is_err(),
+        "forward should still be waiting on engine lock"
+    );
+    assert!(h.session_cancelled(SessionId(1)));
 }
 
 #[tokio::test]

@@ -4,7 +4,7 @@
 //! [`LegacyStaticSplitPolicy`], and opt-in [`plan_prewarm_experts`].
 
 use crate::moe::vram_cache::{ExpertCacheView, ExpertKey};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -199,11 +199,17 @@ impl ExpertPlacementPolicy for VramFirstAdaptivePolicy {
             0.25
         };
 
+        self.ewma_scores.retain(|_, score| {
+            *score *= 1.0 - alpha;
+            *score >= 1e-4
+        });
+        let mut seen_this_step = HashSet::with_capacity(ctx.routed_experts.len());
         for &expert_idx in ctx.routed_experts {
-            let key = ExpertKey::new(ctx.layer_idx, expert_idx);
-            let prev = self.ewma_scores.get(&key).copied().unwrap_or(0.0);
-            self.ewma_scores
-                .insert(key, (1.0 - alpha) * prev + alpha * 1.0);
+            if seen_this_step.insert(expert_idx) {
+                let key = ExpertKey::new(ctx.layer_idx, expert_idx);
+                let entry = self.ewma_scores.entry(key).or_insert(0.0);
+                *entry += alpha;
+            }
         }
 
         let is_prefill = ctx.seq_len >= self.config.prefill_threshold;
@@ -227,17 +233,24 @@ impl ExpertPlacementPolicy for VramFirstAdaptivePolicy {
                     expert_idx,
                     branch: StepExpertBranch::GpuResident,
                 });
-            } else if is_prefill {
-                transient_scratch_experts.push(expert_idx);
-                decisions.push(ExpertDecision {
-                    expert_idx,
-                    branch: StepExpertBranch::GpuTransientScratch,
-                });
             } else if can_fit_pool
                 && promotions_this_step < self.config.max_promotions_per_layer_step
                 && !self.in_cooldown(key)
             {
                 let candidate_ewma = self.ewma_score(ctx.layer_idx, expert_idx);
+                if is_prefill
+                    && projected_free
+                        < ctx
+                            .single_expert_bytes
+                            .saturating_add(self.config.prefill_scratch_reserve_bytes)
+                {
+                    transient_scratch_experts.push(expert_idx);
+                    decisions.push(ExpertDecision {
+                        expert_idx,
+                        branch: StepExpertBranch::GpuTransientScratch,
+                    });
+                    continue;
+                }
                 if projected_free >= ctx.single_expert_bytes
                     && candidate_ewma >= self.config.min_promotion_ewma
                 {
@@ -253,10 +266,16 @@ impl ExpertPlacementPolicy for VramFirstAdaptivePolicy {
                         branch: StepExpertBranch::GpuPromote,
                     });
                 } else if projected_free < ctx.single_expert_bytes {
-                    let allow_evict = cache.lru_victim_ewma().is_some_and(|(victim, v_ewma)| {
-                        !self.in_cooldown(victim)
-                            && candidate_ewma >= v_ewma * self.config.hysteresis_ratio
-                    });
+                    let allow_evict =
+                        cache
+                            .lru_victim_ewma()
+                            .is_some_and(|(victim, cache_v_ewma)| {
+                                let v_ewma = self
+                                    .ewma_score(victim.layer_idx, victim.expert_idx)
+                                    .max(cache_v_ewma);
+                                let required = (v_ewma * self.config.hysteresis_ratio).min(0.95);
+                                !self.in_cooldown(victim) && candidate_ewma >= required
+                            });
                     if allow_evict {
                         if let Some((victim, _)) = cache.lru_victim_ewma() {
                             self.notify_evicted(victim);
@@ -286,11 +305,19 @@ impl ExpertPlacementPolicy for VramFirstAdaptivePolicy {
                     });
                 }
             } else {
-                cpu_experts.push(expert_idx);
-                decisions.push(ExpertDecision {
-                    expert_idx,
-                    branch: StepExpertBranch::CpuRam,
-                });
+                if is_prefill {
+                    transient_scratch_experts.push(expert_idx);
+                    decisions.push(ExpertDecision {
+                        expert_idx,
+                        branch: StepExpertBranch::GpuTransientScratch,
+                    });
+                } else {
+                    cpu_experts.push(expert_idx);
+                    decisions.push(ExpertDecision {
+                        expert_idx,
+                        branch: StepExpertBranch::CpuRam,
+                    });
+                }
             }
         }
 

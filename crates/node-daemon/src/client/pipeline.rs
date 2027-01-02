@@ -1977,6 +1977,7 @@ impl SwarmClient {
             st.oom_retries = st.oom_retries.saturating_add(1);
         }
         let is_layer_mismatch = cause_msg.contains("LayerMismatch");
+        let is_overload_timeout = control_plane::is_worker_overload_timeout_message(&cause_msg);
 
         let dead = self.probe_stages(&st.route).await;
         for peer in &dead {
@@ -1989,7 +1990,11 @@ impl SwarmClient {
             .route
             .iter()
             .any(|s| self.net.registry().is_quarantined(&s.peer_id));
-        let route_relay_only = !is_layer_mismatch && st.chain && dead.is_empty() && !audit_removed;
+        let route_relay_only = !is_layer_mismatch
+            && !is_overload_timeout
+            && st.chain
+            && dead.is_empty()
+            && !audit_removed;
         if route_relay_only {
             warn!("direct stage chaining failed with all stages alive; relaying via the client");
             st.chain = false;

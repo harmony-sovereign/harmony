@@ -990,6 +990,8 @@ async fn offset_mismatch_rewinds_directly_over_direct_chaining_without_relay_or_
                         terminal_logprobs: Vec::new(),
                     })
                 }
+                protocol::Message::EvictCacheRequest(_) => protocol::Message::Ack(protocol::Ack),
+                protocol::Message::CancelSessionRequest(_) => protocol::Message::Ack(protocol::Ack),
                 other => panic!("unexpected: {other:?}"),
             }
         }
@@ -1153,6 +1155,8 @@ async fn handler_timeout_with_all_stages_alive_retries_bounded_without_pipeline_
                         terminal_logprobs: Vec::new(),
                     })
                 }
+                protocol::Message::EvictCacheRequest(_) => protocol::Message::Ack(protocol::Ack),
+                protocol::Message::CancelSessionRequest(_) => protocol::Message::Ack(protocol::Ack),
                 other => panic!("unexpected: {other:?}"),
             }
         }

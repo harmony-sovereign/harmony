@@ -634,16 +634,40 @@ impl Inner {
             let pinned_trunk_bytes = precomputed_moe_plan
                 .as_ref()
                 .map_or(0, |p| p.pinned_hot_trunk_vram_bytes);
-            let kv_reserve = self.max_kv_cache_bytes.min(usable / 2);
+            let plan_kv_budget = precomputed_moe_plan
+                .as_ref()
+                .map(|p| p.fallback_layer_plan.kv_vram_budget_bytes)
+                .unwrap_or(0);
+            let kv_reserve = precomputed_moe_plan
+                .as_ref()
+                .map(|p| p.fallback_layer_plan.kv_vram_budget_bytes)
+                .filter(|&b| b > 0)
+                .unwrap_or(self.max_kv_cache_bytes)
+                .min(usable / 2);
             let workspace_reserve = self
                 .safety_margin_bytes
                 .saturating_add(self.moe_vram_reserve_bytes);
-            crate::moe::vram_cache::compute_expert_pool_budget(
+            let expert_pool_budget = crate::moe::vram_cache::compute_expert_pool_budget(
                 usable,
                 pinned_trunk_bytes,
                 kv_reserve,
                 workspace_reserve,
-            )
+            );
+            tracing::info!(
+                target: "compute_plane::candle_backend::kv_state",
+                start,
+                end,
+                usable_mb = usable / (1024 * 1024),
+                pinned_trunk_mb = pinned_trunk_bytes / (1024 * 1024),
+                max_kv_mb = self.max_kv_cache_bytes / (1024 * 1024),
+                plan_kv_mb = plan_kv_budget / (1024 * 1024),
+                kv_reserve_mb = kv_reserve / (1024 * 1024),
+                safety_margin_mb = self.safety_margin_bytes / (1024 * 1024),
+                moe_vram_reserve_mb = self.moe_vram_reserve_bytes / (1024 * 1024),
+                gpu_expert_pool_mb = expert_pool_budget / (1024 * 1024),
+                "MoE GPU expert pool budget breakdown"
+            );
+            expert_pool_budget
         } else {
             0
         };
@@ -717,6 +741,8 @@ impl Inner {
             self.moe_ext = super::moe_ext::MoeCandleExtension::try_new(
                 &self.cfg,
                 &profile,
+                start,
+                end,
                 self.moe_cpu_repack,
                 storage_mode,
                 host_ram_cap,

@@ -22,10 +22,11 @@ use candle_nn::ops::{rms_norm, silu, softmax_last_dim};
 use candle_nn::rotary_emb::{rope, rope_i};
 use protocol::moe::MoeLayerGeometry;
 use protocol::LayerRange;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub(super) const DEFAULT_EXPERT_CACHE_CAP: usize = 16;
+static GPU_POOL_OVERSIZED_LOGGED_LAYERS: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
 
 #[derive(Debug, Default, Clone, Copy)]
 pub(super) struct RequestPhaseProfile {
@@ -759,6 +760,19 @@ pub(super) fn select_topk_routes(
 }
 
 impl MoeLayer {
+    fn warn_gpu_pool_oversized_once(layer_idx: u16, expert_bytes: u64, capacity_bytes: u64) {
+        let logged = GPU_POOL_OVERSIZED_LOGGED_LAYERS.get_or_init(|| Mutex::new(HashSet::new()));
+        let mut guard = lock(logged);
+        if guard.insert(layer_idx) {
+            tracing::warn!(
+                layer_idx,
+                expert_bytes,
+                capacity_bytes,
+                "GPU expert pool skipped oversized expert insertion for this layer"
+            );
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn load_or_get_gpu_expert(
         &self,
@@ -769,7 +783,7 @@ impl MoeLayer {
         persist_in_pool: bool,
         expert_bytes: u64,
         profile: Option<&mut RequestPhaseProfile>,
-    ) -> CResult<Arc<CachedExpertWeights>> {
+    ) -> CResult<(Arc<CachedExpertWeights>, u64)> {
         {
             let mut gpu_pool = lock(&self.gpu_expert_pool);
             if let Some(entry) = gpu_pool.get_gpu(self.layer_idx, expert_id) {
@@ -786,7 +800,7 @@ impl MoeLayer {
                     if let Some(p) = profile {
                         p.expert_cache_hits = p.expert_cache_hits.saturating_add(1);
                     }
-                    return Ok(cloned);
+                    return Ok((cloned, 0));
                 }
             }
         }
@@ -824,17 +838,28 @@ impl MoeLayer {
             down_repacked_matrix: None,
         });
         let mut evicted_count = 0u64;
+        let mut inserted_bytes = 0u64;
         if persist_in_pool {
             let mut gpu_pool = lock(&self.gpu_expert_pool);
-            if let CacheInsertOutcome::Inserted {
-                evicted_count: ev, ..
-            } = gpu_pool.insert_gpu_within_budget(
+            match gpu_pool.insert_gpu_within_budget(
                 self.layer_idx,
                 expert_id,
                 Arc::clone(&entry),
                 expert_bytes.max(1),
             ) {
-                evicted_count = ev as u64;
+                CacheInsertOutcome::Inserted {
+                    evicted_count: ev, ..
+                } => {
+                    evicted_count = ev as u64;
+                    inserted_bytes = expert_bytes.max(1);
+                }
+                CacheInsertOutcome::SkippedOversized {
+                    expert_bytes,
+                    capacity_bytes,
+                } => {
+                    Self::warn_gpu_pool_oversized_once(self.layer_idx, expert_bytes, capacity_bytes)
+                }
+                CacheInsertOutcome::UpdatedExisting | CacheInsertOutcome::SkippedOverflow => {}
             }
         }
         if let Some(p) = profile {
@@ -842,7 +867,7 @@ impl MoeLayer {
             p.expert_cache_evictions = p.expert_cache_evictions.saturating_add(evicted_count);
             p.gguf_load_ms += load_t0.elapsed().as_secs_f64() * 1000.0;
         }
-        Ok(entry)
+        Ok((entry, inserted_bytes))
     }
 
     fn load_or_get_expert(
@@ -851,12 +876,21 @@ impl MoeLayer {
         source: &dyn WeightSource,
         expert_id: u16,
         device: &Device,
+        expert_bytes: u64,
         need_raw: bool,
         profile: Option<&mut RequestPhaseProfile>,
     ) -> CResult<CachedExpertWeights> {
         if device.is_cuda() {
-            let arc_entry =
-                self.load_or_get_gpu_expert(cfg, source, expert_id, device, true, 1, profile)?;
+            let persist = expert_bytes > 0;
+            let (arc_entry, _) = self.load_or_get_gpu_expert(
+                cfg,
+                source,
+                expert_id,
+                device,
+                persist,
+                expert_bytes,
+                profile,
+            )?;
             return Ok((*arc_entry).clone());
         }
 
@@ -1177,7 +1211,7 @@ impl MoeLayer {
         device: &Device,
         profile: Option<&mut RequestPhaseProfile>,
     ) -> CResult<Vec<f32>> {
-        let cached = self.load_or_get_expert(cfg, source, expert_id, device, false, profile)?;
+        let cached = self.load_or_get_expert(cfg, source, expert_id, device, 0, false, profile)?;
         self.exec_expert_linear_with_cached(expert_id, &cached, tok_tensor, device)
     }
 
@@ -1348,6 +1382,9 @@ impl MoeLayer {
         let mut cpu_exec_ms_sum = 0.0f64;
         let mut gpu_exec_count = 0usize;
         let mut gpu_exec_ms_sum = 0.0f64;
+        let mut promoted_bytes = 0u64;
+        let mut executed_cpu_experts = BTreeSet::new();
+        let mut executed_gpu_experts = BTreeSet::new();
 
         for (tok, routes) in token_routes.iter().enumerate() {
             let tok_tensor_dev = h_2d.narrow(0, tok, 1)?;
@@ -1382,6 +1419,7 @@ impl MoeLayer {
                 let exp_t0 = std::time::Instant::now();
                 let gguf_before = ctx.profile.gguf_load_ms;
                 let out_vec = if branch == ExpertExecBranch::CpuRam {
+                    executed_cpu_experts.insert(expert_id);
                     let tok_slice = h_flat_cpu
                         .as_ref()
                         .map(|f| &f[tok * hidden..(tok + 1) * hidden])
@@ -1394,6 +1432,7 @@ impl MoeLayer {
                         ctx.source,
                         expert_id,
                         &Device::Cpu,
+                        0,
                         true,
                         Some(ctx.profile),
                     )?;
@@ -1422,6 +1461,7 @@ impl MoeLayer {
                     cpu_exec_ms_sum += excl_ms;
                     v
                 } else {
+                    executed_gpu_experts.insert(expert_id);
                     let evict_target = recompute_evict_target(single_expert_bytes);
                     let to_candle_err = |e: super::CandleError| match e {
                         super::CandleError::Tensor(te) => te,
@@ -1447,7 +1487,8 @@ impl MoeLayer {
                                 )
                                 .map_err(to_candle_err);
                             profile_cell.set(p);
-                            let cached = cached_res?;
+                            let (cached, inserted_bytes) = cached_res?;
+                            promoted_bytes = promoted_bytes.saturating_add(inserted_bytes);
                             self.exec_expert_linear_with_cached(
                                 expert_id,
                                 &cached,
@@ -1465,6 +1506,7 @@ impl MoeLayer {
                                     ctx.source,
                                     expert_id,
                                     &Device::Cpu,
+                                    0,
                                     false,
                                     Some(&mut p),
                                 )
@@ -1492,9 +1534,10 @@ impl MoeLayer {
                     let exp_ms = exp_t0.elapsed().as_secs_f64() * 1000.0;
                     let nested_gguf_ms = (ctx.profile.gguf_load_ms - gguf_before).max(0.0);
                     ctx.profile.moe_gpu_expert_ms += exp_ms;
-                    ctx.profile.moe_gpu_compute_exclusive_ms += (exp_ms - nested_gguf_ms).max(0.0);
+                    let excl_ms = (exp_ms - nested_gguf_ms).max(0.0);
+                    ctx.profile.moe_gpu_compute_exclusive_ms += excl_ms;
                     gpu_exec_count += 1;
-                    gpu_exec_ms_sum += exp_ms;
+                    gpu_exec_ms_sum += excl_ms;
                     v
                 };
 
@@ -1520,7 +1563,12 @@ impl MoeLayer {
             }
         }
 
-        ctx.ext.record_split_step(&decision, ctx.offload_tel, 0, 0);
+        let mut telemetry_decision = decision.clone();
+        telemetry_decision.cpu_ram_experts = executed_cpu_experts.into_iter().collect();
+        telemetry_decision.resident_gpu_experts = executed_gpu_experts.into_iter().collect();
+        telemetry_decision.gpu_pcie_prefetch_experts.clear();
+        ctx.ext
+            .record_split_step(&telemetry_decision, ctx.offload_tel, 0, promoted_bytes);
         if t == 1 {
             let cpu_obs = (cpu_exec_count > 0).then_some(cpu_exec_ms_sum / cpu_exec_count as f64);
             let gpu_obs = (gpu_exec_count > 0).then_some(gpu_exec_ms_sum / gpu_exec_count as f64);

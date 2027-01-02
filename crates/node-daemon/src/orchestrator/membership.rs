@@ -22,6 +22,44 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
+#[cfg(windows)]
+fn process_commit_mb_windows() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        PageFaultCount: 0,
+        PeakWorkingSetSize: 0,
+        WorkingSetSize: 0,
+        QuotaPeakPagedPoolUsage: 0,
+        QuotaPagedPoolUsage: 0,
+        QuotaPeakNonPagedPoolUsage: 0,
+        QuotaNonPagedPoolUsage: 0,
+        PagefileUsage: 0,
+        PeakPagefileUsage: 0,
+        PrivateUsage: 0,
+    };
+    let ok = unsafe {
+        K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut counters as *mut _ as *mut _,
+            counters.cb,
+        )
+    };
+    if ok == 0 {
+        0
+    } else {
+        counters.PrivateUsage as u64 / (1024 * 1024)
+    }
+}
+
+#[cfg(not(windows))]
+fn process_commit_mb_windows() -> u64 {
+    0
+}
+
 pub(super) fn node_role(mode: NodeMode, kind: EngineKind, has_knowledge: bool) -> NodeRole {
     match (mode.role(), kind, has_knowledge) {
         (_, EngineKind::TextOnly, true) => NodeRole::KnowledgeContributor,
@@ -54,7 +92,7 @@ pub(super) fn sample_memory_metrics(
         if let Some(proc_info) = sys.process(p) {
             (
                 proc_info.memory() / (1024 * 1024),
-                proc_info.virtual_memory() / (1024 * 1024),
+                process_commit_mb_windows(),
             )
         } else {
             (0, 0)
@@ -819,22 +857,8 @@ impl Orchestrator {
             return Ok(None);
         }
 
-        let gpu_resident = self.pledge.vram_mb > 0;
-        let capacity_mult = self.config.kv_quant.capacity_multiplier(gpu_resident);
-        let effective_ram_mb = if self.pledge.ram_mb > 0 {
-            ((self.pledge.ram_mb as f32) * capacity_mult)
-                .round()
-                .min(u32::MAX as f32) as u32
-        } else {
-            0
-        };
-        let effective_vram_mb = if gpu_resident && self.config.kv_quant == KvQuantMode::TurboQuant {
-            ((self.pledge.vram_mb as f32) * capacity_mult)
-                .round()
-                .min(u32::MAX as f32) as u32
-        } else {
-            self.pledge.vram_mb
-        };
+        let (effective_ram_mb, effective_vram_mb) =
+            effective_auto_layer_budgets(&self.pledge, self.config.kv_quant);
 
         let bootstrap = self.net.bootstrap_peers();
         if bootstrap.is_empty() && self.config.dns_seed.is_empty() {
@@ -870,13 +894,15 @@ impl Orchestrator {
         }
 
         // Coordinator-owned global assignment gate (never silently grab [0, 8) locally).
-        let hw = super::builders::build_worker_hardware_telemetry_with_topology(
+        let mut hw = super::builders::build_worker_hardware_telemetry_with_topology(
             &self.profile,
             &self.pledge,
             &self.config,
             self.resolved_gpu_target.as_ref(),
             self.startup_calibration.as_ref(),
         );
+        hw.ram_usable_mb = effective_ram_mb;
+        hw.vram_usable_mb = effective_vram_mb;
         let wait_timeout = Duration::from_secs(self.config.plan_wait_timeout_secs.max(1));
         let deadline = Instant::now() + wait_timeout;
         let mut last_reason = String::from("no coordinator answered");
@@ -1053,18 +1079,8 @@ impl Orchestrator {
     /// `complete_live_split_join` can migrate KV state and shrink the donor. `None`
     /// when no peer can donate (the caller then falls back to standing by).
     async fn try_live_slice_split(&mut self) -> Option<ClaimedLayers> {
-        let gpu_resident = self.pledge.vram_mb > 0;
-        let capacity_mult = self.config.kv_quant.capacity_multiplier(gpu_resident);
-        let effective_ram_mb = ((self.pledge.ram_mb as f32) * capacity_mult)
-            .round()
-            .min(u32::MAX as f32) as u32;
-        let effective_vram_mb = if gpu_resident && self.config.kv_quant == KvQuantMode::TurboQuant {
-            ((self.pledge.vram_mb as f32) * capacity_mult)
-                .round()
-                .min(u32::MAX as f32) as u32
-        } else {
-            self.pledge.vram_mb
-        };
+        let (effective_ram_mb, effective_vram_mb) =
+            effective_auto_layer_budgets(&self.pledge, self.config.kv_quant);
         for peer in self.net.bootstrap_peers() {
             match self
                 .net
@@ -1100,6 +1116,29 @@ impl Orchestrator {
         }
         None
     }
+}
+
+pub(super) fn effective_auto_layer_budgets(
+    pledge: &super::ResourcePledge,
+    kv_quant: KvQuantMode,
+) -> (u32, u32) {
+    let gpu_resident = pledge.vram_mb > 0;
+    let capacity_mult = kv_quant.capacity_multiplier(gpu_resident);
+    let effective_ram_mb = if pledge.ram_mb > 0 {
+        ((pledge.ram_mb as f32) * capacity_mult)
+            .round()
+            .min(u32::MAX as f32) as u32
+    } else {
+        0
+    };
+    let effective_vram_mb = if gpu_resident && kv_quant == KvQuantMode::TurboQuant {
+        ((pledge.vram_mb as f32) * capacity_mult)
+            .round()
+            .min(u32::MAX as f32) as u32
+    } else {
+        pledge.vram_mb
+    };
+    (effective_ram_mb, effective_vram_mb)
 }
 
 /// Compute the join fingerprint (`model_hash`) for coordinator drift checks.

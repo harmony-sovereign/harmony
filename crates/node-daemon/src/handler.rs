@@ -25,7 +25,7 @@ use protocol::{
     TensorPayload, VerifyBatchRequest, VerifyBatchResponse, WireDType, WireQuantMode,
     DEFAULT_WIRE_QUANT,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -77,6 +77,35 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
+struct ForwardCancelGuard {
+    session_id: SessionId,
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl ForwardCancelGuard {
+    fn new(session_id: SessionId, flag: Arc<AtomicBool>) -> Self {
+        Self {
+            session_id,
+            flag,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ForwardCancelGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::Release);
+            debug!(session = ?self.session_id, "forward dropped before completion; marked session as cancelled");
+        }
+    }
+}
+
 pub(crate) struct State {
     pub(crate) engine: SharedEngine,
     pub(crate) kv: KvCacheManager,
@@ -123,6 +152,8 @@ pub struct NodeHandler {
     /// Donor-side record of a live slice split awaiting the joining peer's
     /// registration (`rebalance_handler::handle_split_slice_request`).
     split_handoff: Arc<std::sync::Mutex<SplitHandoffBook>>,
+    /// Session-scoped cancellation flags set by timeout drop guards and cancel RPCs.
+    cancel_flags: Arc<std::sync::Mutex<HashMap<SessionId, Arc<AtomicBool>>>>,
 }
 
 fn normalize_rag_peer_id(raw: &str) -> Option<String> {
@@ -203,7 +234,37 @@ impl NodeHandler {
             rag_allowed_peers: HashSet::new(),
             max_context_len: AtomicU32::new(protocol::MAX_WIRE_SEQ_LEN),
             split_handoff: Arc::new(std::sync::Mutex::new(SplitHandoffBook::default())),
+            cancel_flags: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
+    }
+
+    fn session_cancel_flag(&self, session: SessionId) -> Arc<AtomicBool> {
+        let mut flags = self
+            .cancel_flags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            flags
+                .entry(session)
+                .or_insert_with(|| Arc::new(AtomicBool::new(false))),
+        )
+    }
+
+    fn clear_session_cancel_flag(&self, session: SessionId) {
+        let mut flags = self
+            .cancel_flags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        flags.remove(&session);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_cancelled(&self, session: SessionId) -> bool {
+        self.cancel_flags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&session)
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
     /// Configure the maximum context length (`sequence_offset + seq_len`, capped at `32_768`)
@@ -657,6 +718,8 @@ impl NodeHandler {
             .first()
             .map_or(from.as_str(), |hop| hop.peer_id.as_str());
         let target_wire_dtype = self.resolve_hop_wire_dtype(target_peer_for_wire, wire_dtype);
+        let cancel_flag = self.session_cancel_flag(session_id);
+        cancel_flag.store(false, Ordering::Release);
 
         if let Some(id) = draft_id {
             if let Some(cached) = self
@@ -825,17 +888,29 @@ impl NodeHandler {
                 .then_some(target_wire_dtype),
             logits_mode,
         };
+        let mut cancel_guard = ForwardCancelGuard::new(session_id, Arc::clone(&cancel_flag));
         let output = {
             let mut engine = state.engine.lock().await;
             engine
                 .forward_activations_with_options(input, session_id, exec_options)
                 .await
         };
+        cancel_guard.disarm();
         let compute_micros = started.elapsed().as_micros() as u64;
         let output = match output {
             Ok(o) => o,
-            Err(e) => return protocol_error(e),
+            Err(e) => {
+                self.clear_session_cancel_flag(session_id);
+                return protocol_error(e);
+            }
         };
+        if cancel_flag.load(Ordering::Acquire) {
+            self.clear_session_cancel_flag(session_id);
+            return Message::error(
+                RpcErrorCode::Internal,
+                "forward cancelled while awaiting backend execution",
+            );
+        }
         if tracks_kv {
             if let Err(e) = state.kv.append(session_id, seq_len) {
                 return Message::error(RpcErrorCode::Internal, e.to_string());
@@ -989,6 +1064,7 @@ impl NodeHandler {
                     .await
                     .insert(session_id, id, sequence_offset.0, reply.clone());
             }
+            self.clear_session_cancel_flag(session_id);
             return reply;
         }
 
@@ -1079,6 +1155,7 @@ impl NodeHandler {
                     .await
                     .insert(session_id, id, sequence_offset.0, reply.clone());
             }
+            self.clear_session_cancel_flag(session_id);
             return reply;
         }
         self.stats.chained_forwards.fetch_add(1, Ordering::Relaxed);
@@ -1164,6 +1241,7 @@ impl NodeHandler {
                 let _ = state.kv.evict_before(session_id, sequence_offset.0);
             }
         }
+        self.clear_session_cancel_flag(session_id);
         reply
     }
 
@@ -1555,10 +1633,19 @@ impl NodeHandler {
         let _ = state.kv.remove_session(session);
         drop(state);
         self.dedup.lock().await.clear_session(session);
+        self.clear_session_cancel_flag(session);
     }
 
     async fn cancel_session(&self, req: CancelSessionRequest) -> Message {
-        self.end_session(req.session_id).await;
+        self.session_cancel_flag(req.session_id)
+            .store(true, Ordering::Release);
+        if let Ok(mut state) = self.state.try_lock() {
+            if let Ok(mut engine) = state.engine.try_lock() {
+                let _ = engine.evict_kv_cache(req.session_id, 0).await;
+            }
+            let _ = state.kv.remove_session(req.session_id);
+        }
+        self.dedup.lock().await.clear_session(req.session_id);
         self.stats.evicts.fetch_add(1, Ordering::Relaxed);
         debug!(session = ?req.session_id, "cancelled session and reclaimed KV cache");
         Message::Ack(protocol::Ack)

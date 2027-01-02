@@ -132,6 +132,46 @@ fn test_auto_layers_does_not_extend_tail_when_memory_budget_exceeded() {
 }
 
 #[test]
+fn effective_auto_layer_budgets_apply_turboquant_capacity_multiplier() {
+    let pledge = crate::profiler::ResourcePledge {
+        ram_mb: 64,
+        vram_mb: 0,
+    };
+    let (fp16_ram_mb, _) = effective_auto_layer_budgets(&pledge, protocol::KvQuantMode::Fp16);
+    let (tq_ram_mb, _) = effective_auto_layer_budgets(&pledge, protocol::KvQuantMode::TurboQuant);
+
+    let reg = PeerRegistry::new(LayerPlan {
+        total_layers: 16,
+        layer_mem_mb: 32,
+        max_slice_layers: 16,
+        vocab_fingerprint: 0,
+    });
+
+    let fp16 = reg.claim_layers_with_rebalance(
+        "fp16-worker",
+        fp16_ram_mb,
+        ExecutionMode::TensorSlice,
+        true,
+    );
+    assert_eq!(
+        fp16.range.expect("fp16 range").layer_count(),
+        2,
+        "64 MB / 32 MB = 2 layers in FP16"
+    );
+
+    let tq = reg.claim_layers_with_rebalance(
+        "turbo-worker",
+        tq_ram_mb,
+        ExecutionMode::TensorSlice,
+        true,
+    );
+    assert!(
+        tq.range.expect("turbo range").layer_count() >= 8,
+        "TurboQuant should claim >= 8 layers with same 64 MB budget"
+    );
+}
+
+#[test]
 fn reconnect_backoff_doubles_caps_and_distinguishes_auth_rejections() {
     let mut backoff = ReconnectBackoff::new();
     assert_eq!(

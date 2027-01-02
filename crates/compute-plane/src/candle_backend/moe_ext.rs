@@ -33,6 +33,8 @@ impl MoeCandleExtension {
     pub fn try_new(
         config: &CandleConfig,
         profile: &ModelMemoryProfile,
+        start: u16,
+        end: u16,
         repack_mode: CpuRepackMode,
         storage_mode: GgufStorageMode,
         host_ram_cap_bytes: u64,
@@ -54,7 +56,7 @@ impl MoeCandleExtension {
         .max(1);
         let num_layers = config.n_layers.max(1);
         let activation_map = ExpertActivationMap::new(num_layers, num_experts, activation_decay)?;
-        let dense_pinned_bytes = profile.hot_trunk_slice_bytes(0, num_layers);
+        let dense_pinned_bytes = profile.hot_trunk_slice_bytes(start, end);
         let telemetry = MoeStepTelemetry {
             moe_is_active: true,
             moe_dense_pinned_bytes: dense_pinned_bytes,

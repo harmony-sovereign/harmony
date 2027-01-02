@@ -911,6 +911,8 @@ fn try_repack_qtensor_diagnostics_and_unsupported_dtype_fallback() {
     let mut ext = MoeCandleExtension::try_new(
         &cfg,
         &profile,
+        0,
+        cfg.n_layers,
         CpuRepackMode::Force,
         GgufStorageMode::PureSafeReader,
         64 * 1024 * 1024,

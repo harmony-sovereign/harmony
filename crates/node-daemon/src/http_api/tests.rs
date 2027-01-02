@@ -3048,3 +3048,69 @@ fn chat_completion_finished_reconciles_prefill_decode_recovery_and_queue_wait_ms
     assert_eq!(v["decode_latency_ms"].as_f64(), Some(100.0));
     assert_eq!(v["decode_tokens_per_second"].as_f64(), Some(40.0));
 }
+
+#[test]
+fn cache_hit_telemetry_zeroes_execution_and_recovery_fields() {
+    let completion = super::cache::CachedCompletion {
+        text: "ok".to_string(),
+        prompt_tokens: 8,
+        tokens_generated: 2,
+        ttft_ms: 20.0,
+        total_latency_ms: 40.0,
+        compute_latency_ms: 30.0,
+        network_latency_ms: 5.0,
+        tokens_per_second: 50.0,
+        acceptance_rate: 1.0,
+        stage_hops: 1,
+        cross_host_hops: 0,
+        wire_quant: "fp16",
+        wire_bytes: 256,
+        stages: Vec::new(),
+        kv_quant_mode: "none",
+        kv_compression_ratio: 1.0,
+        early_exit_layer: None,
+        active_adapter: None,
+        rag_route_peers: Vec::new(),
+        tool_calls: None,
+        proposed_draft_tokens: 0,
+        accepted_draft_tokens: 0,
+        draft_steps: 0,
+        draft_bypassed_steps: 0,
+        hop_amortization_ratio: 1.0,
+        moe_telemetry: compute_plane::MoeStepTelemetry::default(),
+        queue_wait_ms: 3.0,
+        recovery_ms: 7.0,
+        recovery_reason: Some("worker_overload_timeout".to_string()),
+        replayed_tokens: 4,
+        relay_fallback_used: true,
+        prefill_latency_ms: 10.0,
+        decode_latency_ms: 10.0,
+        decode_tokens_per_second: 20.0,
+    };
+    let v = super::cache::telemetry_json(
+        &completion,
+        CacheHitKind::Exact,
+        super::scheduler::QueueTier::Consumer,
+    );
+    for key in [
+        "ttft_ms",
+        "total_latency_ms",
+        "compute_latency_ms",
+        "network_latency_ms",
+        "tokens_per_second",
+        "queue_wait_ms",
+        "recovery_ms",
+        "prefill_latency_ms",
+        "decode_latency_ms",
+        "decode_tokens_per_second",
+    ] {
+        assert_eq!(
+            v[key].as_f64(),
+            Some(0.0),
+            "{key} must be zero on cache hit"
+        );
+    }
+    assert!(v["recovery_reason"].is_null());
+    assert_eq!(v["replayed_tokens"].as_u64(), Some(0));
+    assert_eq!(v["relay_fallback_used"].as_bool(), Some(false));
+}
