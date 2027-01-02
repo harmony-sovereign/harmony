@@ -1528,6 +1528,138 @@ fn forward_request_bin_and_verify_batch_request_bin_reject_trailing_bytes() {
 }
 
 #[test]
+fn binary_activation_frames_reject_truncated_and_trailing_garbage() {
+    let raw_f16 = TensorPayload::from_f16(vec![1, 1, 2], &[1.0, -1.0]);
+
+    let check = |msg: Message, tag: MessageType| {
+        let chunks = encode_frame_chunks(&msg).unwrap();
+        assert_eq!(
+            chunks.len(),
+            2,
+            "{tag:?}: expected control + payload chunks"
+        );
+        let head = &chunks[0][LEN_PREFIX_BYTES..];
+        assert_eq!(head[1], tag as u8);
+        let ctrl_len = u32::from_le_bytes(head[2..6].try_into().unwrap()) as usize;
+        let ctrl = &head[6..6 + ctrl_len];
+        let hdr_bytes = &head[6 + ctrl_len..];
+        let data = &chunks[1];
+        let body = |ctrl: &[u8], hdr_bytes: &[u8], data: &[u8]| -> bytes::Bytes {
+            let mut out = bytes::BytesMut::new();
+            out.put_u8(WIRE_VERSION);
+            out.put_u8(tag as u8);
+            out.put_u32_le(ctrl.len() as u32);
+            out.extend_from_slice(ctrl);
+            out.extend_from_slice(hdr_bytes);
+            out.extend_from_slice(data);
+            out.freeze()
+        };
+
+        // Sanity: the untouched frame decodes.
+        assert_eq!(
+            decode_frame_body_bytes(body(ctrl, hdr_bytes, data)).unwrap(),
+            msg
+        );
+
+        // Truncated control block: exact-consumption decode fails closed.
+        assert!(
+            matches!(
+                decode_frame_body_bytes(body(&ctrl[..ctrl.len() - 1], hdr_bytes, data)),
+                Err(ProtocolError::Serialization(_))
+            ),
+            "{tag:?}: truncated control block must fail closed"
+        );
+
+        // One trailing garbage byte inside the control block: same.
+        let mut ctrl_plus = ctrl.to_vec();
+        ctrl_plus.push(0xAA);
+        assert!(
+            matches!(
+                decode_frame_body_bytes(body(&ctrl_plus, hdr_bytes, data)),
+                Err(ProtocolError::Serialization(_))
+            ),
+            "{tag:?}: trailing byte in control block must fail closed"
+        );
+
+        // Trailing garbage after the tensor payload: exact frame-length check.
+        let mut data_plus = data.to_vec();
+        data_plus.push(0x00);
+        assert!(
+            matches!(
+                decode_frame_body_bytes(body(ctrl, hdr_bytes, &data_plus)),
+                Err(ProtocolError::Frame(_))
+            ),
+            "{tag:?}: trailing byte after payload must fail closed"
+        );
+
+        // Truncated tensor payload: same.
+        assert!(
+            matches!(
+                decode_frame_body_bytes(body(ctrl, hdr_bytes, &data[..data.len() - 1])),
+                Err(ProtocolError::Frame(_))
+            ),
+            "{tag:?}: truncated payload must fail closed"
+        );
+    };
+
+    check(
+        Message::ForwardRequest(ForwardRequest {
+            session_id: SessionId(31),
+            sequence_offset: SequenceOffset(2),
+            layer_range: LayerRange { start: 0, end: 8 },
+            activations: raw_f16.clone(),
+            remaining_hops: Vec::new(),
+            verify_draft_tokens: None,
+            discard_output: false,
+            repetition_penalty: 1.0,
+            penalty_tokens: Vec::new(),
+            draft_id: None,
+            draft_probs: Vec::new(),
+            adapter_id: None,
+            early_exit_threshold: 1.0,
+            grammar: None,
+            prompt_token_len: 2,
+            wire_dtype: Some(WireDType::F16),
+            terminal_sample: None,
+        }),
+        MessageType::ForwardRequestBin,
+    );
+    check(
+        Message::ForwardResponse(ForwardResponse {
+            session_id: SessionId(31),
+            sequence_offset: SequenceOffset(2),
+            layer_range: LayerRange { start: 8, end: 16 },
+            activations: raw_f16.clone(),
+            compute_micros: 100,
+            verification: None,
+            early_exit: None,
+            stage_kv_stored_bytes: 0,
+            stage_kv_fp16_bytes: 0,
+            stage_telemetry: Vec::new(),
+            moe_telemetry: None,
+            terminal_logprobs: Vec::new(),
+        }),
+        MessageType::ForwardResponseBin,
+    );
+    check(
+        Message::VerifyBatchRequest(VerifyBatchRequest {
+            batch: SpeculativeBatch {
+                tokens: vec![1, 2],
+                session_id: SessionId(31),
+                sequence_offset: 2,
+            },
+            activations: raw_f16,
+            repetition_penalty: 1.0,
+            penalty_tokens: Vec::new(),
+            adapter_id: None,
+            grammar: None,
+            prompt_token_len: 2,
+        }),
+        MessageType::VerifyBatchRequestBin,
+    );
+}
+
+#[test]
 fn verify_batch_request_bin_rejects_empty_oversized_and_overflow_offsets() {
     let raw_f16 = TensorPayload::from_f16(vec![1, 2, 4], &[1.0_f32; 8]).with_sequence_offset(3);
 
@@ -1810,6 +1942,26 @@ fn truncated_v6_peer_register_and_heartbeat_fail_closed() {
         assert_eq!(r.wire_quant, Some(crate::WireQuantMode::Int8));
     }
 
+    // Trailing garbage / one-byte truncation on the complete payload must fail closed
+    // (bincode `reject_trailing_bytes` requires exact slice consumption).
+    let reg_body = encode_frame(&full_reg).unwrap()[LEN_PREFIX_BYTES..].to_vec();
+    let mut reg_padded = reg_body.clone();
+    reg_padded.push(0x00);
+    assert!(
+        matches!(
+            decode_frame_body(&reg_padded),
+            Err(ProtocolError::Serialization(_))
+        ),
+        "a v6 PeerRegister with a trailing garbage byte must fail closed"
+    );
+    assert!(
+        matches!(
+            decode_frame_body(&reg_body[..reg_body.len() - 1]),
+            Err(ProtocolError::Serialization(_))
+        ),
+        "a one-byte-truncated v6 PeerRegister must fail closed"
+    );
+
     let full_hb = Message::PeerHeartbeat(PeerHeartbeat {
         capability: capability(),
         load: LoadMetrics {
@@ -1831,6 +1983,24 @@ fn truncated_v6_peer_register_and_heartbeat_fail_closed() {
         assert!(hb.hardware.is_some());
         assert_eq!(hb.link_rtt_ms, Some(2.0));
     }
+
+    let hb_body = encode_frame(&full_hb).unwrap()[LEN_PREFIX_BYTES..].to_vec();
+    let mut hb_padded = hb_body.clone();
+    hb_padded.push(0x00);
+    assert!(
+        matches!(
+            decode_frame_body(&hb_padded),
+            Err(ProtocolError::Serialization(_))
+        ),
+        "a v6 PeerHeartbeat with a trailing garbage byte must fail closed"
+    );
+    assert!(
+        matches!(
+            decode_frame_body(&hb_body[..hb_body.len() - 1]),
+            Err(ProtocolError::Serialization(_))
+        ),
+        "a one-byte-truncated v6 PeerHeartbeat must fail closed"
+    );
 }
 
 #[test]
