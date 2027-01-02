@@ -323,11 +323,14 @@ export function renderTelemetryStrip(
   statusCache: Pick<SwarmStatus, "kv_quant_mode" | "kv_compression_ratio">,
 ): void {
   if (!tele) return;
-  const pills: string[] = [];
-  if (typeof tele.rag_chunks_label === "string") pills.push(tele.rag_chunks_label);
-  if (typeof tele.ttft_ms === "number") pills.push(`TTFT ${tele.ttft_ms.toFixed(1)} ms`);
-  if (typeof tele.tokens_per_second === "number") pills.push(`${tele.tokens_per_second.toFixed(1)} tok/s`);
-  if (typeof tele.acceptance_rate === "number") pills.push(`Accept ${(tele.acceptance_rate * 100).toFixed(0)}%`);
+  const parts: string[] = [];
+  if (typeof tele.rag_chunks_label === "string") parts.push(tele.rag_chunks_label);
+  if (typeof tele.ttft_ms === "number") parts.push(`TTFT ${tele.ttft_ms.toFixed(0)} ms`);
+  if (typeof tele.tokens_per_second === "number") parts.push(`${tele.tokens_per_second.toFixed(1)} tok/s`);
+  if (typeof tele.stage_hops === "number") {
+    parts.push(`${tele.stage_hops} ${tele.stage_hops === 1 ? "hop" : "hops"}`);
+  }
+
   const kvMode = tele.kv_quant_mode || statusCache.kv_quant_mode || "auto";
   const kvRatio =
     typeof tele.kv_compression_ratio === "number"
@@ -337,17 +340,59 @@ export function renderTelemetryStrip(
     kvMode === "fp16"
       ? "FP16"
       : `TurboQuant 3.5-bit${kvRatio > 1.05 ? ` (${kvRatio.toFixed(2)}x)` : ""}`;
-  pills.push(`KV: ${kvLabel}`);
-  if (typeof tele.stage_hops === "number") pills.push(`Hops: ${tele.stage_hops}`);
+  parts.push(kvLabel);
+
   const cacheHit = tele.cacheHit ?? tele.cache_hit;
-  if (typeof cacheHit === "string") pills.push(`Cache: ${cacheHit}`);
+  if (typeof cacheHit === "string") {
+    parts.push(cacheHit === "none" ? "Cache miss" : `Cache ${cacheHit}`);
+  }
+
+  const breakdownRows: Array<[string, string]> = [];
+  if (typeof tele.ttft_ms === "number") {
+    breakdownRows.push(["TTFT (time to first token)", `${tele.ttft_ms.toFixed(1)} ms`]);
+  }
+  if (typeof tele.tokens_per_second === "number") {
+    breakdownRows.push(["Generation speed", `${tele.tokens_per_second.toFixed(1)} tok/s`]);
+  }
+  if (typeof tele.acceptance_rate === "number") {
+    breakdownRows.push(["Accept % (speculative drafts)", `${(tele.acceptance_rate * 100).toFixed(0)}%`]);
+  }
+  if (typeof tele.stage_hops === "number") {
+    breakdownRows.push(["Hops (pipeline stages)", String(tele.stage_hops)]);
+  }
+  breakdownRows.push(["KV (cache precision)", kvLabel]);
   const earlyExitLayer = tele.earlyExitLayer ?? tele.early_exit_layer;
-  if (typeof earlyExitLayer === "number") pills.push(`EarlyExit: L${earlyExitLayer}`);
+  if (typeof earlyExitLayer === "number") {
+    breakdownRows.push(["Early exit layer", `Layer ${earlyExitLayer}`]);
+  }
   const activeAdapter = tele.activeAdapter ?? tele.active_adapter;
-  if (typeof activeAdapter === "string" && activeAdapter) pills.push(`LoRA: ${activeAdapter}`);
+  if (typeof activeAdapter === "string" && activeAdapter) {
+    breakdownRows.push(["LoRA adapter", activeAdapter]);
+  }
   const ragRoutePeers = tele.ragRoutePeers ?? tele.rag_route_peers;
-  if (Array.isArray(ragRoutePeers) && ragRoutePeers.length > 0) pills.push(`RAGRoute: ${ragRoutePeers.length}`);
+  if (Array.isArray(ragRoutePeers) && ragRoutePeers.length > 0) {
+    breakdownRows.push(["RAGRoute (peers queried)", String(ragRoutePeers.length)]);
+  }
   const queueTier = tele.queueTier ?? tele.queue_tier;
-  if (typeof queueTier === "string") pills.push(`Tier: ${queueTier}`);
-  stripEl.innerHTML = pills.map((p) => `<span class="tele-pill">${escapeHtml(p)}</span>`).join("");
+  if (typeof queueTier === "string") {
+    breakdownRows.push(["Tier (scheduling priority)", queueTier]);
+  }
+
+  const rowsHtml = breakdownRows
+    .map(
+      ([k, v]) =>
+        `<div class="telemetry-breakdown-row"><span class="telemetry-breakdown-label">${escapeHtml(k)}</span><span class="tabular-nums">${escapeHtml(v)}</span></div>`,
+    )
+    .join("");
+
+  stripEl.innerHTML = `
+    <button type="button" class="telemetry-summary-btn" aria-expanded="false" title="Click for metric breakdown">${escapeHtml(parts.join(" · "))}</button>
+    <div class="telemetry-breakdown" role="region" aria-label="Response telemetry breakdown">${rowsHtml}</div>
+  `;
+
+  const summaryBtn = stripEl.querySelector<HTMLButtonElement>(".telemetry-summary-btn");
+  summaryBtn?.addEventListener("click", () => {
+    const isOpen = stripEl.classList.toggle("open");
+    summaryBtn.setAttribute("aria-expanded", String(isOpen));
+  });
 }

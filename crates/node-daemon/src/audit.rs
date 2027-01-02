@@ -248,6 +248,7 @@ fn forward_msg(
         grammar: None,
         prompt_token_len: 0,
         wire_dtype: None,
+        terminal_sample: None,
     })
 }
 

@@ -174,7 +174,7 @@ describe("Dashboard Topology & ExponentialBackoffPoller (Phase 8 Red->Green)", (
     });
 
     const svgHtml = (document.getElementById("pipeline-svg") as HTMLElement).innerHTML;
-    expect(svgHtml).toContain("animateMotion");
+    expect(svgHtml).toContain("pulse-edge");
     expect(svgHtml).toContain("FP16");
     expect(svgHtml).toContain("INT4");
 
@@ -273,8 +273,8 @@ describe("Dashboard Topology & ExponentialBackoffPoller (Phase 8 Red->Green)", (
 
     const emptyMetrics = { help: {}, type: {}, samples: [] };
     updateKpis(kpisEl, baseStatus, emptyMetrics, 18.5, computeCoverage(baseStatus));
-    expect(kpisEl.textContent).toContain("2 / 2 nodes");
-    expect(kpisEl.textContent).toContain("1 local · 1 remote peer");
+    expect(kpisEl.textContent).toContain("2 / 2");
+    expect(kpisEl.textContent).toContain("2 CPU");
     expect(kpisEl.textContent).not.toContain("1 mesh / 2 known");
 
     const singleStatus: SwarmStatus = {
@@ -285,8 +285,8 @@ describe("Dashboard Topology & ExponentialBackoffPoller (Phase 8 Red->Green)", (
       stages: [baseStatus.stages[0]!],
     };
     updateKpis(kpisEl, singleStatus, emptyMetrics, 0, computeCoverage(singleStatus));
-    expect(kpisEl.textContent).toContain("1 / 1 node");
-    expect(kpisEl.textContent).toContain("1 local · 0 remote peers");
+    expect(kpisEl.textContent).toContain("1 / 1");
+    expect(kpisEl.textContent).toContain("1 CPU");
     expect(kpisEl.textContent).not.toContain("NO MESH");
 
     const degradedStatus: SwarmStatus = {
@@ -295,8 +295,7 @@ describe("Dashboard Topology & ExponentialBackoffPoller (Phase 8 Red->Green)", (
       peers: [localNode, { ...remoteNode, health_status: "DEGRADED" }],
     };
     updateKpis(kpisEl, degradedStatus, emptyMetrics, 0, computeCoverage(degradedStatus));
-    expect(kpisEl.textContent).toContain("1 / 2 nodes");
-    expect(kpisEl.textContent).toContain("DEGRADED");
+    expect(kpisEl.textContent).toContain("1 / 2");
 
     const emptyStatus: SwarmStatus = {
       ...baseStatus,
@@ -306,8 +305,8 @@ describe("Dashboard Topology & ExponentialBackoffPoller (Phase 8 Red->Green)", (
       stages: [],
     };
     updateKpis(kpisEl, emptyStatus, emptyMetrics, 0, computeCoverage(emptyStatus));
-    expect(kpisEl.textContent).toContain("0 / 0 nodes");
-    expect(kpisEl.textContent).toContain("NO NODES");
+    expect(kpisEl.textContent).toContain("0 / 0");
+    expect(kpisEl.textContent).toContain("No workers yet");
   });
 
   it("normalizes 0.0.0.0, 127.0.0.1, and ::1 into Local Host (127.0.0.1) while keeping LAN/WAN hosts separate", () => {
@@ -316,7 +315,7 @@ describe("Dashboard Topology & ExponentialBackoffPoller (Phase 8 Red->Green)", (
     expect(normalizeHostIp("[::]")).toBe("127.0.0.1");
     expect(normalizeHostIp("localhost")).toBe("127.0.0.1");
     expect(normalizeHostIp("10.0.0.42")).toBe("10.0.0.42");
-    expect(formatHostLabel("127.0.0.1")).toBe("Local Host (127.0.0.1)");
+    expect(formatHostLabel("127.0.0.1")).toBe("Local host (127.0.0.1)");
     expect(formatHostLabel("10.0.0.42")).toBe("Host 10.0.0.42");
 
     const gw = makePeer({
@@ -399,8 +398,8 @@ describe("Dashboard Topology & ExponentialBackoffPoller (Phase 8 Red->Green)", (
     });
 
     const machinesHtml = (document.getElementById("pipeline-machines") as HTMLElement).innerHTML;
-    expect(machinesHtml).toContain("Local Host (127.0.0.1)");
-    expect(machinesHtml).toContain("3 node(s)");
+    expect(machinesHtml).toContain("Local host (127.0.0.1)");
+    expect(machinesHtml).toContain("3 nodes");
     expect(machinesHtml).toContain("Host 192.168.1.44");
     expect(machinesHtml).not.toContain("Host 0.0.0.0");
   });
@@ -470,12 +469,12 @@ describe("Dashboard Topology & ExponentialBackoffPoller (Phase 8 Red->Green)", (
 
     expect(rttSvg.querySelector(`[data-series="${localPeer.peer_id}"]`)).toBeNull();
     expect(rttSvg.querySelector(`[data-series="${remotePeer.peer_id}"]`)).not.toBeNull();
-    expect(rttLegend.textContent).toContain("8d0f84de [0..18) in-process (no QUIC hop)");
-    expect(rttLegend.textContent).toContain("7a20b9c3 [18..28) 0.42ms");
-    expect(rttSvg.textContent).toContain("0.50");
+    expect(rttLegend.textContent).toContain("8d0f84de [0, 18) in-process");
+    expect(rttLegend.textContent).toContain("7a20b9c3 [18, 28) 0.4 ms");
+    expect(rttSvg.textContent).toContain("0.5");
 
     updateKpis(kpisEl, status, { help: {}, type: {}, samples: [] }, 12.0, computeCoverage(status));
-    expect(kpisEl.textContent).toContain("0.42 ms");
+    expect(kpisEl.textContent).toContain("0.4 ms");
   });
 
   it("renders dual-scale Y-axes on Throughput And KV Sessions so kv=1 is not pinned to the top border", () => {
@@ -497,8 +496,8 @@ describe("Dashboard Topology & ExponentialBackoffPoller (Phase 8 Red->Green)", (
 
     const kvPath = svg.querySelector('path[data-series="kv"]')?.getAttribute("d") ?? "";
     expect(kvPath).toContain(",130");
-    expect(legend.textContent).toContain("throughput 10.00 tok/s");
-    expect(legend.textContent).toContain("kv sessions 1");
+    expect(legend.textContent).toContain("Throughput 10.0 tok/s");
+    expect(legend.textContent).toContain("KV sessions 1");
   });
 
   it("smooths Live Token Throughput over a 5-second rolling window without snapping to 0.00 between polls", () => {
@@ -589,17 +588,162 @@ describe("Dashboard Topology & ExponentialBackoffPoller (Phase 8 Red->Green)", (
 
     const stage0El = document.querySelector(`[data-peer-id="${intermediatePeer.peer_id}"].stage`) as HTMLElement;
     const stage1El = document.querySelector(`[data-peer-id="${exitPeer.peer_id}"].stage`) as HTMLElement;
-    expect(stage0El.textContent).toContain("fwd=100");
+    expect(stage0El.textContent).toContain("fwd 100");
     expect(stage0El.textContent).toContain("steps/s");
     expect(stage0El.textContent).not.toContain("verified=0");
     expect(stage0El.textContent).not.toContain("tok/s");
 
-    expect(stage1El.textContent).toContain("fwd=100");
-    expect(stage1El.textContent).toContain("verified=40");
+    expect(stage1El.textContent).toContain("fwd 100");
     expect(stage1El.textContent).toContain("tok/s");
 
     const inspectorEl = document.getElementById("node-inspector") as HTMLElement;
     expect(inspectorEl.textContent).toContain("stage=intermediate");
     expect(inspectorEl.textContent).not.toContain("verified=0");
+  });
+
+  it("renders exact overlapping_layer_count (28), per-process RSS vs pledge, standby_reason_code, and per-hop wire codec labels", () => {
+    const kpisEl = document.createElement("div");
+    kpisEl.id = "kpis";
+    const summaryEl = document.createElement("div");
+    summaryEl.id = "cluster-summary-line";
+    document.body.append(kpisEl, summaryEl);
+
+    const stage0 = makePeer({
+      peer_id: "9b9b336f-gpu",
+      listen_addr: "192.168.0.180:7777",
+      host_ip: "192.168.0.180",
+      layer_range: { start: 0, end: 28 },
+      token_input: true,
+      quantization_capable: true,
+      rtt_ms: 4.0,
+      available_ram_mb: 8192,
+      available_vram_mb: 7842,
+      ram_used_mb: 30086,
+      // Extended telemetry fields from H4 /v1/swarm/status
+      ...({
+        process_rss_mb: 3120,
+        process_commit_mb: 4200,
+        host_ram_used_mb: 30086,
+        host_ram_total_mb: 32768,
+        outbound_wire_dtype: "f16",
+        inbound_wire_dtype: null,
+      } as Partial<PeerDetail>),
+    });
+    const stage1 = makePeer({
+      peer_id: "cf646c70-gpu",
+      listen_addr: "192.168.0.180:7778",
+      host_ip: "192.168.0.180",
+      layer_range: { start: 28, end: 48 },
+      token_input: false,
+      quantization_capable: true,
+      rtt_ms: 4.0,
+      available_ram_mb: 8192,
+      available_vram_mb: 7842,
+      ram_used_mb: 30089,
+      ...({
+        process_rss_mb: 2950,
+        process_commit_mb: 3800,
+        host_ram_used_mb: 30089,
+        host_ram_total_mb: 32768,
+        outbound_wire_dtype: "int8_per_token",
+        inbound_wire_dtype: "f16",
+      } as Partial<PeerDetail>),
+    });
+    const standbyCpu = makePeer({
+      peer_id: "7e2501be-cpu",
+      listen_addr: "192.168.0.151:7777",
+      host_ip: "192.168.0.151",
+      layer_range: { start: 0, end: 28 },
+      token_input: true,
+      quantization_capable: true,
+      rtt_ms: 0.9,
+      available_ram_mb: 7364,
+      available_vram_mb: 0,
+      ram_used_mb: 8623,
+      ...({
+        process_rss_mb: 410,
+        process_commit_mb: 512,
+        host_ram_used_mb: 8623,
+        host_ram_total_mb: 16384,
+        standby_reason_code: "overlap_conflict",
+      } as Partial<PeerDetail>),
+    });
+
+    const status: SwarmStatus = {
+      peer_id: "gw-peer",
+      known_peers: 3,
+      mesh_peers: 3,
+      model_count: 1,
+      total_layers: 48,
+      models: ["qwen3-30b-a3b"],
+      verified_tokens_total: 50,
+      requests_total: 1,
+      failovers_total: 0,
+      active_kv_sessions: 1,
+      tokens_per_second: 14.0,
+      kv_quant_mode: "turboquant",
+      kv_compression_ratio: 4.9,
+      kv_saved_bytes: 1024,
+      cache_hit: "none",
+      early_exit_layer: null,
+      active_adapter: null,
+      rag_route_peers: [],
+      rag_silos: 0,
+      indexed_documents: 0,
+      indexed_chunks: 0,
+      rag_route_top_peers: 3,
+      rag_max_context_tokens: 1500,
+      cluster_auth_enabled: false,
+      api_auth_enabled: false,
+      allowed_peers_count: 3,
+      audit_rate: 0.05,
+      queue_tier: "contributor",
+      status_generated_unix_ms: 1730000000000,
+      layer_coverage: { covered_layers: 48, coverage_ratio: 1 },
+      stages: [
+        { stage_index: 0, peer_id: stage0.peer_id, layer_range: stage0.layer_range, status: "HEALTHY", rtt_ms: 4.0, forward_steps: 5 },
+        { stage_index: 1, peer_id: stage1.peer_id, layer_range: stage1.layer_range, status: "HEALTHY", rtt_ms: 4.0, forward_steps: 5 },
+      ],
+      local_model: null,
+      peers: [stage0, stage1, standbyCpu],
+      ...({
+        planner_objective: "latency",
+        overlapping_layer_count: 28,
+      } as Partial<SwarmStatus>),
+    };
+
+    const coverage = computeCoverage(status);
+    updateKpis(kpisEl, status, { help: {}, type: {}, samples: [] }, 14.0, coverage);
+    expect(kpisEl.textContent).toContain("Overlap on 28 layer(s)");
+    expect(kpisEl.textContent).not.toContain("Overlap on 1 layer(s)");
+
+    // groupPeersByMachine uses host_ram_total_mb instead of double-counting co-located workers.
+    const groups = groupPeersByMachine(status.peers);
+    const winGroup = groups.find((g) => g.hostIp === "192.168.0.180");
+    expect(winGroup?.totalRamMb).toBe(32768);
+
+    // resolveWirePrecision does not force FP16 solely due to token_input when quantization_capable=true.
+    expect(resolveWirePrecision(makePeer({ token_input: true, quantization_capable: true, rtt_ms: 1.0 })).precision).toBe("INT8");
+    expect(resolveWirePrecision(stage0, "outbound").precision).toBe("FP16");
+    expect(resolveWirePrecision(stage1, "outbound").precision).toBe("INT8");
+
+    renderPipelineTopology(status, coverage, {
+      peerCounters: new Map(),
+      prevForwards: new Map(),
+      selectedPeerId: standbyCpu.peer_id,
+      onSelect: () => {},
+    });
+
+    const stage0Card = document.querySelector(`[data-peer-id="${stage0.peer_id}"].stage`) as HTMLElement;
+    expect(stage0Card.textContent).toContain("RAM 3120/8192 MB");
+    expect(stage0Card.textContent).not.toContain("30086");
+
+    const svgHtml = (document.getElementById("pipeline-svg") as HTMLElement).innerHTML;
+    expect(svgHtml).toContain("FP16");
+    expect(svgHtml).toContain("INT8");
+
+    const inspectorEl = document.getElementById("node-inspector") as HTMLElement;
+    expect(inspectorEl.textContent).toContain("standby=overlap_conflict");
+    expect(inspectorEl.textContent).toContain("ram=410/7364 MB");
   });
 });

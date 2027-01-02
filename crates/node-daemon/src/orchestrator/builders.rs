@@ -33,6 +33,333 @@ pub(super) struct BuiltEngine {
     pub(super) prefer_lan_fp16: bool,
     /// Model's `max_position_embeddings` capped at [`protocol::MAX_WIRE_SEQ_LEN`], if known.
     pub(super) max_context_len: Option<u32>,
+    /// Exact per-layer / MoE / embedding memory specification for the cluster planner, if known.
+    pub(super) cluster_model_spec: Option<protocol::ClusterModelSpec>,
+}
+
+/// RAII handle that releases a [`crate::resource_ledger::ResourceLease`] on drop
+/// or explicit [`OwnedResourceLease::release`].
+pub(crate) struct OwnedResourceLease {
+    ledger: Arc<crate::resource_ledger::ResourceLedger>,
+    lease_id: u64,
+    released: std::sync::atomic::AtomicBool,
+}
+
+impl OwnedResourceLease {
+    /// Idempotently release the underlying ledger lease.
+    pub(crate) fn release(&self) {
+        if !self
+            .released
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            if let Err(err) = self.ledger.release_lease(self.lease_id) {
+                warn!(
+                    lease_id = self.lease_id,
+                    error = %err,
+                    "failed to release host resource ledger lease"
+                );
+            }
+        }
+    }
+}
+
+impl Drop for OwnedResourceLease {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Resolved CUDA GPU selection pairing canonical PCI identity with process-visible CUDA ordinal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ResolvedGpuTarget {
+    pub(super) pci_ordinal: usize,
+    pub(super) visible_cuda_ordinal: usize,
+    pub(super) uuid: String,
+    pub(super) pci_bus_id: String,
+    pub(super) name: String,
+    pub(super) sm_arch: u32,
+    pub(super) free_vram_mb: u32,
+    pub(super) total_vram_mb: u32,
+}
+
+/// Resolve the target discrete GPU using [`crate::gpu_topology::normalize_topology`] when raw
+/// physical GPUs are available, falling back to `profile.gpus` for synthetic profiles.
+pub(super) fn resolve_gpu_target_from_topology(
+    profile: &HardwareProfile,
+    raw_gpus: &[crate::gpu_topology::RawGpuDevice],
+    config: &Config,
+    cuda_env: &crate::gpu_topology::CudaEnvConfig,
+) -> Option<ResolvedGpuTarget> {
+    if !raw_gpus.is_empty() {
+        let normalized = match crate::gpu_topology::normalize_topology(
+            raw_gpus,
+            cuda_env.cuda_visible_devices.as_deref(),
+            cuda_env.cuda_device_order.as_deref(),
+        ) {
+            Ok(n) => n,
+            Err(err) => {
+                warn!(error = %err, "failed to normalize GPU topology");
+                return None;
+            }
+        };
+
+        if let Some(indices) = config.gpu_index.as_deref().filter(|i| !i.is_empty()) {
+            for &req_pci in indices {
+                match crate::gpu_topology::resolve_gpu_target(
+                    &normalized,
+                    req_pci,
+                    cuda_env.cuda_visible_devices.as_deref(),
+                ) {
+                    Ok(dev) => {
+                        if let Some(vis) = dev.visible_cuda_ordinal {
+                            info!(
+                                pci_ordinal = dev.pci_ordinal,
+                                visible_cuda_ordinal = vis,
+                                pci_bus_id = %dev.pci_bus_id,
+                                gpu_uuid = %dev.uuid,
+                                gpu_name = %dev.name,
+                                "resolved requested CUDA GPU target"
+                            );
+                            return Some(ResolvedGpuTarget {
+                                pci_ordinal: dev.pci_ordinal,
+                                visible_cuda_ordinal: vis,
+                                uuid: dev.uuid.clone(),
+                                pci_bus_id: dev.pci_bus_id.clone(),
+                                name: dev.name.clone(),
+                                sm_arch: dev.sm_arch,
+                                free_vram_mb: dev.free_vram_mb,
+                                total_vram_mb: dev.total_vram_mb,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        warn!(error = %err, requested_pci_ordinal = req_pci, "requested GPU unavailable");
+                    }
+                }
+            }
+            return None;
+        }
+
+        let best = normalized
+            .iter()
+            .filter_map(|d| d.visible_cuda_ordinal.map(|vis| (d, vis)))
+            .max_by_key(|(d, _)| (d.free_vram_mb, std::cmp::Reverse(d.pci_ordinal)));
+
+        if let Some((dev, vis)) = best {
+            info!(
+                pci_ordinal = dev.pci_ordinal,
+                visible_cuda_ordinal = vis,
+                pci_bus_id = %dev.pci_bus_id,
+                gpu_uuid = %dev.uuid,
+                gpu_name = %dev.name,
+                "auto-selected CUDA GPU target"
+            );
+            return Some(ResolvedGpuTarget {
+                pci_ordinal: dev.pci_ordinal,
+                visible_cuda_ordinal: vis,
+                uuid: dev.uuid.clone(),
+                pci_bus_id: dev.pci_bus_id.clone(),
+                name: dev.name.clone(),
+                sm_arch: dev.sm_arch,
+                free_vram_mb: dev.free_vram_mb,
+                total_vram_mb: dev.total_vram_mb,
+            });
+        }
+        return None;
+    }
+
+    let (idx, gpu) = if let Some(indices) = config.gpu_index.as_deref().filter(|i| !i.is_empty()) {
+        indices.iter().find_map(|&idx| {
+            profile
+                .gpus
+                .get(idx)
+                .filter(|g| !g.unified_memory)
+                .map(|g| (idx, g))
+        })?
+    } else {
+        profile
+            .gpus
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| !g.unified_memory)
+            .max_by_key(|(idx, g)| (g.vram_free_mb, std::cmp::Reverse(*idx)))?
+    };
+
+    Some(ResolvedGpuTarget {
+        pci_ordinal: idx,
+        visible_cuda_ordinal: idx,
+        uuid: String::new(),
+        pci_bus_id: String::new(),
+        name: gpu.name.clone(),
+        sm_arch: 0,
+        free_vram_mb: gpu.vram_free_mb,
+        total_vram_mb: gpu.vram_total_mb,
+    })
+}
+
+fn select_discrete_gpu_vram(
+    profile: &HardwareProfile,
+    config: &Config,
+) -> Option<(usize, u32, u32)> {
+    let cuda_env = crate::gpu_topology::read_cuda_env();
+    resolve_gpu_target_from_topology(profile, &[], config, &cuda_env)
+        .map(|sel| (sel.pci_ordinal, sel.free_vram_mb, sel.total_vram_mb))
+}
+
+pub(super) fn estimate_model_file_mb(config: &Config) -> u64 {
+    let Some(path) = config
+        .candle_model
+        .as_deref()
+        .or(config.model_path.as_deref())
+    else {
+        return 0;
+    };
+    let Ok(meta) = std::fs::metadata(path) else {
+        return 0;
+    };
+    if meta.is_file() {
+        return meta.len() / (1024 * 1024);
+    }
+    if meta.is_dir() {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return 0;
+        };
+        let bytes: u64 = entries
+            .flatten()
+            .filter_map(|entry| {
+                let p = entry.path();
+                let ext = p.extension().and_then(|e| e.to_str())?;
+                if ext.eq_ignore_ascii_case("gguf") || ext.eq_ignore_ascii_case("safetensors") {
+                    entry
+                        .metadata()
+                        .ok()
+                        .filter(|m| m.is_file())
+                        .map(|m| m.len())
+                } else {
+                    None
+                }
+            })
+            .sum();
+        return bytes / (1024 * 1024);
+    }
+    0
+}
+
+/// Resolve unified RAM + VRAM pledge via [`crate::resource_ledger::ResourceLedger`].
+pub(super) fn detect_environment_with_ledger(
+    profile: &HardwareProfile,
+    config: &Config,
+    gpu_backend_compiled: bool,
+    mem_probe: &dyn crate::resource_ledger::HostMemoryProbe,
+    ledger: &Arc<crate::resource_ledger::ResourceLedger>,
+    model_file_mb: u64,
+) -> (ResourcePledge, Option<OwnedResourceLease>) {
+    let requested_vram_mb = config.vram_budget_mb.map(u64::from).or_else(|| {
+        config
+            .contribute_vram_gb
+            .map(|gb| (gb * 1024.0).round().max(0.0) as u64)
+    });
+    let reserve_mb = u64::from(
+        config
+            .vram_headroom_mb
+            .unwrap_or(compute_plane::offload::GPU_DISPLAY_RESERVE_MB),
+    );
+
+    let (vram_mb, gpu_id) = if gpu_backend_compiled {
+        if let Some((ord, free_mb, total_mb)) = select_discrete_gpu_vram(profile, config) {
+            match crate::resource_ledger::clamp_vram_budget(
+                requested_vram_mb,
+                u64::from(free_mb),
+                reserve_mb,
+            ) {
+                Ok(clamped) => {
+                    info!(
+                        requested_vram_mb = ?clamped.requested_mb,
+                        physical_total_mb = total_mb,
+                        physical_free_mb = clamped.physical_free_mb,
+                        reserve_mb = clamped.reserve_mb,
+                        clamped_vram_mb = clamped.clamped_mb,
+                        reason = ?clamped.reason,
+                        "resolved clamped GPU VRAM budget"
+                    );
+                    (
+                        u32::try_from(clamped.clamped_mb).unwrap_or(u32::MAX),
+                        Some(format!("gpu:{ord}")),
+                    )
+                }
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        physical_free_mb = free_mb,
+                        reserve_mb,
+                        "insufficient free VRAM; falling back to 0 MiB VRAM pledge"
+                    );
+                    (0, None)
+                }
+            }
+        } else {
+            if requested_vram_mb.is_some() {
+                warn!(
+                    "VRAM budget requested but no discrete GPU was detected; pledging 0 MiB VRAM"
+                );
+            }
+            (0, None)
+        }
+    } else {
+        if requested_vram_mb.is_some() {
+            warn!("VRAM budget requested without GPU backend compiled; pledging 0 MiB VRAM");
+        }
+        (0, None)
+    };
+
+    let ram_cfg = crate::resource_ledger::RamPledgeConfig {
+        no_mmap: config.no_mmap,
+        model_file_mb,
+        os_reserve_mb: 2048,
+        mmap_page_cache_reserve_mb_override: config.ram_page_cache_reserve_mb,
+        requested_ram_mb: config
+            .contribute_ram_gb
+            .map(|gb| (gb * 1024.0).round().max(0.0) as u64),
+    };
+
+    match ledger.acquire_pledged_ram_lease(mem_probe, ram_cfg, u64::from(vram_mb), gpu_id) {
+        Ok((lease, plan)) => {
+            info!(
+                lease_id = lease.lease_id,
+                pledged_ram_mb = plan.pledged_ram_mb,
+                host_pool_mb = plan.host_pledgeable_pool_mb,
+                active_sibling_ram_mb = plan.active_sibling_ram_mb,
+                os_reserve_mb = plan.os_reserve_mb,
+                mmap_page_cache_reserve_mb = plan.mmap_page_cache_reserve_mb,
+                no_mmap = config.no_mmap,
+                "acquired host resource ledger lease"
+            );
+            let pledge = ResourcePledge {
+                ram_mb: u32::try_from(plan.pledged_ram_mb).unwrap_or(u32::MAX),
+                vram_mb,
+            };
+            let handle = OwnedResourceLease {
+                ledger: Arc::clone(ledger),
+                lease_id: lease.lease_id,
+                released: std::sync::atomic::AtomicBool::new(false),
+            };
+            (pledge, Some(handle))
+        }
+        Err(err) => {
+            warn!(
+                error = %err,
+                "failed to acquire host resource ledger lease; falling back to local RAM estimate"
+            );
+            let fallback = profiler::resolve_pledge(profile, config.contribute_ram_gb, None);
+            (
+                ResourcePledge {
+                    ram_mb: fallback.pledge.ram_mb,
+                    vram_mb,
+                },
+                None,
+            )
+        }
+    }
 }
 
 /// Derive a safe resident KV-cache byte budget from the node's pledged VRAM or RAM.
@@ -47,9 +374,14 @@ pub(super) fn derive_max_kv_cache_bytes(pledge: &ResourcePledge) -> u64 {
     half_mb.max(256).saturating_mul(1024 * 1024)
 }
 
-/// Resolve usable GPU VRAM in MiB, honoring `--vram-budget-mb` override when set.
+/// Resolve usable GPU VRAM in MiB, unifying `pledge.vram_mb` with `--vram-budget-mb`
+/// without ever exceeding the clamped `pledge.vram_mb` when GPU VRAM is pledged.
 pub(super) fn effective_usable_vram_mb(pledge: &ResourcePledge, config: &Config) -> u32 {
-    config.vram_budget_mb.unwrap_or(pledge.vram_mb)
+    match config.vram_budget_mb {
+        Some(req) if pledge.vram_mb > 0 => req.min(pledge.vram_mb),
+        Some(req) => req,
+        None => pledge.vram_mb,
+    }
 }
 
 /// Derive a safe resident KV-cache byte budget after subtracting loaded weight VRAM,
@@ -95,12 +427,36 @@ pub fn default_gpu_vram_pledge_gb(
     profile: &HardwareProfile,
     gpu_backend_compiled: bool,
 ) -> Option<f64> {
+    default_gpu_vram_pledge_gb_for_indices(profile, gpu_backend_compiled, None)
+}
+
+/// Scoped variant of [`default_gpu_vram_pledge_gb`] that restricts free-VRAM
+/// accounting to `--gpu-index` when provided (or the primary selected GPU on
+/// multi-GPU hosts) instead of summing across all detected GPUs.
+pub fn default_gpu_vram_pledge_gb_for_indices(
+    profile: &HardwareProfile,
+    gpu_backend_compiled: bool,
+    gpu_indices: Option<&[usize]>,
+) -> Option<f64> {
     if !gpu_backend_compiled {
         return None;
     }
-    let usable_mb = profile
-        .free_vram_mb()
-        .saturating_sub(compute_plane::offload::GPU_DISPLAY_RESERVE_MB);
+    let free_vram_mb: u32 = match gpu_indices {
+        Some(indices) if !indices.is_empty() => indices
+            .iter()
+            .filter_map(|&idx| profile.gpus.get(idx))
+            .filter(|g| !g.unified_memory)
+            .fold(0u32, |acc, g| acc.saturating_add(g.vram_free_mb)),
+        _ if profile.gpus.len() > 1 => profile
+            .gpus
+            .iter()
+            .filter(|g| !g.unified_memory)
+            .map(|g| g.vram_free_mb)
+            .max()
+            .unwrap_or(0),
+        _ => profile.free_vram_mb(),
+    };
+    let usable_mb = free_vram_mb.saturating_sub(compute_plane::offload::GPU_DISPLAY_RESERVE_MB);
     let whole_gb = usable_mb / 1024;
     (whole_gb >= 1).then(|| f64::from(whole_gb))
 }
@@ -150,10 +506,25 @@ pub(super) fn candle_device_preference(
     pledge: &ResourcePledge,
     config: &Config,
 ) -> CandleDevicePreference {
+    candle_device_preference_with_visible_ordinal(pledge, config, None)
+}
+
+/// Resolve [`CandleDevicePreference`] using an explicit `visible_cuda_ordinal` when
+/// `CUDA_VISIBLE_DEVICES` remaps `--gpu-index` (PCI ordinal) to a different process ordinal.
+pub(super) fn candle_device_preference_with_visible_ordinal(
+    pledge: &ResourcePledge,
+    config: &Config,
+    visible_cuda_ordinal: Option<usize>,
+) -> CandleDevicePreference {
     if pledge.vram_mb == 0 {
         CandleDevicePreference::Cpu
     } else if !config.supervisor_child {
-        if let Some([ordinal]) = config.gpu_index.as_deref() {
+        if let Some(ordinal) = visible_cuda_ordinal {
+            CandleDevicePreference::CudaOrdinal {
+                ordinal,
+                max_vram_mb: pledge.vram_mb,
+            }
+        } else if let Some([ordinal]) = config.gpu_index.as_deref() {
             CandleDevicePreference::CudaOrdinal {
                 ordinal: *ordinal,
                 max_vram_mb: pledge.vram_mb,
@@ -167,6 +538,101 @@ pub(super) fn candle_device_preference(
         CandleDevicePreference::Auto {
             max_vram_mb: pledge.vram_mb,
         }
+    }
+}
+
+/// Select the best CUDA ordinal when `gpu_count > 1` and `--gpu-index` was omitted,
+/// logging a one-line hint showing how to start a second worker on the other GPU.
+pub(super) fn select_default_cuda_ordinal(
+    profile: &HardwareProfile,
+    config: &Config,
+) -> Option<usize> {
+    if let Some([ordinal]) = config.gpu_index.as_deref() {
+        return Some(*ordinal);
+    }
+    if profile.gpus.len() > 1 && !config.supervisor_child {
+        let best = profile
+            .gpus
+            .iter()
+            .enumerate()
+            .max_by_key(|(idx, g)| (g.vram_free_mb, std::cmp::Reverse(*idx)))
+            .map(|(idx, _)| idx)?;
+        let other = (0..profile.gpus.len()).find(|&i| i != best).unwrap_or(1);
+        info!(
+            selected_gpu = best,
+            gpu_count = profile.gpus.len(),
+            "detected {} CUDA GPUs; auto-selected --gpu-index {best} (most free VRAM). Start a second worker with `--gpu-index {other}`",
+            profile.gpus.len()
+        );
+        return Some(best);
+    }
+    if profile.gpus.len() == 1 {
+        return Some(0);
+    }
+    None
+}
+
+/// Build [`protocol::WorkerHardwareTelemetry`] enriched with normalized GPU topology and
+/// optional startup micro-calibration metrics.
+pub(super) fn build_worker_hardware_telemetry_with_topology(
+    profile: &HardwareProfile,
+    pledge: &ResourcePledge,
+    config: &Config,
+    resolved_target: Option<&ResolvedGpuTarget>,
+    calibration: Option<&crate::gpu_topology::CalibrationMetrics>,
+) -> protocol::WorkerHardwareTelemetry {
+    let selected_ordinal = resolved_target
+        .map(|t| t.pci_ordinal)
+        .or_else(|| select_default_cuda_ordinal(profile, config));
+    let selected_gpu = selected_ordinal.and_then(|i| profile.gpus.get(i));
+    let is_cuda = cfg!(feature = "cuda")
+        && pledge.vram_mb > 0
+        && (resolved_target.is_some() || selected_gpu.is_some());
+    let vram_usable_mb = effective_usable_vram_mb(pledge, config);
+    let ram_total_mb = profile.total_ram_mb;
+    let ram_free_mb = profile.available_ram_mb;
+    let ram_usable_mb = pledge.ram_mb;
+    protocol::WorkerHardwareTelemetry {
+        backend: if is_cuda || pledge.vram_mb > 0 {
+            "cuda".to_string()
+        } else {
+            "cpu".to_string()
+        },
+        gpu_name: resolved_target
+            .map(|t| t.name.clone())
+            .or_else(|| selected_gpu.map(|g| g.name.clone())),
+        gpu_ordinal: selected_ordinal.and_then(|i| u32::try_from(i).ok()),
+        gpu_count: u32::try_from(profile.gpus.len()).unwrap_or(0),
+        vram_total_mb: resolved_target
+            .map(|t| t.total_vram_mb)
+            .unwrap_or_else(|| selected_gpu.map_or(pledge.vram_mb, |g| g.vram_total_mb)),
+        vram_free_mb: resolved_target
+            .map(|t| t.free_vram_mb)
+            .unwrap_or_else(|| selected_gpu.map_or(pledge.vram_mb, |g| g.vram_free_mb)),
+        vram_usable_mb,
+        ram_total_mb,
+        ram_free_mb,
+        ram_usable_mb,
+        cpu_cores: profile.cpu_cores,
+        pcie_h2d_gbps: config.pcie_h2d_gbps.unwrap_or(6.5) as f32,
+        spillover_override: config
+            .spillover_policy_explicit
+            .then_some(config.spillover_policy),
+        ram_offload_override_mb: (config.ram_offload_mb > 0)
+            .then_some(u64::from(config.ram_offload_mb)),
+        gpu_uuid: resolved_target
+            .filter(|t| !t.uuid.is_empty())
+            .map(|t| t.uuid.clone()),
+        pci_bus_id: resolved_target
+            .filter(|t| !t.pci_bus_id.is_empty())
+            .map(|t| t.pci_bus_id.clone()),
+        visible_cuda_ordinal: resolved_target
+            .and_then(|t| u32::try_from(t.visible_cuda_ordinal).ok()),
+        sm_arch: resolved_target.filter(|t| t.sm_arch > 0).map(|t| t.sm_arch),
+        calibrated_mem_bw_gbps: calibration.map(|c| c.mem_bw_gbps),
+        calibrated_gemv_gflops: calibration.map(|c| c.gemv_gflops),
+        calibrated_tok_s: None,
+        p_state_tag: calibration.map(|c| c.p_state_tag.clone()),
     }
 }
 
@@ -277,6 +743,28 @@ pub(super) fn model_load_security(config: &Config) -> ModelLoadSecurity {
     }
 }
 
+pub(super) fn resolve_moe_cpu_cache_bytes(config: &Config, pledge_ram_mb: u32) -> u64 {
+    if let Some(mb) = config.moe.cpu_cache_mb {
+        return mb.saturating_mul(1024 * 1024);
+    }
+    let sys = sysinfo::System::new_with_specifics(
+        sysinfo::RefreshKind::nothing().with_memory(sysinfo::MemoryRefreshKind::everything()),
+    );
+    let avail_bytes = sys.available_memory();
+    let base_bytes = if avail_bytes > 0 {
+        avail_bytes
+    } else {
+        u64::from(pledge_ram_mb).saturating_mul(1024 * 1024)
+    };
+    let eight_gib = 8u64 * 1024 * 1024 * 1024;
+    let one_gib = 1024u64 * 1024 * 1024;
+    if base_bytes >= one_gib {
+        (base_bytes / 3).clamp(256 * 1024 * 1024, eight_gib)
+    } else {
+        base_bytes / 4
+    }
+}
+
 pub(super) async fn build_engine(
     config: &Config,
     pledge: &ResourcePledge,
@@ -292,7 +780,8 @@ pub(super) async fn build_engine(
         let usable_vram_mb = effective_usable_vram_mb(pledge, config);
         let usable_vram_bytes = u64::from(usable_vram_mb).saturating_mul(1024 * 1024);
         let ram_offload_bytes = u64::from(config.ram_offload_mb).saturating_mul(1024 * 1024);
-        let configure_vram_budget = config.vram_budget_mb.is_some() || config.ram_offload_mb > 0;
+        let configure_vram_budget =
+            config.vram_budget_mb.is_some() || config.ram_offload_mb > 0 || usable_vram_bytes > 0;
         let pledge_clone = *pledge;
         let config_clone = config.clone();
         let tok_ref = tokenizer.clone();
@@ -325,6 +814,20 @@ pub(super) async fn build_engine(
                     .with_ram_offload_bytes(ram_offload_bytes)
                     .with_offload_mode(config_clone.offload_mode)
                     .with_offload_ring_slots(config_clone.offload_ring_slots)
+                    .with_moe_split_mode(config_clone.moe.split_mode)
+                    .with_moe_cpu_repack(config_clone.moe.cpu_repack)
+                    .with_moe_expert_replicas(config_clone.moe.expert_replicas)
+                    .with_moe_activation_decay(config_clone.moe.activation_decay)
+                    .with_moe_max_migration_bytes(
+                        config_clone
+                            .moe
+                            .max_migration_bytes()
+                            .unwrap_or(512 * 1024 * 1024),
+                    )
+                    .with_moe_cpu_cache_bytes(resolve_moe_cpu_cache_bytes(
+                        &config_clone,
+                        pledge_clone.ram_mb,
+                    ))
                     .with_tokenizer(tok_ref.as_ref());
                 if let Some(max_staging_mb) = config_clone.offload_max_staging_mb {
                     b = b.with_offload_max_staging_mb(max_staging_mb);
@@ -371,6 +874,7 @@ pub(super) async fn build_engine(
                             .unwrap_or(u32::MAX)
                             .min(protocol::MAX_WIRE_SEQ_LEN),
                     ),
+                    cluster_model_spec: None,
                 });
             }
             Err(err) => {
@@ -383,6 +887,37 @@ pub(super) async fn build_engine(
         let layer_mb = profile.estimated_layer_mb(cfg.max_positions);
         let prefer_lan_fp16 = cfg.hidden_size > 256;
         let max_context_len = u32::try_from(backend.max_context_len()).ok();
+        let model_hash = config
+            .hf_model
+            .clone()
+            .or_else(|| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| "swarm-auto".to_string());
+        let cluster_model_spec = Some({
+            let n = cfg.n_layers;
+            let per_layer_pinned_bytes = (0..n)
+                .map(|l| profile.hot_trunk_slice_bytes(l, l + 1))
+                .collect();
+            let per_layer_expert_bytes = (0..n)
+                .map(|l| profile.cold_routed_experts_slice_bytes(l, l + 1))
+                .collect();
+            protocol::ClusterModelSpec {
+                total_layers: n,
+                tie_word_embeddings: profile.tail_head_bytes == 0,
+                embed_bytes: profile.stage0_embedding_bytes,
+                head_bytes: profile.tail_head_bytes,
+                per_layer_pinned_bytes,
+                per_layer_expert_bytes,
+                kv_bytes_per_token_per_layer_fp16: profile.kv_bytes_per_token_per_layer,
+                model_hash,
+                // Shard-root pins are published by `Orchestrator` once the local shard
+                // catalog has indexed the model directory.
+                expected_shard_roots: Vec::new(),
+            }
+        });
         info!(
             layers = cfg.n_layers,
             hidden = cfg.hidden_size,
@@ -399,6 +934,7 @@ pub(super) async fn build_engine(
             kind: EngineKind::Candle,
             answerer: None,
             max_context_len,
+            cluster_model_spec,
         });
     }
 
@@ -434,6 +970,7 @@ pub(super) async fn build_engine(
             layer_mem_mb: Some(metadata.layer_mem_mb),
             prefer_lan_fp16: true,
             max_context_len: None,
+            cluster_model_spec: None,
         });
     }
 
@@ -456,6 +993,7 @@ pub(super) async fn build_engine(
                 layer_mem_mb: None,
                 prefer_lan_fp16: false,
                 max_context_len: None,
+                cluster_model_spec: None,
             });
         }
         #[cfg(not(feature = "llama-cpp"))]
@@ -506,6 +1044,7 @@ pub(super) async fn build_engine(
             layer_mem_mb: None,
             prefer_lan_fp16: false,
             max_context_len: None,
+            cluster_model_spec: None,
         });
     }
 
@@ -533,6 +1072,7 @@ pub(super) async fn build_engine(
         layer_mem_mb: None,
         prefer_lan_fp16: false,
         max_context_len: None,
+        cluster_model_spec: None,
     })
 }
 
@@ -727,7 +1267,16 @@ impl Orchestrator {
         Ok(Some(Arc::new(state)))
     }
 
-    pub(super) async fn detect_environment(config: &Config) -> (HardwareProfile, ResourcePledge) {
+    pub(super) async fn detect_environment(
+        config: &Config,
+    ) -> (
+        HardwareProfile,
+        ResourcePledge,
+        Option<OwnedResourceLease>,
+        Option<ResolvedGpuTarget>,
+        Option<crate::gpu_topology::CalibrationMetrics>,
+    ) {
+        crate::gpu_topology::ensure_pci_bus_id_order_if_unset();
         const GPU_BACKEND_COMPILED: bool = cfg!(any(feature = "cuda", feature = "metal"));
         let probe = ProbeOptions {
             gpus: config.probe_environment,
@@ -735,23 +1284,41 @@ impl Orchestrator {
             runtime_timeout: Duration::from_millis(250),
         };
         let mut profile = profiler::detect(probe).await;
+        let raw_gpus = if config.probe_environment {
+            use crate::gpu_topology::GpuTopologyProbe as _;
+            crate::gpu_topology::OsGpuTopologyProbe
+                .probe_physical_gpus()
+                .await
+        } else {
+            Vec::new()
+        };
+        let cuda_env = crate::gpu_topology::read_cuda_env();
+        let resolved_gpu_target =
+            resolve_gpu_target_from_topology(&profile, &raw_gpus, config, &cuda_env);
+        let startup_calibration = None;
         let effective_cores =
             super::scanner::detect_effective_cpu_cores(profile.cpu_cores.max(1) as usize);
         profile.cpu_cores = u32::try_from(effective_cores)
             .unwrap_or(profile.cpu_cores)
             .max(1);
-        let effective_vram_gb = config
-            .contribute_vram_gb
-            .or_else(|| default_gpu_vram_pledge_gb(&profile, GPU_BACKEND_COMPILED));
-        let resolution =
-            profiler::resolve_pledge(&profile, config.contribute_ram_gb, effective_vram_gb);
+        let mem_probe = crate::resource_ledger::SysinfoHostMemoryProbe;
+        let ledger = Arc::new(crate::resource_ledger::ResourceLedger::new(
+            crate::resource_ledger::ResourceLedgerConfig::default(),
+            Box::new(crate::resource_ledger::OsPidLivenessChecker),
+        ));
+        let model_file_mb = estimate_model_file_mb(config);
+        let (pledge, lease) = detect_environment_with_ledger(
+            &profile,
+            config,
+            GPU_BACKEND_COMPILED,
+            &mem_probe,
+            &ledger,
+            model_file_mb,
+        );
         info!("detected: {}", profile.summary());
-        for warning in &resolution.warnings {
-            warn!("{warning}");
-        }
         info!(
-            ram_mb = resolution.pledge.ram_mb,
-            vram_mb = resolution.pledge.vram_mb,
+            ram_mb = pledge.ram_mb,
+            vram_mb = pledge.vram_mb,
             "pledging resources"
         );
 
@@ -766,9 +1333,15 @@ impl Orchestrator {
                 );
             }
         }
-        if resolution.pledge.vram_mb == 0 && profile.gpus.iter().any(|g| !g.unified_memory) {
+        if pledge.vram_mb == 0 && profile.gpus.iter().any(|g| !g.unified_memory) {
             info!("GPU detected; pass --contribute-vram-gb <N> to donate VRAM");
         }
-        (profile, resolution.pledge)
+        (
+            profile,
+            pledge,
+            lease,
+            resolved_gpu_target,
+            startup_calibration,
+        )
     }
 }

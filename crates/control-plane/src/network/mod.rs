@@ -20,6 +20,7 @@
 mod admission;
 pub mod direct_route;
 mod handler;
+pub mod jws_identity;
 mod lan_dns;
 pub mod p2p_weights;
 mod receipt_key;
@@ -120,6 +121,8 @@ pub struct NetworkConfig {
     pub advertise_addr: Option<SocketAddr>,
     /// Bounded dial timeout for direct Stage `i -> i+1` hops.
     pub hop_dial_timeout: Duration,
+    /// Cluster wire quantization policy enforced on join (`None` = unspecified/legacy).
+    pub wire_quant: Option<protocol::WireQuantMode>,
 }
 
 impl Default for NetworkConfig {
@@ -143,6 +146,7 @@ impl Default for NetworkConfig {
             dns_discovery_interval: Duration::from_secs(5),
             advertise_addr: None,
             hop_dial_timeout: DEFAULT_HOP_DIAL_TIMEOUT,
+            wire_quant: None,
         }
     }
 }
@@ -194,6 +198,15 @@ pub(super) struct LocalState {
     pub(super) load: LoadMetrics,
     pub(super) kv_prefix_bloom: Vec<u64>,
     pub(super) kv_block_tokens: u16,
+    /// Hardware telemetry advertised on this node's own registration.
+    ///
+    /// The coordinator only learns a peer's capacity from the registration
+    /// payload, so a node that hosts layers locally must publish its own
+    /// telemetry or the cluster plan will not reserve (or size) its slice.
+    pub(super) hardware: Option<protocol::WorkerHardwareTelemetry>,
+    /// Allocation request this node advertises for its own slice
+    /// (`Manual { start, end }` for an explicit `--layers` reservation).
+    pub(super) allocation_request: protocol::AllocationRequest,
 }
 
 /// Self-organizing P2P mesh network managing peer discovery, capability registration,
@@ -325,6 +338,8 @@ impl ControlPlaneNetwork {
                 load: LoadMetrics::default(),
                 kv_prefix_bloom: Vec::new(),
                 kv_block_tokens: 0,
+                hardware: None,
+                allocation_request: protocol::AllocationRequest::Auto,
             }),
             rtts: RwLock::new(HashMap::new()),
             bootstrap: Mutex::new(Vec::new()),
@@ -628,12 +643,18 @@ impl ControlPlaneNetwork {
                 specialization: protocol::ComputeSpecialization::default(),
                 advertised_adapters: Vec::new(),
                 activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+                build_sha: None,
+                compiled_backends: Vec::new(),
             },
             role: self.cfg.role,
             load: LoadMetrics::default(),
             knowledge: None,
             kv_prefix_bloom: Vec::new(),
             kv_block_tokens: 0,
+            allocation_request: protocol::AllocationRequest::Auto,
+            hardware: None,
+            link_rtt_ms: None,
+            wire_quant: self.cfg.wire_quant,
         };
         let request_nonce = pre_reg.admission.as_ref().map_or(0, |a| a.nonce);
         match self
@@ -647,6 +668,19 @@ impl ControlPlaneNetwork {
                 {
                     self.transport.disconnect(peer);
                     return Err(DiscoveryError::Rejected(reason));
+                }
+                if self.local_hosts_layers() {
+                    if let (Some(local), Some(remote)) = (self.cfg.wire_quant, ack.wire_quant) {
+                        if local != remote {
+                            self.transport.disconnect(peer);
+                            return Err(DiscoveryError::Rejected(format!(
+                                "wire_quant policy mismatch: cluster uses '{}', but this node requested '{}'. Restart with `--wire-quant {}`.",
+                                remote.canonical_wire_label(),
+                                local.canonical_wire_label(),
+                                remote.canonical_wire_label(),
+                            )));
+                        }
+                    }
                 }
                 self.mark_peer_admitted(peer);
                 Ok(())
@@ -684,6 +718,29 @@ impl ControlPlaneNetwork {
         }
     }
 
+    /// Ask the coordinator `peer` for this worker's global cluster layer assignment.
+    pub async fn request_cluster_assignment(
+        &self,
+        peer: &str,
+        req: protocol::GetClusterAssignmentRequest,
+    ) -> DiscoveryResult<protocol::ClusterAssignmentResponse> {
+        self.authenticate_pre_claim(peer).await?;
+        let request = Message::GetClusterAssignmentRequest(req);
+        match self.transport.request(peer, &request).await? {
+            Message::ClusterAssignmentResponse(r) => Ok(r),
+            Message::Error(e) => Err(DiscoveryError::Rejected(e.message)),
+            other => Err(DiscoveryError::Rejected(format!(
+                "unexpected reply {:?}",
+                other.message_type()
+            ))),
+        }
+    }
+
+    /// Return a snapshot of this node's currently advertised capability.
+    pub fn local_capability(&self) -> Option<PeerCapability> {
+        self.local.read().ok().and_then(|g| g.capability.clone())
+    }
+
     /// Update the capability advertised in registrations and heartbeats.
     /// An empty `listen_addr` is filled with this node's bound address.
     pub fn set_local_capability(&self, mut capability: PeerCapability) {
@@ -698,6 +755,25 @@ impl ControlPlaneNetwork {
     pub fn set_local_load(&self, load: LoadMetrics) {
         if let Ok(mut local) = self.local.write() {
             local.load = load;
+        }
+    }
+
+    /// Declare how this node's own slice should be planned: its hardware telemetry
+    /// and the allocation request advertised in its self-registration.
+    ///
+    /// A node that hosts layers locally is a first-class input to the cluster plan.
+    /// Without this, the coordinator plans from remote workers only and will hand a
+    /// joining worker layers that this node already serves (rejected by the
+    /// overlap guard). Passing [`AllocationRequest::Manual`] pins the exact
+    /// `--layers` span so the planner reserves it instead of re-partitioning it.
+    pub fn set_local_plan_context(
+        &self,
+        hardware: Option<protocol::WorkerHardwareTelemetry>,
+        allocation_request: protocol::AllocationRequest,
+    ) {
+        if let Ok(mut local) = self.local.write() {
+            local.hardware = hardware;
+            local.allocation_request = allocation_request;
         }
     }
 
@@ -727,6 +803,18 @@ impl ControlPlaneNetwork {
         })
     }
 
+    /// `true` when this node's advertised capability serves layers (and therefore
+    /// takes part in the cluster's inter-stage wire-quant contract).
+    ///
+    /// Gateways and clients advertise an empty range: their hop dtype is negotiated
+    /// per request, so the cluster policy does not bind them.
+    fn local_hosts_layers(&self) -> bool {
+        self.local_capability().is_some_and(|cap| {
+            cap.execution_mode == protocol::ExecutionMode::WholeModelToken
+                || cap.layer_range.start < cap.layer_range.end
+        })
+    }
+
     pub(super) fn local_register(&self) -> Option<PeerRegister> {
         let local = self.local.read().ok()?;
         let capability = local.capability.clone()?;
@@ -742,6 +830,10 @@ impl ControlPlaneNetwork {
             knowledge: local.knowledge.clone(),
             kv_prefix_bloom: local.kv_prefix_bloom.clone(),
             kv_block_tokens: local.kv_block_tokens,
+            allocation_request: local.allocation_request,
+            hardware: local.hardware.clone(),
+            link_rtt_ms: None,
+            wire_quant: self.cfg.wire_quant,
         })
     }
 
@@ -756,6 +848,20 @@ impl ControlPlaneNetwork {
             .map_err(DiscoveryError::Rejected)?;
         self.host_locally.store(true, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Transition this node out of active layer hosting (e.g. when demoted to
+    /// `Standby`), clearing its local registry slice to `[0, 0)` so incoming
+    /// gossip slices never collide with a stale pre-demotion self-entry.
+    pub fn disable_local_hosting(&self) {
+        self.host_locally.store(false, Ordering::Relaxed);
+        if let Some(mut cap) = self.local_capability() {
+            cap.layer_range = LayerRange { start: 0, end: 0 };
+            cap.token_input = false;
+            cap.total_layers = None;
+            self.set_local_capability(cap);
+        }
+        self.registry.set_local_standby(self.local_peer_id());
     }
 
     /// Register with `peer` (must be connected), absorb its directory, and
@@ -789,6 +895,20 @@ impl ControlPlaneNetwork {
                     self.revoke_peer_admission(peer);
                     self.transport.disconnect(peer);
                     return Err(DiscoveryError::Rejected(reason));
+                }
+                if self.local_hosts_layers() {
+                    if let (Some(local), Some(remote)) = (self.cfg.wire_quant, ack.wire_quant) {
+                        if local != remote {
+                            self.revoke_peer_admission(peer);
+                            self.transport.disconnect(peer);
+                            return Err(DiscoveryError::Rejected(format!(
+                                "wire_quant policy mismatch: cluster uses '{}', but this node requested '{}'. Restart with `--wire-quant {}`.",
+                                remote.canonical_wire_label(),
+                                local.canonical_wire_label(),
+                                remote.canonical_wire_label(),
+                            )));
+                        }
+                    }
                 }
                 self.mark_peer_admitted(peer);
                 lock(&self.mesh).insert(peer.to_string());
@@ -888,6 +1008,10 @@ impl ControlPlaneNetwork {
                     knowledge: record.knowledge,
                     kv_prefix_bloom: Vec::new(),
                     kv_block_tokens: 0,
+                    allocation_request: protocol::AllocationRequest::Auto,
+                    hardware: None,
+                    link_rtt_ms: None,
+                    wire_quant: None,
                 };
                 if let Err(reason) = self.registry.register(peer, registration) {
                     warn!(peer = %short(peer), %reason, "ignoring invalid peer record");

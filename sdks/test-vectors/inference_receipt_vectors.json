@@ -1,0 +1,362 @@
+{
+  "keyset": {
+    "keys": [
+      {
+        "kid": "harmony:ed25519:0101010101010101010101010101010101010101010101010101010101010101",
+        "verifying_key_hex": "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
+      }
+    ]
+  },
+  "negative_cases": [
+    {
+      "expected_reason": "output_hash_mismatch",
+      "name": "output_tampered",
+      "output_text": "Harmony sovereign swarm inference verifiee.",
+      "signed_receipt": {
+        "jws": {
+          "protected": "eyJhbGciOiJFZERTQSIsImtpZCI6Imhhcm1vbnk6ZWQyNTUxOTowMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxIiwidHlwIjoiSk9TRSJ9",
+          "signature": "fyrSSArcajPznhbm-D-c3PBAJJ1t1RFdQyrcTplKfTgQAbBuHlFZzdzekQGiAU4_Lxwl15tDjLorlhS-_6LsAw"
+        },
+        "receipt": {
+          "caller_tenant": "tenant-alpha",
+          "layer_ranges": [
+            {
+              "end": 32,
+              "start": 0
+            }
+          ],
+          "model_ref": "meta-llama/Llama-3.1-8B@0123456789abcdef0123456789abcdef01234567",
+          "output_sha256": "03217e5e5c36d1e7bea6cb5ba5dcc5a94bec94ad2cf5d2da595db03c7ee9d91a",
+          "peer_ids": [
+            "0101010101010101010101010101010101010101010101010101010101010101"
+          ],
+          "quant_mode": "wire:f16,kv:f16",
+          "rag_chunk_blake3": [],
+          "schema_version": "harmony.receipt.v1",
+          "speculative": false,
+          "task_id": "task-001",
+          "timestamp": 1767139200000,
+          "weight_manifest_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    {
+      "expected_reason": "signature_verification_failed",
+      "name": "model_ref_tampered",
+      "output_text": "Harmony sovereign swarm inference verified.",
+      "signed_receipt": {
+        "jws": {
+          "protected": "eyJhbGciOiJFZERTQSIsImtpZCI6Imhhcm1vbnk6ZWQyNTUxOTowMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxIiwidHlwIjoiSk9TRSJ9",
+          "signature": "fyrSSArcajPznhbm-D-c3PBAJJ1t1RFdQyrcTplKfTgQAbBuHlFZzdzekQGiAU4_Lxwl15tDjLorlhS-_6LsAw"
+        },
+        "receipt": {
+          "caller_tenant": "tenant-alpha",
+          "layer_ranges": [
+            {
+              "end": 32,
+              "start": 0
+            }
+          ],
+          "model_ref": "meta-llama/Llama-3.1-8B@0123456789abcdef0123456789abcdef01234567z",
+          "output_sha256": "03217e5e5c36d1e7bea6cb5ba5dcc5a94bec94ad2cf5d2da595db03c7ee9d91a",
+          "peer_ids": [
+            "0101010101010101010101010101010101010101010101010101010101010101"
+          ],
+          "quant_mode": "wire:f16,kv:f16",
+          "rag_chunk_blake3": [],
+          "schema_version": "harmony.receipt.v1",
+          "speculative": false,
+          "task_id": "task-001",
+          "timestamp": 1767139200000,
+          "weight_manifest_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    {
+      "expected_reason": "signature_verification_failed",
+      "name": "rag_chunk_tampered",
+      "response_json": {
+        "answer": "The cluster uses Ed25519 detached JWS receipts [spec#0].",
+        "citations": []
+      },
+      "signed_receipt": {
+        "jws": {
+          "protected": "eyJhbGciOiJFZERTQSIsImtpZCI6Imhhcm1vbnk6ZWQyNTUxOTowMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxIiwidHlwIjoiSk9TRSJ9",
+          "signature": "PVExaoN_X2V1URoFZIGV7TzabMmSK8SmA-BA8qm_jeqApN1MfQecKQD_dMlo_nUcXRS7K62xlAWI-gJbzIEmCw"
+        },
+        "receipt": {
+          "caller_tenant": "tenant-alpha",
+          "eu_ai_act_art50": {
+            "ai_generated": true,
+            "article": "EU-AI-Act-Art-50",
+            "disclosure_version": "1.0",
+            "provider": "harmony-sovereign"
+          },
+          "layer_ranges": [
+            {
+              "end": 32,
+              "start": 0
+            }
+          ],
+          "model_ref": "meta-llama/Llama-3.1-8B@0123456789abcdef0123456789abcdef01234567",
+          "output_sha256": "3b9c40b6ee16b8fd6454568fed66043d290d79e5827fb85ef608dcf29aae35de",
+          "peer_ids": [
+            "0101010101010101010101010101010101010101010101010101010101010101"
+          ],
+          "quant_mode": "wire:f16,kv:f16",
+          "rag_chunk_blake3": [
+            "a1486b6f561c46ce42f0628701a48d5c92c6c8beaeff41c3bda7897edcc00c9b"
+          ],
+          "schema_version": "harmony.receipt.v1",
+          "speculative": false,
+          "task_id": "task-001",
+          "timestamp": 1767139200000,
+          "weight_manifest_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    {
+      "expected_reason": "signature_verification_failed",
+      "name": "jws_signature_tampered",
+      "output_text": "Harmony sovereign swarm inference verified.",
+      "signed_receipt": {
+        "jws": {
+          "protected": "eyJhbGciOiJFZERTQSIsImtpZCI6Imhhcm1vbnk6ZWQyNTUxOTowMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxIiwidHlwIjoiSk9TRSJ9",
+          "signature": "AyrSSArcajPznhbm-D-c3PBAJJ1t1RFdQyrcTplKfTgQAbBuHlFZzdzekQGiAU4_Lxwl15tDjLorlhS-_6LsAw"
+        },
+        "receipt": {
+          "caller_tenant": "tenant-alpha",
+          "layer_ranges": [
+            {
+              "end": 32,
+              "start": 0
+            }
+          ],
+          "model_ref": "meta-llama/Llama-3.1-8B@0123456789abcdef0123456789abcdef01234567",
+          "output_sha256": "03217e5e5c36d1e7bea6cb5ba5dcc5a94bec94ad2cf5d2da595db03c7ee9d91a",
+          "peer_ids": [
+            "0101010101010101010101010101010101010101010101010101010101010101"
+          ],
+          "quant_mode": "wire:f16,kv:f16",
+          "rag_chunk_blake3": [],
+          "schema_version": "harmony.receipt.v1",
+          "speculative": false,
+          "task_id": "task-001",
+          "timestamp": 1767139200000,
+          "weight_manifest_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    {
+      "expected_reason": "signature_verification_failed",
+      "name": "wrong_key",
+      "output_text": "Harmony sovereign swarm inference verified.",
+      "pubkey_hex": "332ebe8d27cb7323b3a401c1c13b5dd64bccc0e10ecda1c2b5d11a03779a85e5",
+      "signed_receipt": {
+        "jws": {
+          "protected": "eyJhbGciOiJFZERTQSIsImtpZCI6Imhhcm1vbnk6ZWQyNTUxOTowMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxIiwidHlwIjoiSk9TRSJ9",
+          "signature": "fyrSSArcajPznhbm-D-c3PBAJJ1t1RFdQyrcTplKfTgQAbBuHlFZzdzekQGiAU4_Lxwl15tDjLorlhS-_6LsAw"
+        },
+        "receipt": {
+          "caller_tenant": "tenant-alpha",
+          "layer_ranges": [
+            {
+              "end": 32,
+              "start": 0
+            }
+          ],
+          "model_ref": "meta-llama/Llama-3.1-8B@0123456789abcdef0123456789abcdef01234567",
+          "output_sha256": "03217e5e5c36d1e7bea6cb5ba5dcc5a94bec94ad2cf5d2da595db03c7ee9d91a",
+          "peer_ids": [
+            "0101010101010101010101010101010101010101010101010101010101010101"
+          ],
+          "quant_mode": "wire:f16,kv:f16",
+          "rag_chunk_blake3": [],
+          "schema_version": "harmony.receipt.v1",
+          "speculative": false,
+          "task_id": "task-001",
+          "timestamp": 1767139200000,
+          "weight_manifest_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    {
+      "expected_reason": "unknown_key_id",
+      "keyset": {
+        "keys": []
+      },
+      "name": "unknown_kid",
+      "output_text": "Harmony sovereign swarm inference verified.",
+      "signed_receipt": {
+        "jws": {
+          "protected": "eyJhbGciOiJFZERTQSIsImtpZCI6Imhhcm1vbnk6ZWQyNTUxOTowMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxIiwidHlwIjoiSk9TRSJ9",
+          "signature": "fyrSSArcajPznhbm-D-c3PBAJJ1t1RFdQyrcTplKfTgQAbBuHlFZzdzekQGiAU4_Lxwl15tDjLorlhS-_6LsAw"
+        },
+        "receipt": {
+          "caller_tenant": "tenant-alpha",
+          "layer_ranges": [
+            {
+              "end": 32,
+              "start": 0
+            }
+          ],
+          "model_ref": "meta-llama/Llama-3.1-8B@0123456789abcdef0123456789abcdef01234567",
+          "output_sha256": "03217e5e5c36d1e7bea6cb5ba5dcc5a94bec94ad2cf5d2da595db03c7ee9d91a",
+          "peer_ids": [
+            "0101010101010101010101010101010101010101010101010101010101010101"
+          ],
+          "quant_mode": "wire:f16,kv:f16",
+          "rag_chunk_blake3": [],
+          "schema_version": "harmony.receipt.v1",
+          "speculative": false,
+          "task_id": "task-001",
+          "timestamp": 1767139200000,
+          "weight_manifest_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    }
+  ],
+  "schema_version": 1,
+  "signer_kid": "harmony:ed25519:0101010101010101010101010101010101010101010101010101010101010101",
+  "signer_public_key_hex": "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12",
+  "valid_cases": [
+    {
+      "name": "chat_text",
+      "output_text": "Harmony sovereign swarm inference verified.",
+      "response_json": {
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "content": "Harmony sovereign swarm inference verified.",
+              "role": "assistant"
+            }
+          }
+        ],
+        "id": "chatcmpl-golden-1"
+      },
+      "signed_receipt": {
+        "jws": {
+          "protected": "eyJhbGciOiJFZERTQSIsImtpZCI6Imhhcm1vbnk6ZWQyNTUxOTowMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxIiwidHlwIjoiSk9TRSJ9",
+          "signature": "fyrSSArcajPznhbm-D-c3PBAJJ1t1RFdQyrcTplKfTgQAbBuHlFZzdzekQGiAU4_Lxwl15tDjLorlhS-_6LsAw"
+        },
+        "receipt": {
+          "caller_tenant": "tenant-alpha",
+          "layer_ranges": [
+            {
+              "end": 32,
+              "start": 0
+            }
+          ],
+          "model_ref": "meta-llama/Llama-3.1-8B@0123456789abcdef0123456789abcdef01234567",
+          "output_sha256": "03217e5e5c36d1e7bea6cb5ba5dcc5a94bec94ad2cf5d2da595db03c7ee9d91a",
+          "peer_ids": [
+            "0101010101010101010101010101010101010101010101010101010101010101"
+          ],
+          "quant_mode": "wire:f16,kv:f16",
+          "rag_chunk_blake3": [],
+          "schema_version": "harmony.receipt.v1",
+          "speculative": false,
+          "task_id": "task-001",
+          "timestamp": 1767139200000,
+          "weight_manifest_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    {
+      "name": "chat_tool_calls",
+      "response_json": {
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "content": null,
+              "role": "assistant",
+              "tool_calls": [
+                {
+                  "function": {
+                    "arguments": "{\"node\":\"alpha\"}",
+                    "name": "get_status"
+                  },
+                  "id": "call_vec_1",
+                  "type": "function"
+                }
+              ]
+            }
+          }
+        ],
+        "id": "chatcmpl-golden-2"
+      },
+      "signed_receipt": {
+        "jws": {
+          "protected": "eyJhbGciOiJFZERTQSIsImtpZCI6Imhhcm1vbnk6ZWQyNTUxOTowMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxIiwidHlwIjoiSk9TRSJ9",
+          "signature": "i_RHE5TUGZqFrrRv9r94yqy75J8_S2QPKW5vwlQ-15BxG2klFR6OBXQvtCL-hBmLYJXxZRVec4popxXiEG14Cg"
+        },
+        "receipt": {
+          "caller_tenant": "tenant-alpha",
+          "layer_ranges": [
+            {
+              "end": 32,
+              "start": 0
+            }
+          ],
+          "model_ref": "meta-llama/Llama-3.1-8B@0123456789abcdef0123456789abcdef01234567",
+          "output_sha256": "e9215e29a23e2ee33cc54bf07bdff073cc1b866db521ba547af5e48075bbcd37",
+          "peer_ids": [
+            "0101010101010101010101010101010101010101010101010101010101010101"
+          ],
+          "quant_mode": "wire:f16,kv:f16",
+          "rag_chunk_blake3": [],
+          "schema_version": "harmony.receipt.v1",
+          "speculative": false,
+          "task_id": "task-001",
+          "timestamp": 1767139200000,
+          "weight_manifest_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    {
+      "name": "rag_query_eu_ai_act",
+      "response_json": {
+        "answer": "The cluster uses Ed25519 detached JWS receipts [spec#0].",
+        "citations": []
+      },
+      "signed_receipt": {
+        "jws": {
+          "protected": "eyJhbGciOiJFZERTQSIsImtpZCI6Imhhcm1vbnk6ZWQyNTUxOTowMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxIiwidHlwIjoiSk9TRSJ9",
+          "signature": "PVExaoN_X2V1URoFZIGV7TzabMmSK8SmA-BA8qm_jeqApN1MfQecKQD_dMlo_nUcXRS7K62xlAWI-gJbzIEmCw"
+        },
+        "receipt": {
+          "caller_tenant": "tenant-alpha",
+          "eu_ai_act_art50": {
+            "ai_generated": true,
+            "article": "EU-AI-Act-Art-50",
+            "disclosure_version": "1.0",
+            "provider": "harmony-sovereign"
+          },
+          "layer_ranges": [
+            {
+              "end": 32,
+              "start": 0
+            }
+          ],
+          "model_ref": "meta-llama/Llama-3.1-8B@0123456789abcdef0123456789abcdef01234567",
+          "output_sha256": "3b9c40b6ee16b8fd6454568fed66043d290d79e5827fb85ef608dcf29aae35de",
+          "peer_ids": [
+            "0101010101010101010101010101010101010101010101010101010101010101"
+          ],
+          "quant_mode": "wire:f16,kv:f16",
+          "rag_chunk_blake3": [
+            "b1486b6f561c46ce42f0628701a48d5c92c6c8beaeff41c3bda7897edcc00c9b"
+          ],
+          "schema_version": "harmony.receipt.v1",
+          "speculative": false,
+          "task_id": "task-001",
+          "timestamp": 1767139200000,
+          "weight_manifest_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    }
+  ],
+  "wrong_public_key_hex": "332ebe8d27cb7323b3a401c1c13b5dd64bccc0e10ecda1c2b5d11a03779a85e5"
+}

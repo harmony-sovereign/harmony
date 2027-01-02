@@ -28,6 +28,8 @@ fn sample_hw() -> WizardHardwareSummary {
         total_ram_mb: 32_768,
         gpu_names: vec!["RTX 4070 (7842 MB usable)".to_string()],
         usable_vram_mb: 7842,
+        gpu_backend_compiled: true,
+        nvidia_gpu_detected: true,
     }
 }
 
@@ -204,6 +206,10 @@ fn saved_config_prompts_for_one_key_reload_or_reconfigure() {
         wire_quant: None,
         mtu_upper_bound: None,
         spillover_policy: None,
+        kv_quant: None,
+        vram_budget_mb: None,
+        moe_cpu_repack: None,
+        gpu_keepalive: None,
         updated_at_unix_ms: 1_700_000_000_000,
     };
     save_swarm_config(&dir, &saved).unwrap();
@@ -278,6 +284,10 @@ fn occupied_saved_port_prompts_to_join_local_swarm_with_isolated_data_dir() {
         wire_quant: None,
         mtu_upper_bound: None,
         spillover_policy: None,
+        kv_quant: None,
+        vram_budget_mb: None,
+        moe_cpu_repack: None,
+        gpu_keepalive: None,
         updated_at_unix_ms: 1_700_000_000_000,
     };
     save_swarm_config(&dir, &saved).unwrap();
@@ -375,6 +385,10 @@ fn occupied_saved_port_allows_reconfigure_branch() {
         wire_quant: None,
         mtu_upper_bound: None,
         spillover_policy: None,
+        kv_quant: None,
+        vram_budget_mb: None,
+        moe_cpu_repack: None,
+        gpu_keepalive: None,
         updated_at_unix_ms: 1_700_000_000_000,
     };
     save_swarm_config(&dir, &saved).unwrap();
@@ -429,4 +443,138 @@ fn wizard_from_args_keeps_http_loopback_even_when_quic_is_lan_wildcard() {
     assert_eq!(res.runtime.http_listen_addr, "127.0.0.1:8787");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cpu_only_build_gates_vram_pledge_and_prints_cuda_hint() {
+    let _env = crate::cli::tests::EnvGuard::acquire();
+    let profile = crate::profiler::HardwareProfile {
+        total_ram_mb: 32_768,
+        available_ram_mb: 16_384,
+        cpu_cores: 8,
+        gpus: vec![crate::profiler::GpuInfo {
+            vendor: crate::profiler::GpuVendor::Nvidia,
+            name: "NVIDIA GeForce RTX 4070".to_string(),
+            vram_total_mb: 12_288,
+            vram_free_mb: 11_000,
+            unified_memory: false,
+        }],
+        runtimes: vec![],
+    };
+
+    let cpu_hw = WizardHardwareSummary::from_hardware_profile_with_backend(&profile, false);
+    assert!(!cpu_hw.gpu_backend_compiled);
+    assert!(cpu_hw.nvidia_gpu_detected);
+    assert_eq!(cpu_hw.usable_vram_mb, 0);
+    assert!(cpu_hw.gpu_names[0].contains("CPU-only build"));
+
+    let gpu_hw = WizardHardwareSummary::from_hardware_profile_with_backend(&profile, true);
+    assert!(gpu_hw.gpu_backend_compiled);
+    assert_eq!(gpu_hw.usable_vram_mb, 11_000 - GPU_DISPLAY_RESERVE_MB);
+
+    let dir = temp_test_dir("wizard_cpu_only_nvidia");
+    let sock = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let port = sock.local_addr().unwrap().port();
+    drop(sock);
+    let args = CliArgs::try_parse_from(["harmony"]).unwrap();
+    let opts = WizardRunOpts {
+        data_dir: dir.clone(),
+        base_port: port,
+        http_listen_addr: "127.0.0.1:8787".to_string(),
+        lan_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+        hardware: cpu_hw,
+    };
+    let mut input = Cursor::new(b"1\n2\n1\n1\n1\n".to_vec());
+    let mut output = Vec::new();
+    let res = run_wizard_with_opts(&args, opts, &mut input, &mut output).unwrap();
+    let out_text = String::from_utf8(output).unwrap();
+
+    assert!(
+        out_text.contains("-cuda"),
+        "expected -cuda hint in:\n{out_text}"
+    );
+    assert!(
+        !out_text.contains("GB VRAM"),
+        "must not promise VRAM on CPU-only build:\n{out_text}"
+    );
+    assert_eq!(res.saved.contribute_vram_gb, 0.0);
+    assert_eq!(res.runtime.contribute_vram_gb, Some(0.0));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wizard_optional_advanced_performance_branch_persists_and_applies_all_fields() {
+    let _env = crate::cli::tests::EnvGuard::acquire();
+    let dir = temp_test_dir("wizard_adv_perf");
+    let sock = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let port = sock.local_addr().unwrap().port();
+    drop(sock);
+    let args = CliArgs::try_parse_from(["harmony"]).unwrap();
+
+    // Transcript: Role=1, Model=HF(2), Repo=1, Layers=1, Resources=1, Advanced=y,
+    // kv_quant=turboquant, wire_quant=aswt-int8, spillover=allow-cpu-hot-path,
+    // vram_budget_mb=4096, moe_cpu_repack=force, gpu_keepalive=on.
+    let transcript =
+        "1\n2\n1\n1\n1\ny\nturboquant\naswt-int8\nallow-cpu-hot-path\n4096\nforce\non\n";
+    let mut input = Cursor::new(transcript.as_bytes().to_vec());
+    let mut output = Vec::new();
+    let res = run_wizard_with_opts(
+        &args,
+        sample_opts(dir.clone(), port),
+        &mut input,
+        &mut output,
+    )
+    .unwrap();
+
+    assert_eq!(res.saved.kv_quant, Some(protocol::KvQuantMode::TurboQuant));
+    assert_eq!(res.saved.wire_quant, Some(protocol::WireQuantMode::Int8));
+    assert_eq!(
+        res.saved.spillover_policy,
+        Some(protocol::SpilloverPolicy::AllowCpuHotPath)
+    );
+    assert_eq!(res.saved.vram_budget_mb, Some(4096));
+    assert_eq!(
+        res.saved.moe_cpu_repack,
+        Some(protocol::moe::CpuRepackMode::Force)
+    );
+    assert_eq!(
+        res.saved.gpu_keepalive,
+        Some(crate::gpu_power::GpuKeepaliveMode::On)
+    );
+
+    assert_eq!(res.runtime.kv_quant, protocol::KvQuantMode::TurboQuant);
+    assert_eq!(res.runtime.wire_quant_mode, protocol::WireQuantMode::Int8);
+    assert_eq!(
+        res.runtime.spillover_policy,
+        protocol::SpilloverPolicy::AllowCpuHotPath
+    );
+    assert_eq!(res.runtime.vram_budget_mb, Some(4096));
+    assert_eq!(
+        res.runtime.moe.cpu_repack,
+        protocol::moe::CpuRepackMode::Force
+    );
+    assert_eq!(
+        res.runtime.gpu_keepalive,
+        crate::gpu_power::GpuKeepaliveMode::On
+    );
+
+    // Default 'N' keeps 3-prompt fast path clean with None advanced overrides.
+    let dir_n = temp_test_dir("wizard_adv_default_n");
+    let mut input_n = Cursor::new(b"1\n2\n1\n1\n1\nN\n".to_vec());
+    let mut output_n = Vec::new();
+    let res_n = run_wizard_with_opts(
+        &args,
+        sample_opts(dir_n.clone(), port),
+        &mut input_n,
+        &mut output_n,
+    )
+    .unwrap();
+    assert_eq!(res_n.saved.kv_quant, None);
+    assert_eq!(res_n.saved.vram_budget_mb, None);
+    assert_eq!(res_n.saved.moe_cpu_repack, None);
+    assert_eq!(res_n.saved.gpu_keepalive, None);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir_n);
 }

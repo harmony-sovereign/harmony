@@ -313,6 +313,16 @@ fn compute_role_aware_internal(
     let mut offloaded_experts_ram_bytes = 0u64;
     let mut per_layer_splits = Vec::with_capacity(usize::from(total_slice_layers));
 
+    let moe_layer_count = (slice.start..slice.end)
+        .filter(|&idx| profile.moe_layer(idx).is_some_and(|g| g.is_moe_layer()))
+        .count() as u64;
+    let even_vram_per_moe_layer =
+        if !all_experts_fit_in_vram && replica_slots_per_layer == 0 && moe_layer_count > 1 {
+            Some(remaining_vram / moe_layer_count)
+        } else {
+            None
+        };
+
     for layer_idx in slice.start..slice.end {
         let Some(geom) = profile.moe_layer(layer_idx).filter(|g| g.is_moe_layer()) else {
             let trunk_bytes = profile
@@ -337,8 +347,10 @@ fn compute_role_aware_internal(
         let target_gpu_experts = if all_experts_fit_in_vram || geom.single_expert_bytes == 0 {
             geom.num_experts
         } else {
+            let layer_budget =
+                even_vram_per_moe_layer.map_or(remaining_vram, |even| even.min(remaining_vram));
             let max_fit = u16::try_from(
-                (remaining_vram / geom.single_expert_bytes).min(u64::from(geom.num_experts)),
+                (layer_budget / geom.single_expert_bytes).min(u64::from(geom.num_experts)),
             )
             .unwrap_or(geom.num_experts);
             if replica_slots_per_layer > 0 {

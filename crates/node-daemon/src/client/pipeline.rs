@@ -54,25 +54,39 @@ pub(super) fn resolve_single_stage_timeout(
 /// Choose prefill chunk size dynamically: `64` tokens for `>= 256`-token prompts when any real stage
 /// runs on CPU (so large RAG contexts never stall a single hop), `64` tokens on Wi-Fi/VPN overlays
 /// or `aswt-int8` bursts (`>= 128`-token prompts) for MTU-friendly framing, and `128..=256` otherwise.
+#[cfg(test)]
 pub(super) fn effective_prefill_chunk(
     cfg: &ClientConfig,
     route: &[PeerCapability],
     prompt_len: usize,
 ) -> usize {
-    if cfg.prefill_chunk != 256 {
-        return cfg.prefill_chunk.max(1);
-    }
-    let has_cpu_candle_stage = route.first().is_some_and(|s| s.token_input)
-        && route.iter().any(|s| s.available_vram_mb == 0);
-    if has_cpu_candle_stage && prompt_len >= 256 {
-        return CPU_PREFILL_CHUNK_TOKENS;
-    }
-    let wifi_or_int8 = cfg.mtu_profile != control_plane::MtuProfile::Lan
-        || cfg.wire_quant_mode == protocol::WireQuantMode::Int8;
-    if wifi_or_int8 && prompt_len >= 128 {
-        return CPU_PREFILL_CHUNK_TOKENS;
-    }
-    cfg.prefill_chunk.clamp(128, 256)
+    effective_prefill_chunk_with_retries(cfg, route, prompt_len, 0)
+}
+
+pub(super) fn effective_prefill_chunk_with_retries(
+    cfg: &ClientConfig,
+    route: &[PeerCapability],
+    prompt_len: usize,
+    oom_retries: u32,
+) -> usize {
+    let base = if cfg.prefill_chunk != 256 {
+        cfg.prefill_chunk.max(1)
+    } else {
+        let has_cpu_candle_stage = route.first().is_some_and(|s| s.token_input)
+            && route.iter().any(|s| s.available_vram_mb == 0);
+        if has_cpu_candle_stage && prompt_len >= 256 {
+            CPU_PREFILL_CHUNK_TOKENS
+        } else {
+            let wifi_or_int8 = cfg.mtu_profile != control_plane::MtuProfile::Lan
+                || cfg.wire_quant_mode == protocol::WireQuantMode::Int8;
+            if wifi_or_int8 && prompt_len >= 128 {
+                CPU_PREFILL_CHUNK_TOKENS
+            } else {
+                cfg.prefill_chunk.clamp(128, 256)
+            }
+        }
+    };
+    super::session_gc::clamp_prefill_chunk_for_vram(base, route, oom_retries)
 }
 
 fn classify_anyhow_fault(err: &anyhow::Error) -> control_plane::TransportFaultClass {
@@ -81,7 +95,16 @@ fn classify_anyhow_fault(err: &anyhow::Error) -> control_plane::TransportFaultCl
             return te.fault_class();
         }
     }
-    let msg = format!("{err:#}").to_ascii_lowercase();
+    let msg_raw = format!("{err:#}");
+    if control_plane::is_offset_mismatch_message(&msg_raw) {
+        return control_plane::TransportFaultClass::OffsetMismatch {
+            cache_holds: control_plane::parse_offset_mismatch_cache_holds(&msg_raw),
+        };
+    }
+    if control_plane::is_worker_overload_timeout_message(&msg_raw) {
+        return control_plane::TransportFaultClass::WorkerOverloadTimeout;
+    }
+    let msg = msg_raw.to_ascii_lowercase();
     if msg.contains("layer_mismatch") || msg.contains("layermismatch") {
         return control_plane::TransportFaultClass::HardStageFailure;
     }
@@ -124,6 +147,8 @@ pub(super) struct PipelineOut {
     pub(super) direct_hops: usize,
     /// Stage-to-stage hops relayed through the client/gateway.
     pub(super) relayed_hops: usize,
+    /// Aggregated Hybrid MoE runtime telemetry across traversed stages (if MoE is active).
+    pub(super) moe_telemetry: Option<protocol::moe::MoeTelemetrySnapshot>,
 }
 
 /// A failure being recovered from; completed once the new route is primed.
@@ -156,6 +181,8 @@ pub(super) struct PipelineRun {
     /// Stage caches may hold stale state and must be emptied before replay.
     needs_reset: bool,
     recoveries: u32,
+    oom_retries: u32,
+    lease_tracker: super::session_gc::SessionLeaseTracker,
     pending: Option<PendingFailover>,
     coordinator: SpeculativeCoordinator,
     draft_ctrl: AdaptiveDraftController,
@@ -167,6 +194,7 @@ pub(super) struct PipelineRun {
     tally: Tally,
     hit_stop: bool,
     run: super::RunState,
+    active_session: Option<std::sync::Arc<super::ActiveSessionHandle>>,
     pld_proposer: Option<compute_plane::NgramDraftProposer>,
     pld_throttle: Option<compute_plane::AutoThrottleController>,
     pld_verifier: Option<compute_plane::SpeculativeVerifier>,
@@ -239,6 +267,7 @@ impl SwarmClient {
         draft_probs: &[f32],
         early_exit_sync: Option<&SkippedLayerKvBuffer>,
         early_exit_threshold: f32,
+        terminal_sample: Option<protocol::TerminalSampleParams>,
     ) -> Result<PipelineOut> {
         let can_chain = chained
             && route.len() > 1
@@ -258,6 +287,7 @@ impl SwarmClient {
                     draft_id,
                     draft_probs,
                     early_exit_threshold,
+                    terminal_sample,
                 )
                 .await;
         }
@@ -265,6 +295,7 @@ impl SwarmClient {
         let mut verification = None;
         let mut collected_telemetry = Vec::with_capacity(route.len());
         let mut total_client_net_micros = 0u64;
+        let mut merged_moe: Option<protocol::moe::MoeTelemetrySnapshot> = None;
         for (i, stage) in route.iter().enumerate() {
             let (stage_offset, stage_input) = if let Some(sync) = early_exit_sync {
                 let (off, prepared) = sync.prepare_stage_input(i, activations)?;
@@ -291,12 +322,14 @@ impl SwarmClient {
             let input = trace.is_some().then(|| stage_input.clone());
             let is_last = i + 1 == route.len();
             let verify_here = is_last.then(|| verify.map(<[u32]>::to_vec)).flatten();
-            let rep_pen = if verify_here.is_some() {
+            let terminal_sample_here = is_last.then(|| terminal_sample.clone()).flatten();
+            let needs_terminal_eval = verify_here.is_some() || terminal_sample_here.is_some();
+            let rep_pen = if needs_terminal_eval {
                 repetition_penalty
             } else {
                 1.0
             };
-            let pen_toks = if verify_here.is_some()
+            let pen_toks = if needs_terminal_eval
                 && ((rep_pen - 1.0).abs() > 1e-6 || self.cfg.grammar.is_some())
             {
                 penalty_tokens.to_vec()
@@ -322,13 +355,14 @@ impl SwarmClient {
                 },
                 adapter_id: self.cfg.adapter_id.clone(),
                 early_exit_threshold,
-                grammar: if is_last && verify_here.is_some() {
+                grammar: if is_last && needs_terminal_eval {
                     self.cfg.grammar.clone()
                 } else {
                     None
                 },
                 prompt_token_len: self.cfg.prompt_token_len,
                 wire_dtype: req_wire_dtype,
+                terminal_sample: terminal_sample_here,
             });
             let stage_timeout =
                 resolve_single_stage_timeout(&self.cfg, self.net.transport().request_timeout());
@@ -409,6 +443,7 @@ impl SwarmClient {
                     client_net_micros: total_client_net_micros,
                     direct_hops: 0,
                     relayed_hops: i,
+                    moe_telemetry: resp.moe_telemetry,
                 });
             }
             if verify_here.is_some() && resp.verification.is_none() {
@@ -431,6 +466,12 @@ impl SwarmClient {
             }
             verification = resp.verification;
             activations = resp.activations;
+            if let Some(stage_moe) = resp.moe_telemetry {
+                match merged_moe {
+                    Some(ref mut acc) => acc.merge_stage(&stage_moe),
+                    None => merged_moe = Some(stage_moe),
+                }
+            }
         }
         Ok(PipelineOut {
             activations,
@@ -441,6 +482,7 @@ impl SwarmClient {
             client_net_micros: total_client_net_micros,
             direct_hops: 0,
             relayed_hops: route.len().saturating_sub(1),
+            moe_telemetry: merged_moe,
         })
     }
 
@@ -461,6 +503,7 @@ impl SwarmClient {
         draft_id: Option<DraftId>,
         draft_probs: &[f32],
         early_exit_threshold: f32,
+        terminal_sample: Option<protocol::TerminalSampleParams>,
     ) -> Result<PipelineOut> {
         let first = &route[0];
         let hops: Vec<PipelineHop> = route[1..]
@@ -475,17 +518,19 @@ impl SwarmClient {
         if remote {
             tally.add(&activations);
         }
-        let rep_pen = if verify.is_some() {
+        let needs_terminal_eval = verify.is_some() || terminal_sample.is_some();
+        let rep_pen = if needs_terminal_eval {
             repetition_penalty
         } else {
             1.0
         };
-        let pen_toks =
-            if verify.is_some() && ((rep_pen - 1.0).abs() > 1e-6 || self.cfg.grammar.is_some()) {
-                penalty_tokens.to_vec()
-            } else {
-                Vec::new()
-            };
+        let pen_toks = if needs_terminal_eval
+            && ((rep_pen - 1.0).abs() > 1e-6 || self.cfg.grammar.is_some())
+        {
+            penalty_tokens.to_vec()
+        } else {
+            Vec::new()
+        };
         let req_wire_dtype = self.effective_request_wire_dtype(route);
         let request = Message::ForwardRequest(ForwardRequest {
             session_id: session,
@@ -505,13 +550,14 @@ impl SwarmClient {
             },
             adapter_id: self.cfg.adapter_id.clone(),
             early_exit_threshold,
-            grammar: if verify.is_some() {
+            grammar: if needs_terminal_eval {
                 self.cfg.grammar.clone()
             } else {
                 None
             },
             prompt_token_len: self.cfg.prompt_token_len,
             wire_dtype: req_wire_dtype,
+            terminal_sample,
         });
         // The nested exchange crosses every stage, so it gets a hop budget each.
         let timeout = resolve_chained_forward_timeout(
@@ -568,6 +614,7 @@ impl SwarmClient {
                 client_net_micros,
                 direct_hops: exited_stage.unwrap_or_else(|| route.len().saturating_sub(1)),
                 relayed_hops: 0,
+                moe_telemetry: resp.moe_telemetry,
             });
         }
         if verify.is_some() && resp.verification.is_none() {
@@ -582,6 +629,7 @@ impl SwarmClient {
             client_net_micros,
             direct_hops: route.len().saturating_sub(1),
             relayed_hops: 0,
+            moe_telemetry: resp.moe_telemetry,
         })
     }
 
@@ -644,6 +692,7 @@ impl SwarmClient {
     /// When relaying unchained across multiple stages with multiple chunks, overlaps
     /// micro-batches in wavefront order (`Stage s` handles `B+1` while `Stage s+1`
     /// handles `B`).
+    #[allow(clippy::too_many_arguments)]
     async fn prefill(
         &self,
         route: &[PeerCapability],
@@ -651,9 +700,12 @@ impl SwarmClient {
         tokens: &[u32],
         prefix_offset: u32,
         chained: bool,
+        oom_retries: u32,
         tally: &mut Tally,
+        stage_telemetry: &mut super::StageTelemetryAccumulator,
     ) -> Result<(u32, u32)> {
-        let chunk_size = effective_prefill_chunk(&self.cfg, route, tokens.len());
+        let chunk_size =
+            effective_prefill_chunk_with_retries(&self.cfg, route, tokens.len(), oom_retries);
         let stage_timeout =
             resolve_single_stage_timeout(&self.cfg, self.net.transport().request_timeout());
         let scheduler = AsyncPrefillScheduler::new(chunk_size);
@@ -709,6 +761,7 @@ impl SwarmClient {
                         grammar: None,
                         prompt_token_len: 0,
                         wire_dtype: req_wire_dtype,
+                        terminal_sample: None,
                     });
                     let (net, local, peer, range) = (
                         self.net.clone(),
@@ -808,6 +861,7 @@ impl SwarmClient {
                     grammar: None,
                     prompt_token_len: 0,
                     wire_dtype: req_wire_dtype,
+                    terminal_sample: None,
                 });
                 let stage0_reply = call_stage_within(
                     &self.net,
@@ -828,6 +882,9 @@ impl SwarmClient {
                 self.net
                     .registry()
                     .record_stage_forward(&route[0].peer_id, 1);
+                if !stage0_resp.stage_telemetry.is_empty() {
+                    stage_telemetry.record(route, &stage0_resp.stage_telemetry, 0);
+                }
 
                 let next_stage = &route[1];
                 if self.is_remote(&next_stage.peer_id) {
@@ -850,6 +907,7 @@ impl SwarmClient {
                     grammar: None,
                     prompt_token_len: 0,
                     wire_dtype: req_wire_dtype,
+                    terminal_sample: None,
                 });
                 let net = self.net.clone();
                 let local = self.local.clone();
@@ -873,7 +931,7 @@ impl SwarmClient {
                             short(&next_peer)
                         )
                     })?;
-                    let Message::ForwardResponse(_) = reply else {
+                    let Message::ForwardResponse(resp) = reply else {
                         bail!(
                             "stage {} answered prefill with {:?}",
                             short(&next_peer),
@@ -881,6 +939,7 @@ impl SwarmClient {
                         );
                     };
                     net.registry().record_stage_forward(&next_peer, 1);
+                    let _ = resp;
                     Ok(())
                 }));
                 chunks += 1;
@@ -920,10 +979,11 @@ impl SwarmClient {
                     &[],
                     None,
                     1.0,
+                    None,
                 )
                 .await
                 .with_context(|| format!("prefill chunk {start}..{end}"))?;
-            let _ = out;
+            stage_telemetry.record(route, &out.stage_telemetry, out.client_net_micros);
             chunks += 1;
             if chained && route.len() > 1 {
                 chained_chunks += 1;
@@ -971,6 +1031,7 @@ impl SwarmClient {
             target_tokens,
             drafter,
             &mut None,
+            None,
         )
         .await
     }
@@ -985,6 +1046,7 @@ impl SwarmClient {
         target_tokens: u32,
         drafter: &dyn DraftGenerator,
         on_commit: &mut CommitHook<'_>,
+        active_session: Option<std::sync::Arc<super::ActiveSessionHandle>>,
     ) -> Result<GenerationReport> {
         if prompt.is_empty() {
             bail!("prompt must contain at least one token");
@@ -998,6 +1060,8 @@ impl SwarmClient {
         let mut pre_prefill_chunks = 0u32;
         let mut pre_chained_rounds = 0u32;
         let mut pre_tally = Tally { wire: 0, fp32: 0 };
+
+        let mut pre_stage_telemetry = super::StageTelemetryAccumulator::default();
 
         if cached_prefix_tokens == 0
             && self.cfg.prefill_disagg_threshold > 0
@@ -1018,7 +1082,9 @@ impl SwarmClient {
                                 &prompt[..replay],
                                 0,
                                 prefill_chain,
+                                0,
                                 &mut pre_tally,
+                                &mut pre_stage_telemetry,
                             )
                             .await
                         {
@@ -1056,6 +1122,7 @@ impl SwarmClient {
         }
 
         let mut run = self.begin(active_route.len());
+        run.stage_telemetry = pre_stage_telemetry;
         let _inflight_route = super::InflightRouteGuard::new(
             self.net.clone(),
             active_route.iter().map(|p| p.peer_id.clone()).collect(),
@@ -1074,7 +1141,7 @@ impl SwarmClient {
         let pld_throttle = self.cfg.prompt_lookup.enabled.then(|| {
             compute_plane::AutoThrottleController::for_pld(self.cfg.prompt_lookup.min_accept_rate)
         });
-        let pld_verifier = if self.cfg.prompt_lookup.enabled {
+        let pld_verifier = if self.cfg.prompt_lookup.enabled || drafter.is_synthetic_mock() {
             Some(
                 compute_plane::SpeculativeVerifier::new(
                     compute_plane::SamplingParams {
@@ -1091,6 +1158,8 @@ impl SwarmClient {
         } else {
             None
         };
+        let mut lease_tracker = super::session_gc::SessionLeaseTracker::new();
+        lease_tracker.register_route(session, &active_route);
         let mut st = PipelineRun {
             session,
             route: active_route.clone(),
@@ -1100,6 +1169,8 @@ impl SwarmClient {
             synced: pre_synced,
             needs_reset: false,
             recoveries: 0,
+            oom_retries: 0,
+            lease_tracker,
             pending: None,
             coordinator: SpeculativeCoordinator::new(session),
             draft_ctrl: AdaptiveDraftController::new(self.cfg.draft_k.max(1)),
@@ -1118,6 +1189,7 @@ impl SwarmClient {
             tally: pre_tally,
             hit_stop: false,
             run,
+            active_session,
             pld_proposer,
             pld_throttle,
             pld_verifier,
@@ -1125,14 +1197,104 @@ impl SwarmClient {
 
         let mut transient_retries = 0usize;
         let mut codec_downgraded = false;
+        let mut offset_resets = 0usize;
+        let mut overload_retries = 0usize;
         loop {
+            if st.active_session.as_ref().is_some_and(|h| h.is_cancelled()) {
+                let stale = st.lease_tracker.drain_stale();
+                if !stale.is_empty() {
+                    let _ = super::session_gc::evict_leases_on_network(
+                        &self.net,
+                        self.local.as_ref(),
+                        stale,
+                    )
+                    .await;
+                }
+                return Err(anyhow!("generation cancelled"));
+            }
             match self.step(&mut st, target_tokens, drafter, on_commit).await {
                 Ok(true) => break,
                 Ok(false) => {
                     transient_retries = 0;
+                    overload_retries = 0;
                 }
-                Err(StepError::Fatal(e)) => return Err(e),
+                Err(StepError::Fatal(e)) => {
+                    let stale = st.lease_tracker.drain_stale();
+                    if !stale.is_empty() {
+                        let _ = super::session_gc::evict_leases_on_network(
+                            &self.net,
+                            self.local.as_ref(),
+                            stale,
+                        )
+                        .await;
+                    }
+                    return Err(e);
+                }
                 Err(StepError::Stage(e)) => match classify_anyhow_fault(&e) {
+                    control_plane::TransportFaultClass::OffsetMismatch { cache_holds }
+                        if offset_resets < 1 =>
+                    {
+                        offset_resets += 1;
+                        let old_cached = st.cached_prefix_tokens;
+                        let rewind_to =
+                            (cache_holds as usize).min(st.context.len().saturating_sub(1));
+                        warn!(
+                            session = st.session.0,
+                            old_cached_prefix_tokens = old_cached,
+                            cache_holds = rewind_to,
+                            "worker KV cache offset mismatch; rewinding prefill offset directly over direct chaining"
+                        );
+                        st.cached_prefix_tokens = rewind_to;
+                        st.synced = false;
+                        st.needs_reset = false;
+                        st.chain = self.cfg.direct_chaining && st.route.len() > 1;
+                        st.early_exit_sync =
+                            SkippedLayerKvBuffer::new(st.route.len(), rewind_to as u32);
+                        st.run.report.recovery_reason = Some("offset_mismatch_rewind".to_string());
+                        st.run.report.replayed_tokens = st
+                            .run
+                            .report
+                            .replayed_tokens
+                            .saturating_add(old_cached.saturating_sub(rewind_to) as u32);
+                    }
+                    control_plane::TransportFaultClass::WorkerOverloadTimeout
+                        if overload_retries < 2 =>
+                    {
+                        let dead = self.probe_stages(&st.route).await;
+                        if dead.is_empty() {
+                            let delay =
+                                control_plane::jittered_retry_delay(overload_retries, st.session.0);
+                            overload_retries += 1;
+                            warn!(
+                                attempt = overload_retries,
+                                delay_ms = delay.as_millis() as u64,
+                                session = st.session.0,
+                                cause = %format!("{e:#}"),
+                                "worker handler timed out with all stages alive; retrying with backoff without rebuilding pipeline"
+                            );
+                            st.run.report.recovery_ms += delay.as_secs_f64() * 1000.0;
+                            st.run
+                                .report
+                                .recovery_reason
+                                .get_or_insert_with(|| "worker_overload_timeout".to_string());
+                            tokio::time::sleep(delay).await;
+                        } else {
+                            transient_retries = 0;
+                            overload_retries = 0;
+                            if let Err(err) = self.recover(&mut st, e).await {
+                                let stale = st.lease_tracker.drain_stale();
+                                if !stale.is_empty() {
+                                    let _ = super::session_gc::evict_leases_on_network(
+                                        &self.net,
+                                        self.local.as_ref(),
+                                        stale,
+                                    )
+                                    .await;
+                                }
+                                return Err(err);
+                            }
+                        }
+                    }
                     control_plane::TransportFaultClass::TransientTransport
                         if transient_retries < control_plane::TRANSIENT_RETRY_BACKOFFS_MS.len() =>
                     {
@@ -1159,7 +1321,18 @@ impl SwarmClient {
                     }
                     _ => {
                         transient_retries = 0;
-                        self.recover(&mut st, e).await?;
+                        if let Err(err) = self.recover(&mut st, e).await {
+                            let stale = st.lease_tracker.drain_stale();
+                            if !stale.is_empty() {
+                                let _ = super::session_gc::evict_leases_on_network(
+                                    &self.net,
+                                    self.local.as_ref(),
+                                    stale,
+                                )
+                                .await;
+                            }
+                            return Err(err);
+                        }
                     }
                 },
             }
@@ -1191,6 +1364,7 @@ impl SwarmClient {
                 st.cached_prefix_tokens = 0;
                 st.early_exit_sync.reset(0);
             }
+            let prefill_started = Instant::now();
             let prefix_offset = u32::try_from(cached_prefix)
                 .context("prompt too long")
                 .map_err(StepError::Fatal)?;
@@ -1201,21 +1375,32 @@ impl SwarmClient {
                     &st.context[cached_prefix..replay],
                     prefix_offset,
                     st.chain,
+                    st.oom_retries,
                     &mut st.tally,
+                    &mut st.run.stage_telemetry,
                 )
                 .await
                 .map_err(StepError::Stage)?;
+            st.run.report.prefill_latency_ms += prefill_started.elapsed().as_secs_f64() * 1000.0;
             st.run.report.prefill_chunks += chunks;
             st.run.report.chained_rounds += chained_chunks;
             st.synced = true;
             st.cached_prefix_tokens = replay;
             st.early_exit_sync.set_all_offsets(replay as u32);
             if let Some(pending) = st.pending.take() {
+                let recovered_in = pending.started.elapsed();
+                st.run.report.recovery_ms += recovered_in.as_secs_f64() * 1000.0;
+                st.run.report.replayed_tokens =
+                    st.run.report.replayed_tokens.saturating_add(replay as u32);
+                st.run
+                    .report
+                    .recovery_reason
+                    .get_or_insert_with(|| "stage_failover".to_string());
                 let event = FailoverEvent {
                     failed: pending.failed,
                     replacements: pending.replacements,
                     cause: pending.cause,
-                    recovered_in: pending.started.elapsed(),
+                    recovered_in,
                     replayed_tokens: replay as u32,
                 };
                 warn!(
@@ -1286,25 +1471,25 @@ impl SwarmClient {
                 let probs = vec![1.0_f32; pld_draft.len()];
                 (pld_draft, probs, true)
             }
+        } else if drafter.is_synthetic_mock() && token_input {
+            // Synthetic mock drafters cannot predict real-model tokens; skip drafting
+            // and sample 1 token directly from terminal logits (avoids 2-token decode steps).
+            (Vec::new(), Vec::new(), false)
         } else {
-            let gamma_override = if drafter.is_synthetic_mock() && token_input {
-                Some(1)
-            } else {
-                (self.cfg.adaptive_draft && self.cfg.draft_k > 1).then(|| {
-                    let rtt = self.path_rtt_ms(&st.route);
-                    if self.cfg.specu_progressive {
-                        st.speculation_policy
-                            .recommend_lookahead(SpeculationContext {
-                                round_index: st.round_index,
-                                ewma_rtt_ms: rtt,
-                                rolling_acceptance: st.speculation_policy.rolling_acceptance(),
-                                max_gamma: self.cfg.specu_max_lookahead,
-                            })
-                    } else {
-                        st.draft_ctrl.recommend_gamma(rtt)
-                    }
-                })
-            };
+            let gamma_override = (self.cfg.adaptive_draft && self.cfg.draft_k > 1).then(|| {
+                let rtt = self.path_rtt_ms(&st.route);
+                if self.cfg.specu_progressive {
+                    st.speculation_policy
+                        .recommend_lookahead(SpeculationContext {
+                            round_index: st.round_index,
+                            ewma_rtt_ms: rtt,
+                            rolling_acceptance: st.speculation_policy.rolling_acceptance(),
+                            max_gamma: self.cfg.specu_max_lookahead,
+                        })
+                } else {
+                    st.draft_ctrl.recommend_gamma(rtt)
+                }
+            });
             let draft_batch = self
                 .next_draft_batch(drafter, &mut st.coordinator, &st.context, gamma_override)
                 .await
@@ -1351,6 +1536,13 @@ impl SwarmClient {
         };
         let chained = st.chain && !audited && !st.early_exit_sync.has_pending_catchup();
         let fused = self.cfg.fused_verify && !draft.is_empty();
+        let terminal_sample = draft.is_empty().then(|| protocol::TerminalSampleParams {
+            temperature: self.cfg.temperature,
+            top_p: self.cfg.top_p,
+            top_k: u32::try_from(self.cfg.top_k).unwrap_or(u32::MAX),
+            seed: st.session.0 ^ (st.round_index as u64),
+            top_logprobs: self.cfg.top_logprobs,
+        });
         let pen_tokens = verification_context_tail(
             &st.context,
             self.cfg.repetition_penalty,
@@ -1380,6 +1572,7 @@ impl SwarmClient {
                 &draft_probs,
                 Some(&st.early_exit_sync),
                 early_exit_threshold,
+                terminal_sample,
             )
             .await
             .with_context(|| format!("round {}", st.run.report.rounds))
@@ -1389,6 +1582,9 @@ impl SwarmClient {
             .record(&st.route, &out.stage_telemetry, out.client_net_micros);
         st.run.report.direct_hops += out.direct_hops;
         st.run.report.relayed_hops += out.relayed_hops;
+        if let Some(moe) = out.moe_telemetry {
+            st.run.report.moe_telemetry = moe;
+        }
         if let Some(decision) = out.early_exit {
             let exited_stage = out.exited_stage.unwrap_or(0);
             let new_stage_offset = p.saturating_add(1);
@@ -1457,31 +1653,34 @@ impl SwarmClient {
         }
         let result =
             if draft.is_empty() {
-                // PLD bypassed / no n-gram match on token-input model: sample 1 token directly from terminal logits.
-                let logits_payload = out.activations;
-                let vocab_size =
-                    logits_payload.shape.get(2).copied().ok_or_else(|| {
+                if let Some(ver) = out.verification {
+                    // Terminal stage sampled locally and returned compact VerificationResult.
+                    ver
+                } else {
+                    // Rolling-upgrade fallback: legacy worker returned raw Fp32 logits.
+                    let logits_payload = out.activations;
+                    let vocab_size = logits_payload.shape.get(2).copied().ok_or_else(|| {
                         StepError::Stage(anyhow!("missing vocab dimension in logits"))
                     })? as usize;
-                let logits = logits_payload
-                    .to_f32()
-                    .map_err(|e| StepError::Stage(e.into()))?;
-                let verifier = st
-                    .pld_verifier
-                    .as_mut()
-                    .ok_or_else(|| StepError::Fatal(anyhow!("missing PLD verifier")))?;
-                let outcome = verifier
-                    .verify(&[], &logits, vocab_size, &pen_tokens)
-                    .map_err(|e| StepError::Stage(e.into()))?;
-                let tok =
-                    outcome.emitted_tokens.first().copied().ok_or_else(|| {
+                    let logits = logits_payload
+                        .to_f32()
+                        .map_err(|e| StepError::Stage(e.into()))?;
+                    let verifier = st
+                        .pld_verifier
+                        .as_mut()
+                        .ok_or_else(|| StepError::Fatal(anyhow!("missing PLD verifier")))?;
+                    let outcome = verifier
+                        .verify(&[], &logits, vocab_size, &pen_tokens)
+                        .map_err(|e| StepError::Stage(e.into()))?;
+                    let tok = outcome.emitted_tokens.first().copied().ok_or_else(|| {
                         StepError::Stage(anyhow!("PLD verifier emitted 0 tokens"))
                     })?;
-                VerificationResult {
-                    accepted_count: 0,
-                    batch_size: 0,
-                    correction_token: Some(tok),
-                    output_activations: None,
+                    VerificationResult {
+                        accepted_count: 0,
+                        batch_size: 0,
+                        correction_token: Some(tok),
+                        output_activations: None,
+                    }
                 }
             } else if fused {
                 // The terminal stage already verified: no extra hop.
@@ -1771,7 +1970,14 @@ impl SwarmClient {
             )));
         }
         let detected = st.pending.as_ref().map_or_else(Instant::now, |p| p.started);
-        let is_layer_mismatch = format!("{cause:#}").contains("LayerMismatch");
+        let cause_msg = format!("{cause:#}");
+        let cause_lower = cause_msg.to_ascii_lowercase();
+        if cause_lower.contains("out of memory") || cause_lower.contains("cuda_error_out_of_memory")
+        {
+            st.oom_retries = st.oom_retries.saturating_add(1);
+        }
+        let is_layer_mismatch = cause_msg.contains("LayerMismatch");
+        let is_overload_timeout = control_plane::is_worker_overload_timeout_message(&cause_msg);
 
         let dead = self.probe_stages(&st.route).await;
         for peer in &dead {
@@ -1784,10 +1990,19 @@ impl SwarmClient {
             .route
             .iter()
             .any(|s| self.net.registry().is_quarantined(&s.peer_id));
-        let route_relay_only = !is_layer_mismatch && st.chain && dead.is_empty() && !audit_removed;
+        let route_relay_only = !is_layer_mismatch
+            && !is_overload_timeout
+            && st.chain
+            && dead.is_empty()
+            && !audit_removed;
         if route_relay_only {
             warn!("direct stage chaining failed with all stages alive; relaying via the client");
             st.chain = false;
+            st.run.report.relay_fallback_used = true;
+            st.run
+                .report
+                .recovery_reason
+                .get_or_insert_with(|| "relay_fallback".to_string());
             if st.synced {
                 st.needs_reset = false;
                 st.pending = None;
@@ -1838,12 +2053,36 @@ impl SwarmClient {
         st.route = new_route;
         st.synced = false;
         if st.coordinator.total_verified() == 0 {
-            st.session = next_recovery_session_id(st.session);
+            let old_session = st.session;
+            st.session = next_recovery_session_id(old_session);
+            if let Some(ref handle) = st.active_session {
+                handle.rotate_session(st.session);
+            }
+            let stale = st.lease_tracker.mark_failed_over(
+                old_session,
+                st.session,
+                st.route.iter().map(|s| s.peer_id.clone()),
+            );
+            if !stale.is_empty() {
+                let evicted = super::session_gc::evict_leases_on_network(
+                    &self.net,
+                    self.local.as_ref(),
+                    stale,
+                )
+                .await;
+                debug!(
+                    old_session = old_session.0,
+                    new_session = st.session.0,
+                    evicted,
+                    "evicted stale prefill session leases before failover retry"
+                );
+            }
             st.coordinator = SpeculativeCoordinator::new(st.session);
             st.cached_prefix_tokens = 0;
             st.early_exit_sync = SkippedLayerKvBuffer::new(st.route.len(), 0);
             st.needs_reset = false;
         } else {
+            st.lease_tracker.register_route(st.session, &st.route);
             st.needs_reset = true;
         }
         Ok(())

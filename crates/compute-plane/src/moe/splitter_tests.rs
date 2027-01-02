@@ -293,6 +293,8 @@ fn adversarial_inputs_and_deterministic_tie_breaking_never_panic() {
         activation_xfer_ms_per_token: f64::NEG_INFINITY,
         activation_bounce_base_ms: f64::NAN,
         hysteresis_margin_ms: -1.0,
+        observed_cpu_expert_ms: Some(f64::NAN),
+        observed_gpu_h2d_plus_exec_ms: Some(-2.0),
     };
     let mut splitter = RooflineExpertSplitter::new(adversarial_profile, OffloadMode::Auto);
     assert!(splitter.cost_profile().validate().is_ok());
@@ -498,4 +500,64 @@ fn decision_branch_of_and_zero_byte_tie_break_cover_all_branches() {
         .unwrap();
     assert_eq!(dec.cpu_ram_experts, vec![0, 1]);
     assert!(dec.gpu_pcie_prefetch_experts.is_empty());
+}
+
+#[test]
+fn empirical_observed_latencies_shift_decode_from_cpu_to_gpu_and_sanitize() {
+    let mut profile = OffloadCostProfile::pcie_gen3_x8_default();
+    profile.observed_cpu_expert_ms = Some(1.85);
+    profile.observed_gpu_h2d_plus_exec_ms = Some(0.42);
+    assert!(profile.validate().is_ok());
+
+    let geom = sample_moe_geometry(0, 64, 24 * 1024 * 1024);
+    let split = sample_layer_split(0, 0, 64);
+    let active = [1, 5, 9, 12, 20, 33, 44, 58];
+
+    // Uncalibrated baseline routes most candidates to CPU.
+    let mut uncalibrated = RooflineExpertSplitter::new(
+        OffloadCostProfile::pcie_gen3_x8_default(),
+        OffloadMode::Auto,
+    );
+    let baseline_dec = uncalibrated
+        .split_active_experts(&geom, &split, &active, InferencePhase::Decode, None)
+        .unwrap();
+    assert!(baseline_dec.cpu_ram_experts.len() > baseline_dec.gpu_pcie_prefetch_experts.len());
+
+    // Calibrated with T2 empirical values (CPU=1.85ms, GPU=0.42ms) prefers GPU execution.
+    let mut calibrated = RooflineExpertSplitter::new(profile, OffloadMode::Auto);
+    let calibrated_dec = calibrated
+        .split_active_experts(&geom, &split, &active, InferencePhase::Decode, None)
+        .unwrap();
+    assert!(
+        calibrated_dec.gpu_pcie_prefetch_experts.len() > calibrated_dec.cpu_ram_experts.len(),
+        "expected GPU preference with empirical CPU=1.85ms vs GPU=0.42ms, got gpu={:?} cpu={:?}",
+        calibrated_dec.gpu_pcie_prefetch_experts,
+        calibrated_dec.cpu_ram_experts
+    );
+
+    // EWMA update & sanitization of adversarial observations.
+    calibrated.observe_step_latencies(Some(f64::NAN), Some(-1.0));
+    assert_eq!(calibrated.cost_profile().observed_cpu_expert_ms, Some(1.85));
+    assert_eq!(
+        calibrated.cost_profile().observed_gpu_h2d_plus_exec_ms,
+        Some(0.42)
+    );
+
+    calibrated.observe_step_latencies(Some(2.25), Some(0.50));
+    let updated_cpu = calibrated.cost_profile().observed_cpu_expert_ms.unwrap();
+    let updated_gpu = calibrated
+        .cost_profile()
+        .observed_gpu_h2d_plus_exec_ms
+        .unwrap();
+    assert!(updated_cpu > 1.85 && updated_cpu < 2.25);
+    assert!(updated_gpu > 0.42 && updated_gpu < 0.50);
+
+    // Invalid profile validation rejects NaN/non-positive observed latencies.
+    let mut bad_cpu = OffloadCostProfile::pcie_gen3_x8_default();
+    bad_cpu.observed_cpu_expert_ms = Some(0.0);
+    assert!(bad_cpu.validate().is_err());
+
+    let mut bad_gpu = OffloadCostProfile::pcie_gen3_x8_default();
+    bad_gpu.observed_gpu_h2d_plus_exec_ms = Some(f64::INFINITY);
+    assert!(bad_gpu.validate().is_err());
 }

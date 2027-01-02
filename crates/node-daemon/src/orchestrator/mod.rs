@@ -17,6 +17,9 @@ mod runner;
 pub mod scanner;
 
 #[cfg(test)]
+#[path = "resource_wiring_tests.rs"]
+mod resource_wiring_tests;
+#[cfg(test)]
 mod tests;
 
 use crate::audit_log::spawn_work_receipt_audit_log;
@@ -49,7 +52,9 @@ use latency_engine::ActivationQuantizer;
 pub use membership::{
     compute_auto_layer_gap_diagnostic, format_auto_layer_gap_warning, AutoLayerGapDiagnostic,
 };
-use membership::{node_role, resolve_addr, spawn_load_reporter, spawn_session_reaper};
+use membership::{
+    node_role, resolve_addr, spawn_load_reporter, spawn_membership_supervisor, spawn_session_reaper,
+};
 use protocol::{
     DraftGenerator, ExecutionMode, InferenceEngine, KvMemoryStats, LayerRange, QueryAnswerer,
 };
@@ -150,6 +155,16 @@ pub struct Orchestrator {
     cluster_secret_auto_generated: bool,
     initial_credentials_reveal: bool,
     http_tls_enabled: bool,
+    last_gateway_boot_id: Option<String>,
+    last_plan_epoch: u64,
+    loaded_range: Option<LayerRange>,
+    cluster_model_spec: Option<protocol::ClusterModelSpec>,
+    /// Coordinator-published BLAKE3 root pins for P2P weight-shard transfers
+    /// (`ClusterModelSpec::expected_shard_roots`). Empty = unpinned.
+    coordinator_shard_pins: Vec<protocol::ShardRootPin>,
+    resource_lease: Option<builders::OwnedResourceLease>,
+    resolved_gpu_target: Option<builders::ResolvedGpuTarget>,
+    startup_calibration: Option<crate::gpu_topology::CalibrationMetrics>,
 }
 
 fn validate(config: &Config) -> Result<()> {
@@ -373,7 +388,8 @@ impl Orchestrator {
         {
             config.initial_credentials_reveal = true;
         }
-        let (profile, pledge) = Self::detect_environment(&config).await;
+        let (profile, pledge, resource_lease, resolved_gpu_target, startup_calibration) =
+            Self::detect_environment(&config).await;
         let embedder = rag::build_embedder(&config).await?;
         if config.tokenizer_path.is_none() {
             if let Some(repo_id) = &config.hf_model {
@@ -402,7 +418,17 @@ impl Orchestrator {
             Self::load_knowledge(&config, embedder.as_ref(), built.answerer.as_ref()).await?;
         let drafter = build_drafter(&config, tokenizer.as_ref()).await?;
         Self::launch(
-            config, profile, pledge, built, embedder, knowledge, drafter, tokenizer,
+            config,
+            profile,
+            pledge,
+            resource_lease,
+            resolved_gpu_target,
+            startup_calibration,
+            built,
+            embedder,
+            knowledge,
+            drafter,
+            tokenizer,
         )
         .await
     }
@@ -428,7 +454,8 @@ impl Orchestrator {
     ) -> Result<Self> {
         resolve_rag_privacy_defaults(&mut config);
         validate(&config)?;
-        let (profile, pledge) = Self::detect_environment(&config).await;
+        let (profile, pledge, resource_lease, resolved_gpu_target, startup_calibration) =
+            Self::detect_environment(&config).await;
         let embedder = rag::build_embedder(&config).await?;
         let knowledge = Self::load_knowledge(&config, embedder.as_ref(), answerer.as_ref()).await?;
         let tokenizer = Self::load_tokenizer(&config).await?;
@@ -444,9 +471,20 @@ impl Orchestrator {
             layer_mem_mb: None,
             prefer_lan_fp16,
             max_context_len: None,
+            cluster_model_spec: None,
         };
         Self::launch(
-            config, profile, pledge, built, embedder, knowledge, drafter, tokenizer,
+            config,
+            profile,
+            pledge,
+            resource_lease,
+            resolved_gpu_target,
+            startup_calibration,
+            built,
+            embedder,
+            knowledge,
+            drafter,
+            tokenizer,
         )
         .await
     }
@@ -456,6 +494,9 @@ impl Orchestrator {
         config: Config,
         profile: HardwareProfile,
         pledge: ResourcePledge,
+        resource_lease: Option<builders::OwnedResourceLease>,
+        resolved_gpu_target: Option<builders::ResolvedGpuTarget>,
+        startup_calibration: Option<crate::gpu_topology::CalibrationMetrics>,
         built: BuiltEngine,
         embedder: Arc<dyn EmbeddingProvider>,
         knowledge: Option<Arc<KnowledgeState>>,
@@ -485,6 +526,7 @@ impl Orchestrator {
             layer_mem_mb,
             prefer_lan_fp16,
             max_context_len,
+            cluster_model_spec,
         } = built;
         if let Some(explicit) = config.total_layers {
             if total_layers > 0 && explicit != total_layers {
@@ -740,6 +782,7 @@ impl Orchestrator {
                 .advertise_addr
                 .as_deref()
                 .and_then(control_plane::dialable_addr),
+            wire_quant: Some(config.wire_quant_mode),
             ..NetworkConfig::default()
         };
         let net = ControlPlaneNetwork::start(net_cfg, handler.clone())
@@ -751,6 +794,50 @@ impl Orchestrator {
                 spillover_policy: config.spillover_policy,
                 force_stages: config.force_pipeline_stages,
             });
+        net.registry().configure_coordinator(
+            config.expected_peers,
+            config.plan_debounce_ms,
+            config.rebalance_on_join,
+            config.allow_layer_overlap,
+        );
+        net.registry()
+            .set_coordinator_wire_quant(Some(config.wire_quant_mode));
+        net.registry()
+            .set_coordinator_max_slice_layers(config.max_slice_layers);
+        let coord_objective = match config.planner_objective {
+            protocol::AllocationObjective::Latency => {
+                control_plane::registry::allocation::AllocationObjective::Latency
+            }
+            protocol::AllocationObjective::Throughput => {
+                control_plane::registry::allocation::AllocationObjective::Throughput
+            }
+            protocol::AllocationObjective::Capacity => {
+                control_plane::registry::allocation::AllocationObjective::Capacity
+            }
+        };
+        net.registry().set_coordinator_objective(coord_objective);
+        let effective_cluster_spec = cluster_model_spec
+            .clone()
+            .map(|mut spec| {
+                if let Some(join_hash) = membership::compute_join_model_hash(&config) {
+                    spec.model_hash = join_hash;
+                }
+                spec
+            })
+            .or_else(|| {
+                (total_layers > 0).then(|| {
+                    let model_spec = compute_plane::sizing::ModelMemorySpec::uniform_fallback(
+                        total_layers,
+                        layer_mem_mb.unwrap_or(config.layer_mem_mb),
+                    );
+                    let model_hash = membership::compute_join_model_hash(&config)
+                        .unwrap_or_else(|| "swarm-auto".to_string());
+                    model_spec.to_cluster_spec(model_hash)
+                })
+            });
+        if let Some(ref spec) = effective_cluster_spec {
+            net.registry().set_coordinator_model_spec(spec.clone());
+        }
 
         let cluster_secret_auto_generated = config.cluster_secret_auto_generated;
         let initial_credentials_reveal = config.initial_credentials_reveal;
@@ -780,6 +867,14 @@ impl Orchestrator {
             cluster_secret_auto_generated,
             initial_credentials_reveal,
             http_tls_enabled,
+            last_gateway_boot_id: None,
+            last_plan_epoch: 0,
+            loaded_range: None,
+            cluster_model_spec: effective_cluster_spec,
+            coordinator_shard_pins: Vec::new(),
+            resource_lease,
+            resolved_gpu_target,
+            startup_calibration,
         };
         if let Some(path) = node.config.audit_log_path.clone() {
             let (tx, rx) = mpsc::unbounded_channel();
@@ -808,6 +903,120 @@ impl Orchestrator {
             node.handler.clone(),
             ping,
             shutdown_rx,
+        ));
+        let is_auto_worker = node.config.mode.hosts_layers()
+            && node.config.layers.is_none()
+            && node.config.auto_assign_layers
+            && node.kind != EngineKind::WholeModel
+            && node.kind != EngineKind::TextOnly
+            && (!node.config.bootstrap_peers.is_empty() || !node.config.dns_seed.is_empty())
+            && !(node.config.serve_http && node.config.bootstrap_peers.is_empty());
+        let standby_ctx = if is_auto_worker {
+            let (promote_tx, mut promote_rx) =
+                tokio::sync::mpsc::unbounded_channel::<membership::AutoPlanUpdate>();
+            let eng = engine.clone();
+            let net = node.net.clone();
+            let range_arc = node.range.clone();
+            let handler = node.handler.clone();
+            let total_layers = node.total_layers;
+            let is_candle = node.kind == EngineKind::Candle;
+            let mut sd_rx = node.shutdown_tx.subscribe();
+            node.tasks.push(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        Some(update) = promote_rx.recv() => {
+                            let current = range_arc.read().ok().and_then(|g| *g);
+                            match update {
+                                membership::AutoPlanUpdate::Assign(new_range) => {
+                                    if current == Some(new_range) {
+                                        continue;
+                                    }
+                                    let is_narrow = current.is_some_and(|old| {
+                                        new_range.start >= old.start && new_range.end <= old.end
+                                    });
+                                    let load_res = {
+                                        let mut guard = eng.lock().await;
+                                        if is_narrow {
+                                            guard.narrow_layer_slice(new_range.start, new_range.end).await
+                                        } else {
+                                            guard.load_layer_slice(new_range.start, new_range.end).await
+                                        }
+                                    };
+                                    match load_res {
+                                        Ok(()) => {
+                                            if let Ok(mut slot) = range_arc.write() {
+                                                *slot = Some(new_range);
+                                            }
+                                            if total_layers > 0 {
+                                                handler.set_total_layers(total_layers);
+                                            }
+                                            if let Some(mut cap) = net.local_capability() {
+                                                cap.layer_range = new_range;
+                                                cap.token_input = is_candle && new_range.start == 0;
+                                                if total_layers > 0 {
+                                                    cap.total_layers = Some(total_layers);
+                                                }
+                                                net.set_local_capability(cap);
+                                            }
+                                            let _ = net.register_with_bootstrap().await;
+                                            info!(start = new_range.start, end = new_range.end, "auto worker loaded updated layer slice");
+                                        }
+                                        Err(err) => {
+                                            warn!(error = %err, start = new_range.start, end = new_range.end, "failed to load updated auto layer slice");
+                                        }
+                                    }
+                                }
+                                membership::AutoPlanUpdate::Standby { reason_code, reason } => {
+                                    let Some(old) = current else {
+                                        continue;
+                                    };
+                                    if let Ok(mut slot) = range_arc.write() {
+                                        *slot = None;
+                                    }
+                                    net.disable_local_hosting();
+                                    let _ = net.register_with_bootstrap().await;
+                                    info!(
+                                        old_start = old.start,
+                                        old_end = old.end,
+                                        standby_reason = ?reason_code,
+                                        reason = ?reason,
+                                        "auto worker released layer slice on Standby transition"
+                                    );
+                                }
+                            }
+                        }
+                        _ = sd_rx.changed() => return,
+                    }
+                }
+            }));
+            Some(membership::StandbyPollContext {
+                hardware: builders::build_worker_hardware_telemetry_with_topology(
+                    &node.profile,
+                    &node.pledge,
+                    &node.config,
+                    node.resolved_gpu_target.as_ref(),
+                    node.startup_calibration.as_ref(),
+                ),
+                total_layers_hint: (node.total_layers > 0).then_some(node.total_layers),
+                model_hash: node.config.hf_model.clone(),
+                last_gateway_boot_id: node.last_gateway_boot_id.clone(),
+                last_plan_epoch: node.last_plan_epoch,
+                promote_tx,
+            })
+        } else {
+            None
+        };
+        node.tasks.push(spawn_membership_supervisor(
+            node.net.clone(),
+            node.config.serve_http && node.config.bootstrap_peers.is_empty(),
+            node.config.bootstrap_peers.clone(),
+            node.config.dns_seed.clone(),
+            node.range.clone(),
+            node.knowledge.as_ref().is_some_and(|k| !k.is_empty()),
+            node.config.rag_private,
+            ping,
+            standby_ctx,
+            node.shutdown_tx.subscribe(),
         ));
         if node.config.session_ttl_secs > 0 {
             let ttl = Duration::from_secs(node.config.session_ttl_secs.max(1));
@@ -1119,6 +1328,14 @@ impl Orchestrator {
             self.config.allow_remote_credential_reveal,
         )
         .with_require_auth_agent_card(self.config.require_auth_agent_card)
+        .with_a2a_grpc_url(self.config.a2a_grpc_url.clone())
+        .with_a2a_compat_v03(self.config.a2a_compat_v03)
+        .with_a2a_webhooks(self.config.a2a_webhooks)
+        .with_inference_receipts(
+            self.config.inference_receipts,
+            self.config.eu_ai_act_provenance,
+        )
+        .with_model_provenance(self.config.hf_revision.clone(), None)
         .with_trusted_proxies(
             crate::http_api::parse_trusted_proxies(&self.config.trusted_proxies)
                 .unwrap_or_default(),
@@ -1142,6 +1359,9 @@ impl Orchestrator {
 
     /// Stop background tasks and close every connection.
     pub async fn shutdown(self) {
+        if let Some(ref lease) = self.resource_lease {
+            lease.release();
+        }
         let _ = self.shutdown_tx.send(true);
         for task in self.tasks {
             let _ = tokio::time::timeout(Duration::from_secs(2), task).await;

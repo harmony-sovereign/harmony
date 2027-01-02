@@ -9,6 +9,7 @@ import {
   mustGetElementById,
   readSse,
 } from "../shared/api-client.js";
+import { initThemeSwitcher } from "../shared/theme.js";
 import type {
   ChatCompletionStreamEvent,
   ChatMessage,
@@ -293,14 +294,17 @@ async function refreshMeta(): Promise<void> {
     if (Array.isArray(models.data) && models.data.length > 0 && models.data[0]?.id) {
       model = models.data[0].id;
     }
-    modelEl.textContent = `model: ${model}`;
+    modelEl.textContent = model;
     statusCache = status;
-    peersEl.textContent = `peers: ${status.known_peers ?? "-"}`;
-    layersEl.textContent = `layers: ${status.total_layers ?? "unknown"}`;
+    const nodeCount = Number(status.known_peers ?? 0);
+    peersEl.textContent = `${nodeCount} ${nodeCount === 1 ? "node" : "nodes"}`;
+    const covered = status.layer_coverage?.covered_layers ?? 0;
+    const total = status.total_layers ?? "--";
+    layersEl.textContent = `${covered}/${total} layers`;
     ragMaxContextTokens = Number(status.rag_max_context_tokens) || 1500;
     const ratio = Number(status.kv_compression_ratio || 1.0);
     const qMode = status.kv_quant_mode || "auto";
-    kvBadgeEl.textContent = `KV: ${qMode === "fp16" ? "FP16" : "TurboQuant"} (${ratio.toFixed(2)}x)`;
+    kvBadgeEl.textContent = `${qMode === "fp16" ? "FP16" : "TurboQuant"} ${ratio.toFixed(2)}x`;
     if (status.api_auth_enabled && !getAuthToken()) {
       chatAuth.handleUnauthorized("Bearer token required", true);
     } else if (!status.api_auth_enabled) {
@@ -598,6 +602,7 @@ form.addEventListener("submit", (e) => {
   })();
 });
 
+initThemeSwitcher(document);
 chatAuth.initOnBoot();
 restoreState();
 void sessionStore.hydrate().then((hydrated) => {

@@ -127,6 +127,12 @@ harmony invite --ttl 1h
 harmony --candle-model ./qwen2.5-1.5b/ --layers auto \
         --bootstrap-peers <PEER_ID>@192.168.1.10:7777 contribute
 
+# 5b. Run a local GGUF MoE model (e.g. Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf with tokenizer.json & config.json)
+harmony --candle-model /var/lib/harmony-models/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf \
+        --offload-mode auto --moe-split-mode auto --moe-cpu-repack auto --moe-expert-replicas 2 \
+        --wire-quant aswt-int8 --spillover-policy gpu-preferred --no-lan-discovery \
+        --layers auto serve --http-listen-addr 127.0.0.1:8787
+
 # 6. Serve the OpenAI-compatible HTTP gateway, Web UI, and Prometheus /metrics
 harmony --bootstrap-peers <PEER_ID>@192.168.1.10:7777 serve --http-listen-addr 127.0.0.1:8787
 
@@ -205,7 +211,7 @@ flowchart TB
         CACHE --> RLM
     end
 
-    subgraph Mesh["Mutual-TLS QUIC Mesh (UDP :7777, WIRE_VERSION = 5, ASWT Binary Frames)"]
+    subgraph Mesh["Mutual-TLS QUIC Mesh (UDP :7777, WIRE_VERSION = 6, ASWT Binary Frames)"]
         W0["Tensor-Slice Worker 1<br/>(contribute [0..14) · CandleSliceBackend)"]
         W1["Tensor-Slice Worker 2<br/>(contribute [14..28) · Fused Verify + Early Exit)"]
         EMB["Embedded Rust Contributor<br/>(harmony-node · In-Process Silo)"]
@@ -227,7 +233,7 @@ flowchart TB
     EMB --- S2
 ```
 
-For full protocol specifications — including `ASWT` zero-copy binary framing (`WIRE_VERSION = 5`), `DISCO` progressive speculation, `KVCompass`, P/D disaggregation, hot-swappable LoRA/DoRA streaming, sub-1.5s churn failover, and history-primed Byzantine execution audits — see [`ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`crates/protocol`](crates/protocol).
+For full protocol specifications — including `ASWT` zero-copy binary framing (`WIRE_VERSION = 6`), `DISCO` progressive speculation, `KVCompass`, P/D disaggregation, hot-swappable LoRA/DoRA streaming, sub-1.5s churn failover, and history-primed Byzantine execution audits — see [`ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`crates/protocol`](crates/protocol).
 
 ---
 
@@ -490,6 +496,12 @@ kubectl apply -k deploy/k8s/
 
 - **Gateway HTTPS & Probes:** [`deploy/k8s/gateway-deployment.yaml`](deploy/k8s/gateway-deployment.yaml) mounts `harmony-gateway-tls` (`optional: false`) at `/var/run/secrets/harmony-tls`, passes `--http-tls-cert` / `--http-tls-key`, and configures `scheme: HTTPS` on `/healthz` and `/readyz` so Bearer tokens and prompts are never sent in cleartext on the LAN.
 - **Persistent `HARMONY_API_KEY` vs. QUIC Join Secret:** `harmony-cluster` stores both `cluster-secret` (QUIC mesh admission proof) and `api-key` (`HARMONY_API_KEY`, `optional: false`). Pinning `api-key` in the Secret preserves the same Bearer token across pod restarts without breaking saved browser `localStorage` tokens or needing `--rotate-token`. Inspect the active key with `kubectl get secret harmony-cluster -o jsonpath='{.data.api-key}' | base64 -d`.
+- **Hybrid K3s + Windows Multi-GPU Workflow (`rebalance-on-join=false`):**
+  - **K3s Gateway (`harmony-gateway`):** Serves QUIC mesh (`7777`) and HTTP API/dashboard (`8787`, `/readyz`, `/v1/swarm/status`, `/v1/models`, `/v1/chat/completions`), loading local GGUF (with `tokenizer.json` and `config.json` in the same directory) from its PVC.
+  - **K3s CPU Worker (`harmony-worker`):** Mounts `/var/lib/harmony-models` read-only with a unique `mountPath` (remove any conflicting `/models` mount before patching) and acts as a CPU worker or `Standby` peer when GPUs cover all layers.
+  - **Windows Multi-GPU Workers:** Run one `harmony.exe` process per GPU using distinct `--listen-addr` ports (`7777`, `7778`), separate `--data-dir` paths, `--gpu-index 0` / `--gpu-index 1`, `--no-lan-discovery`, and MoE/offload flags (`--offload-mode auto --moe-split-mode auto --moe-cpu-repack auto --moe-expert-replicas 2 --wire-quant aswt-int8 --spillover-policy gpu-preferred`).
+  - **Startup Order (`rebalance-on-join=false`):** (1) Start/restart `harmony-gateway` (with `harmony-worker` scaled to `0` if you want GPUs to lead); (2) start the Windows GPU workers and wait for `connected to bootstrap peer`; (3) scale `harmony-worker` to `1` once GPU workers are connected so `plan_epoch=1` converges cleanly with `overlaps=0, gaps=0`.
+  - **Quick Verification:** Check `Cluster Plan Table` in gateway logs, then verify `/readyz`, `/v1/swarm/status`, and a `/v1/chat/completions` smoke test (see [`docs/CLI.md` Recipe F](docs/CLI.md#recipe-f--verified-3-node-hybrid-k3s--windows-dual-gpu-pipeline-qwenqwen25-coder-15b-instruct)).
 - **Idle / Scale-to-Zero:** To park cluster workloads when idle, run `kubectl scale deploy/harmony-gateway --replicas=0` and `kubectl scale statefulset/harmony-worker --replicas=0` (or press `s` → `0` in `k9s`).
 
 See [`deploy/k8s`](deploy/k8s) and [`deploy/scripts/tune-host-network.sh`](deploy/scripts/tune-host-network.sh) for secret, peer-allowlist, and kernel sysctl configuration.
@@ -563,7 +575,8 @@ See [`deploy/k8s`](deploy/k8s) and [`deploy/scripts/tune-host-network.sh`](deplo
 3. **Gateway `/readyz` stays `503 warming_up` (off-by-one layer gap):** `--layers START-END` uses half-open `[start, end)` intervals (e.g., `0-8`, `8-20`, `20-28` for a 28-layer model). Passing `20-28` and `21-28` or skipping a boundary leaves layer `20` uncovered. Note that `harmony-gateway` (`serve`) does not host compute layers by default.
 4. **Hugging Face `revision="main"` warning or weight/tokenizer drift:** Always pin `--hf-revision <40-char SHA>` (for `Qwen/Qwen2.5-Coder-1.5B-Instruct`: `2e1fd397ee46e1388853d2af2c993145b0f1098a`) across all nodes so every worker loads the identical checkpoint and tokenizer.
 5. **Choosing CPU vs CUDA release binaries (or Apple Metal):** Standard `harmony-{windows,linux,macos}-*` binaries run pure-Rust CPU inference out of the box with zero GPU drivers required. Prebuilt CUDA 12.6 bundles (`harmony-x86_64-pc-windows-msvc-cuda12.zip` and `harmony-x86_64-unknown-linux-gnu-cuda12.tar.gz`) require NVIDIA drivers (no local CUDA Toolkit or VS Build Tools needed); Apple Silicon GPU acceleration builds from source with `cargo build --release --features node-daemon/metal`.
-6. **Release workflow & tag hygiene (`v0.1.2`+):** [`.github/workflows/release.yml`](.github/workflows/release.yml) uses `continue-on-error: true` on the `Trigger website_swarm rebuild on release` step (`peter-evans/repository-dispatch` `v4.0.1`) so an expired `WEBSITE_DISPATCH_TOKEN` cannot block npm, PyPI, or crates.io publishing. Never move or force-push existing release tags (`v0.1.2`, etc.)—always cut a new patch tag for fixes.
+6. **Multi-GPU VRAM pledging & `Standby` `plan_epoch` updates:** On hosts with multiple GPUs, automatic VRAM pledging currently sums free VRAM across detected GPUs even when targeting a single `--gpu-index`; balance slices manually with `--layers` ranges or `--contribute-vram-gb` if needed. Additionally, peers that initially join as `Standby` under `--rebalance-on-join=false` may need a restart to pick up a later `plan_epoch` assignment after a coordinator replan.
+7. **Release workflow & tag hygiene (`v0.1.2`+):** [`.github/workflows/release.yml`](.github/workflows/release.yml) uses `continue-on-error: true` on the `Trigger website_swarm rebuild on release` step (`peter-evans/repository-dispatch` `v4.0.1`) so an expired `WEBSITE_DISPATCH_TOKEN` cannot block npm, PyPI, or crates.io publishing. Never move or force-push existing release tags (`v0.1.2`, etc.)—always cut a new patch tag for fixes.
 
 ---
 

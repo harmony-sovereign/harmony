@@ -51,6 +51,8 @@ impl StreamClass {
             | Message::Error(_)
             | Message::SplitSliceRequest(_)
             | Message::SplitSliceResponse(_)
+            | Message::GetClusterAssignmentRequest(_)
+            | Message::ClusterAssignmentResponse(_)
             | Message::PublishCentroids(_) => Self::Control,
 
             Message::ForwardRequest(_)
@@ -178,12 +180,14 @@ impl FromStr for MtuProfile {
     }
 }
 
-/// Fault classification separating transient Wi-Fi loss from codec mismatches
-/// and hard stage failures.
+/// Fault classification separating transient Wi-Fi loss from codec mismatches,
+/// session KV offset desyncs, worker overload timeouts, and hard stage failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TransportFaultClass {
     TransientTransport,
     CodecMismatch,
+    OffsetMismatch { cache_holds: u32 },
+    WorkerOverloadTimeout,
     HardStageFailure,
 }
 
@@ -196,6 +200,17 @@ pub fn classify_transport_error(err: &TransportError) -> TransportFaultClass {
         }
         TransportError::Io(_) => TransportFaultClass::TransientTransport,
         TransportError::Codec(_) => TransportFaultClass::CodecMismatch,
+        TransportError::Remote { message, .. } if is_offset_mismatch_message(message) => {
+            TransportFaultClass::OffsetMismatch {
+                cache_holds: parse_offset_mismatch_cache_holds(message),
+            }
+        }
+        TransportError::Remote {
+            code: RpcErrorCode::Internal,
+            message,
+        } if is_worker_overload_timeout_message(message) => {
+            TransportFaultClass::WorkerOverloadTimeout
+        }
         TransportError::Remote {
             code: RpcErrorCode::BadRequest,
             message,
@@ -208,6 +223,34 @@ pub fn classify_transport_error(err: &TransportError) -> TransportFaultClass {
         | TransportError::Remote { .. }
         | TransportError::Closed => TransportFaultClass::HardStageFailure,
     }
+}
+
+/// Returns `true` when `message` describes a worker KV `OffsetMismatch`.
+pub fn is_offset_mismatch_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("offsetmismatch") || lower.contains("offset mismatch")
+}
+
+/// Parse `cache holds <N> tokens` from an `OffsetMismatch` error message, defaulting to `0`.
+pub fn parse_offset_mismatch_cache_holds(message: &str) -> u32 {
+    let lower = message.to_ascii_lowercase();
+    let Some(idx) = lower.find("cache holds") else {
+        return 0;
+    };
+    let rest = &lower[idx + "cache holds".len()..];
+    rest.split_whitespace()
+        .next()
+        .and_then(|tok| {
+            tok.trim_matches(|c: char| !c.is_ascii_digit())
+                .parse::<u32>()
+                .ok()
+        })
+        .unwrap_or(0)
+}
+
+/// Returns `true` when `message` describes a worker-side `handler timed out` overload.
+pub fn is_worker_overload_timeout_message(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("handler timed out")
 }
 
 fn is_codec_mismatch_message(message: &str) -> bool {

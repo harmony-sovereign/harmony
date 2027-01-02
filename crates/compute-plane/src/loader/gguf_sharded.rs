@@ -34,6 +34,7 @@ pub struct GgufShardedWeights {
     shards: Vec<GgufShard>,
     tensor_to_shard: HashMap<String, usize>,
     format: ModelArtifactFormat,
+    storage_mode: GgufStorageMode,
 }
 
 /// Parse a llama.cpp split-shard filename like `model-00001-of-00003.gguf` into
@@ -228,6 +229,7 @@ impl GgufShardedWeights {
                 shards,
                 tensor_to_shard,
                 format,
+                storage_mode: security.gguf_storage_mode,
             },
             cfg,
         ))
@@ -318,6 +320,100 @@ impl GgufShardedWeights {
             .find(|t| t.name == name)
             .ok_or_else(|| CandleError::Weights(format!("missing validated tensor {name}")))?;
         Ok((shard, info))
+    }
+
+    /// Slice a single expert's quantized bytes `[out_dim, in_dim]` from a 3D stacked GGUF tensor
+    /// (`[num_experts, out_dim, in_dim]` in Candle dim order), or read a 2D split expert tensor.
+    fn read_expert_raw(
+        &self,
+        stacked_name: &str,
+        split_name: &str,
+        expert_idx: usize,
+        num_experts: usize,
+    ) -> CResult<Option<crate::candle_backend::weights::RawQuantizedExpert>> {
+        if self.contains(stacked_name) {
+            let (shard, info) = self.find_tensor(stacked_name)?;
+            if info.dims.len() != 3 {
+                return Err(CandleError::Weights(format!(
+                    "stacked expert tensor '{stacked_name}' expected 3 dims, got {:?}",
+                    info.dims
+                )));
+            }
+            let (stacked_experts, out_dim, in_dim) = (info.dims[0], info.dims[1], info.dims[2]);
+            if stacked_experts != num_experts || expert_idx >= num_experts {
+                return Err(CandleError::Weights(format!(
+                    "expert index {expert_idx} out of bounds for '{stacked_name}' (stacked_experts={stacked_experts}, expected={num_experts})"
+                )));
+            }
+            let block_size = info.ggml_dtype.block_size();
+            let type_size = info.ggml_dtype.type_size();
+            if block_size == 0 || !in_dim.is_multiple_of(block_size) {
+                return Err(CandleError::Weights(format!(
+                    "expert tensor '{stacked_name}' in_dim {in_dim} not divisible by block_size {block_size}"
+                )));
+            }
+            let row_bytes = (in_dim / block_size)
+                .checked_mul(type_size)
+                .ok_or_else(|| CandleError::Weights("expert row_bytes overflow".into()))?;
+            let expert_bytes = out_dim
+                .checked_mul(row_bytes)
+                .ok_or_else(|| CandleError::Weights("expert byte size overflow".into()))?;
+            let expected_total = (num_experts as u64)
+                .checked_mul(expert_bytes as u64)
+                .ok_or_else(|| {
+                    CandleError::Weights("stacked expert total bytes overflow".into())
+                })?;
+            if info.byte_len != expected_total {
+                return Err(CandleError::Weights(format!(
+                    "stacked expert tensor '{stacked_name}' byte_len {} != num_experts({num_experts}) * expert_bytes({expert_bytes})",
+                    info.byte_len
+                )));
+            }
+            let expert_offset = (expert_idx as u64)
+                .checked_mul(expert_bytes as u64)
+                .ok_or_else(|| CandleError::Weights("expert byte offset overflow".into()))?;
+            let abs_start = shard
+                .header
+                .data_start
+                .checked_add(info.offset)
+                .and_then(|v| v.checked_add(expert_offset))
+                .ok_or_else(|| CandleError::Weights("expert absolute offset overflow".into()))?;
+            let bytes = read_shard_bytes(shard, abs_start, expert_bytes)?;
+            return Ok(Some(crate::candle_backend::weights::RawQuantizedExpert {
+                ggml_dtype: info.ggml_dtype,
+                rows: out_dim,
+                cols: in_dim,
+                bytes,
+            }));
+        }
+
+        if self.contains(split_name) {
+            let (shard, info) = self.find_tensor(split_name)?;
+            if info.dims.len() != 2 {
+                return Err(CandleError::Weights(format!(
+                    "split expert tensor '{split_name}' expected 2 dims, got {:?}",
+                    info.dims
+                )));
+            }
+            let (out_dim, in_dim) = (info.dims[0], info.dims[1]);
+            let byte_len = usize::try_from(info.byte_len).map_err(|_| {
+                CandleError::Weights("split expert byte_len overflows usize".into())
+            })?;
+            let abs_start = shard
+                .header
+                .data_start
+                .checked_add(info.offset)
+                .ok_or_else(|| CandleError::Weights("split expert offset overflow".into()))?;
+            let bytes = read_shard_bytes(shard, abs_start, byte_len)?;
+            return Ok(Some(crate::candle_backend::weights::RawQuantizedExpert {
+                ggml_dtype: info.ggml_dtype,
+                rows: out_dim,
+                cols: in_dim,
+                bytes,
+            }));
+        }
+
+        Ok(None)
     }
 }
 
@@ -477,5 +573,41 @@ impl WeightSource for GgufShardedWeights {
         let mut cursor = Cursor::new(&packed[..]);
         let q = synth.read(&mut cursor, 0, device)?;
         Ok(Some(q.dequantize(device)?))
+    }
+
+    fn gguf_storage_mode(&self) -> Option<GgufStorageMode> {
+        Some(self.storage_mode)
+    }
+
+    fn load_expert_raw(
+        &self,
+        stacked_name: &str,
+        split_name: &str,
+        expert_idx: usize,
+        num_experts: usize,
+    ) -> CResult<Option<crate::candle_backend::weights::RawQuantizedExpert>> {
+        self.read_expert_raw(stacked_name, split_name, expert_idx, num_experts)
+    }
+
+    fn load_expert_qmatmul(
+        &self,
+        stacked_name: &str,
+        split_name: &str,
+        expert_idx: usize,
+        num_experts: usize,
+        device: &Device,
+    ) -> CResult<Option<QMatMul>> {
+        let Some(raw) = self.read_expert_raw(stacked_name, split_name, expert_idx, num_experts)?
+        else {
+            return Ok(None);
+        };
+        let synth = gguf_file::TensorInfo {
+            ggml_dtype: raw.ggml_dtype,
+            shape: Shape::from_dims(&[raw.rows, raw.cols]),
+            offset: 0,
+        };
+        let mut cursor = Cursor::new(&raw.bytes[..]);
+        let q = synth.read(&mut cursor, 0, device)?;
+        Ok(Some(QMatMul::from_qtensor(q)?))
     }
 }

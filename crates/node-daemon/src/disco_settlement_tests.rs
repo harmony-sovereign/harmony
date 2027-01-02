@@ -48,6 +48,7 @@ async fn test_duplicate_draft_id_forward_and_commit_are_idempotent() {
         grammar: None,
         prompt_token_len: 0,
         wire_dtype: None,
+        terminal_sample: None,
     });
 
     let first_reply = h.handle(&from, fwd.clone()).await;
@@ -90,6 +91,7 @@ async fn test_duplicate_draft_id_forward_and_commit_are_idempotent() {
         grammar: None,
         prompt_token_len: 0,
         wire_dtype: None,
+        terminal_sample: None,
     });
     assert!(
         matches!(h.handle(&from, next_fwd).await, Message::ForwardResponse(_)),

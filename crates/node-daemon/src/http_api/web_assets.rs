@@ -55,6 +55,10 @@ pub(super) async fn serve_asset(Path(path): Path<String>) -> Response {
             "text/css; charset=utf-8",
             include_str!("../../web/shared/theme.css"),
         ),
+        "shared/theme-boot.js" => asset_response(
+            "application/javascript; charset=utf-8",
+            include_str!("../../web/shared/theme-boot.js"),
+        ),
         "chat/chat.css" => asset_response(
             "text/css; charset=utf-8",
             include_str!("../../web/chat/chat.css"),

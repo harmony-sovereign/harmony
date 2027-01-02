@@ -146,7 +146,7 @@ fn short_gpu_label(name: &str) -> &str {
 }
 
 pub fn should_supervise_multi_gpu(config: &Config, eligible_gpu_count: usize) -> bool {
-    config.mode == NodeMode::SwarmNode
+    matches!(config.mode, NodeMode::SwarmNode | NodeMode::Hybrid)
         && !config.supervisor_child
         && !config.no_multi_gpu
         && eligible_gpu_count >= 2
@@ -271,7 +271,17 @@ pub fn build_child_command_spec(
     if !config.lan_discovery || (is_secondary_worker && !config.bootstrap_peers.is_empty()) {
         args.push("--no-lan-discovery".to_string());
     }
-    args.push("contribute".to_string());
+    if config.mode == NodeMode::Hybrid && !is_secondary_worker && config.serve_http {
+        if let Some(api_key_file) = &config.api_key_file {
+            args.push("--api-key-file".to_string());
+            args.push(api_key_file.display().to_string());
+        }
+        args.push("serve".to_string());
+        args.push("--http-listen-addr".to_string());
+        args.push(config.http_listen_addr.clone());
+    } else {
+        args.push("contribute".to_string());
+    }
 
     let mut env = vec![
         (

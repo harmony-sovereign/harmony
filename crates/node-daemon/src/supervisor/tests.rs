@@ -294,6 +294,9 @@ fn test_should_supervise_triggers_only_on_multi_gpu_contribute_and_never_in_supe
     assert!(!should_supervise_multi_gpu(&cfg, 0));
 
     cfg.mode = NodeMode::Hybrid;
+    assert!(should_supervise_multi_gpu(&cfg, 2));
+
+    cfg.mode = NodeMode::Client;
     assert!(!should_supervise_multi_gpu(&cfg, 2));
 
     cfg.mode = NodeMode::SwarmNode;
@@ -1245,4 +1248,62 @@ fn partitioner_role_aware_pins_hot_trunks_across_n_gpus() {
             .is_err());
         }
     }
+}
+
+#[test]
+fn test_gate_cpu_only_multi_gpu_blocks_fan_out_without_compiled_backend() {
+    let gpus = parse_extended_nvidia_smi(sample_dual_gpus_stdout());
+    assert!(!super::gate_cpu_only_multi_gpu(&gpus, false));
+    assert!(!super::gate_cpu_only_multi_gpu(&[], false));
+    assert!(super::gate_cpu_only_multi_gpu(&gpus, true));
+}
+
+#[test]
+fn test_hybrid_multi_gpu_attaches_serve_http_only_to_gpu0_and_worker_to_gpu1() {
+    use super::partitioner::{plan_multi_gpu_slices, MultiGpuPartitionInput};
+    use super::process::build_child_command_spec;
+    use crate::cli::{Config, NodeMode};
+    use protocol::LayerRange;
+    use std::path::PathBuf;
+
+    let gpus = parse_extended_nvidia_smi(sample_dual_gpus_stdout());
+    let assignments = plan_multi_gpu_slices(&MultiGpuPartitionInput {
+        gpus,
+        headroom_mb: 768,
+        requested_range: Some(LayerRange { start: 0, end: 28 }),
+        layer_mem_mb: Some(128),
+        max_slice_layers: None,
+        ..MultiGpuPartitionInput::default()
+    })
+    .unwrap();
+    let cfg = Config {
+        mode: NodeMode::Hybrid,
+        serve_http: true,
+        http_listen_addr: "127.0.0.1:8787".to_string(),
+        ..Config::default()
+    };
+
+    let spec0 = build_child_command_spec(
+        &cfg,
+        &assignments[0],
+        "0.0.0.0:7777".parse().unwrap(),
+        PathBuf::from("/tmp/harmony-hybrid").as_path(),
+        false,
+    );
+    let spec1 = build_child_command_spec(
+        &cfg,
+        &assignments[1],
+        "0.0.0.0:7778".parse().unwrap(),
+        PathBuf::from("/tmp/harmony-hybrid").as_path(),
+        true,
+    );
+
+    assert!(spec0.args.contains(&"serve".to_string()));
+    assert!(spec0.args.contains(&"--http-listen-addr".to_string()));
+    assert!(spec0.args.contains(&"127.0.0.1:8787".to_string()));
+    assert!(!spec0.args.contains(&"contribute".to_string()));
+
+    assert!(spec1.args.contains(&"contribute".to_string()));
+    assert!(!spec1.args.contains(&"serve".to_string()));
+    assert!(!spec1.args.contains(&"--http-listen-addr".to_string()));
 }

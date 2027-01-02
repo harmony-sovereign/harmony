@@ -41,6 +41,7 @@ pub mod early_exit_sync;
 mod pd_disagg;
 mod pipeline;
 pub mod route_pin;
+pub mod session_gc;
 mod whole_model;
 
 #[cfg(test)]
@@ -133,6 +134,8 @@ pub struct ClientConfig {
     pub top_p: f32,
     /// Top-k cutoff (`0` = disabled).
     pub top_k: usize,
+    /// Optional number of top-k logprobs to request from terminal sampling.
+    pub top_logprobs: Option<u8>,
 }
 
 impl Default for ClientConfig {
@@ -175,9 +178,66 @@ impl Default for ClientConfig {
             temperature: 0.0,
             top_p: 1.0,
             top_k: 0,
+            top_logprobs: None,
         }
     }
 }
+/// Shared handle between HTTP request handlers (`chat.rs`) and `PipelineRun`
+/// so failover session rotations (`recover()`) are always cancelled when the
+/// client disconnects.
+#[derive(Debug)]
+pub struct ActiveSessionHandle {
+    target: std::sync::Mutex<Option<GenerationTarget>>,
+    sessions: std::sync::Mutex<Vec<SessionId>>,
+    cancelled: std::sync::atomic::AtomicBool,
+}
+
+impl ActiveSessionHandle {
+    pub fn new(target: GenerationTarget, initial_session: SessionId) -> Self {
+        Self {
+            target: std::sync::Mutex::new(Some(target)),
+            sessions: std::sync::Mutex::new(vec![initial_session]),
+            cancelled: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub fn rotate_session(&self, new_session: SessionId) {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !sessions.contains(&new_session) {
+            sessions.push(new_session);
+        }
+    }
+
+    pub fn mark_cancelled(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn take_for_cancel(&self) -> Option<(GenerationTarget, Vec<SessionId>)> {
+        self.mark_cancelled();
+        let target = self
+            .target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()?;
+        let sessions = {
+            let mut guard = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        Some((target, sessions))
+    }
+}
+
 /// Where a generation runs.
 #[derive(Debug, Clone)]
 pub enum GenerationTarget {
@@ -267,6 +327,24 @@ pub struct GenerationReport {
     pub draft_steps: u64,
     /// Steps where PLD drafting was bypassed (auto-throttled or no n-gram match).
     pub draft_bypassed_steps: u64,
+    /// Aggregated Hybrid MoE runtime telemetry across traversed stages.
+    pub moe_telemetry: protocol::moe::MoeTelemetrySnapshot,
+    /// Time spent waiting in the gateway admission queue (ms).
+    pub queue_wait_ms: f64,
+    /// Time spent in failover / offset-mismatch / overload recovery (ms).
+    pub recovery_ms: f64,
+    /// Reason for recovery if any occurred.
+    pub recovery_reason: Option<String>,
+    /// Tokens replayed during prefill recovery or offset-mismatch rewind.
+    pub replayed_tokens: u32,
+    /// Whether direct stage chaining downgraded to client relay fallback.
+    pub relay_fallback_used: bool,
+    /// Time spent in prefill (ms).
+    pub prefill_latency_ms: f64,
+    /// Time spent in decode rounds after prefill (ms).
+    pub decode_latency_ms: f64,
+    /// Post-prefill decode throughput (`tokens / decode_latency_s`).
+    pub decode_tokens_per_second: f64,
 }
 
 /// Aggregated per-stage compute, network RTT, and wire quantization metrics for a [`GenerationReport`].
@@ -811,9 +889,10 @@ impl SwarmClient {
                     }
                 }
             }
-        } else if route.first().is_some_and(|s| s.token_input) {
-            Some(self.cfg.wire_dtype)
         } else {
+            // Do not force `F16` onto downstream worker-to-worker hops when neither
+            // `--wire-dtype` nor `--wire-quant` was explicitly requested; let each
+            // stage negotiate per-hop via `WireCodecNegotiator`.
             None
         }
     }
@@ -1268,6 +1347,16 @@ impl SwarmClient {
             .sum();
         run.report.wire_quant_used = run.stage_telemetry.wire_quant_used();
         run.report.stage_metrics = run.stage_telemetry.stages;
+        let total_ms = run.report.elapsed.as_secs_f64() * 1000.0;
+        let accounted_non_decode_ms = run.report.prefill_latency_ms + run.report.recovery_ms;
+        if run.report.decode_latency_ms <= 0.0 && total_ms > accounted_non_decode_ms {
+            run.report.decode_latency_ms = (total_ms - accounted_non_decode_ms).max(0.0);
+        }
+        run.report.decode_tokens_per_second = if run.report.decode_latency_ms > 0.0 {
+            run.report.tokens.len() as f64 / (run.report.decode_latency_ms / 1000.0)
+        } else {
+            0.0
+        };
         run.report
     }
 
@@ -1372,7 +1461,34 @@ impl SwarmClient {
         cached_prefix_tokens: usize,
         target_tokens: u32,
         drafter: &dyn DraftGenerator,
+        on_commit: CommitHook<'_>,
+    ) -> Result<GenerationReport> {
+        self.generate_with_commit_hook_and_cached_prefix_tracked(
+            target,
+            session,
+            prompt,
+            cached_prefix_tokens,
+            target_tokens,
+            drafter,
+            on_commit,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`generate_with_commit_hook_and_cached_prefix`](Self::generate_with_commit_hook_and_cached_prefix),
+    /// but keeps an [`ActiveSessionHandle`] synchronized across failover session rotations.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn generate_with_commit_hook_and_cached_prefix_tracked(
+        &self,
+        target: &GenerationTarget,
+        session: SessionId,
+        prompt: &[u32],
+        cached_prefix_tokens: usize,
+        target_tokens: u32,
+        drafter: &dyn DraftGenerator,
         mut on_commit: CommitHook<'_>,
+        active_session: Option<Arc<ActiveSessionHandle>>,
     ) -> Result<GenerationReport> {
         match target {
             GenerationTarget::Pipeline(route) => {
@@ -1384,6 +1500,7 @@ impl SwarmClient {
                     target_tokens,
                     drafter,
                     &mut on_commit,
+                    active_session,
                 )
                 .await
             }

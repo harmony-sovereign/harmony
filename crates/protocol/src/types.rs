@@ -733,6 +733,14 @@ pub struct PeerCapability {
     /// Inner binary activation frame version supported by this peer (`1` when upgraded).
     #[serde(default)]
     pub activation_wire_version: u8,
+
+    /// Short Git SHA of the running binary (e.g. `"abc123def456"` or `"unknown"`).
+    #[serde(default)]
+    pub build_sha: Option<String>,
+
+    /// Compiled compute backends advertised by this peer (e.g. `["cuda", "cpu"]`).
+    #[serde(default)]
+    pub compiled_backends: Vec<String>,
 }
 
 impl PeerCapability {
@@ -744,6 +752,231 @@ impl PeerCapability {
             ComputeClass::Cpu
         }
     }
+}
+
+/// Worker's layer allocation mode requested at join time (`Auto` vs explicit `Manual`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AllocationRequest {
+    #[default]
+    Auto,
+    Manual {
+        start: u16,
+        end: u16,
+    },
+}
+
+/// Hardware and override telemetry advertised by a worker on join and heartbeat.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WorkerHardwareTelemetry {
+    /// `"cuda"` or `"cpu"`.
+    pub backend: String,
+    pub gpu_name: Option<String>,
+    pub gpu_ordinal: Option<u32>,
+    pub gpu_count: u32,
+    pub vram_total_mb: u32,
+    pub vram_free_mb: u32,
+    pub vram_usable_mb: u32,
+    pub ram_total_mb: u32,
+    pub ram_free_mb: u32,
+    pub ram_usable_mb: u32,
+    pub cpu_cores: u32,
+    pub pcie_h2d_gbps: f32,
+    pub spillover_override: Option<SpilloverPolicy>,
+    pub ram_offload_override_mb: Option<u64>,
+    /// Canonical NVIDIA GPU UUID (e.g. `GPU-...`) when known.
+    #[serde(default)]
+    pub gpu_uuid: Option<String>,
+    /// Canonical PCI bus ID (e.g. `0000:02:00.0`) when known.
+    #[serde(default)]
+    pub pci_bus_id: Option<String>,
+    /// Process-visible CUDA ordinal (`0..visible_count`) after `CUDA_VISIBLE_DEVICES` mapping.
+    #[serde(default)]
+    pub visible_cuda_ordinal: Option<u32>,
+    /// Compute capability encoded as `major * 10 + minor` (e.g. `61` for `sm_61`, `75` for `sm_75`).
+    #[serde(default)]
+    pub sm_arch: Option<u32>,
+    /// Calibrated GPU memory bandwidth in GB/s from startup micro-calibration.
+    #[serde(default)]
+    pub calibrated_mem_bw_gbps: Option<f32>,
+    /// Calibrated GEMV throughput in GFLOP/s from startup micro-calibration.
+    #[serde(default)]
+    pub calibrated_gemv_gflops: Option<f32>,
+    /// Calibrated or measured decode throughput in tokens/sec.
+    #[serde(default)]
+    pub calibrated_tok_s: Option<f32>,
+    /// GPU power state tag at calibration/sample time (e.g. `"P0"`, `"P2"`, `"P8"`).
+    #[serde(default)]
+    pub p_state_tag: Option<String>,
+}
+
+/// Global coordinator planner state exposed on `/v1/swarm/status` and assignment replies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlannerState {
+    #[default]
+    Debouncing,
+    Converged,
+    Degraded,
+    Conflict,
+}
+
+impl PlannerState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Debouncing => "debouncing",
+            Self::Converged => "converged",
+            Self::Degraded => "degraded",
+            Self::Conflict => "conflict",
+        }
+    }
+}
+
+/// Assignment mode decided by the coordinator for a peer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssignmentMode {
+    #[default]
+    Auto,
+    Manual,
+    Standby,
+}
+
+impl AssignmentMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Manual => "manual",
+            Self::Standby => "standby",
+        }
+    }
+}
+
+/// Global optimization objective for heterogeneous cluster layer placement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllocationObjective {
+    #[default]
+    Latency,
+    Throughput,
+    Capacity,
+}
+
+impl AllocationObjective {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Latency => "latency",
+            Self::Throughput => "throughput",
+            Self::Capacity => "capacity",
+        }
+    }
+}
+
+impl std::fmt::Display for AllocationObjective {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for AllocationObjective {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "latency" => Ok(Self::Latency),
+            "throughput" => Ok(Self::Throughput),
+            "capacity" => Ok(Self::Capacity),
+            other => Err(format!(
+                "invalid planner objective '{other}'; expected latency, throughput, or capacity"
+            )),
+        }
+    }
+}
+
+/// Structured reason why a worker was placed in [`AssignmentMode::Standby`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StandbyReason {
+    HurtsSerialLatency,
+    AllLayersCovered,
+    ConvergedNoRebalance,
+    OverlapConflict,
+    ForcedGpuOnly,
+    InsufficientMemory,
+    InteriorPlacementUnavailable,
+}
+
+impl StandbyReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::HurtsSerialLatency => "hurts_serial_latency",
+            Self::AllLayersCovered => "all_layers_covered",
+            Self::ConvergedNoRebalance => "converged_no_rebalance",
+            Self::OverlapConflict => "overlap_conflict",
+            Self::ForcedGpuOnly => "forced_gpu_only",
+            Self::InsufficientMemory => "insufficient_memory",
+            Self::InteriorPlacementUnavailable => "interior_placement_unavailable",
+        }
+    }
+}
+
+impl std::fmt::Display for StandbyReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Per-peer assignment produced by the coordinator's global cluster planner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerLayerAssignment {
+    pub peer_id: PeerId,
+    pub mode: AssignmentMode,
+    pub range: Option<LayerRange>,
+    pub recommended_spillover: SpilloverPolicy,
+    pub recommended_ram_offload_mb: u64,
+    pub standby_reason: Option<String>,
+    #[serde(default)]
+    pub standby_reason_code: Option<StandbyReason>,
+}
+
+/// Contiguous layer span where two or more peers overlap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerOverlap {
+    pub start: u16,
+    pub end: u16,
+    pub peers: Vec<PeerId>,
+    pub host_ips: Vec<String>,
+}
+
+/// Coordinator-published content pin for one `.safetensors` / `.gguf` weight shard.
+///
+/// [`ClusterModelSpec::expected_shard_roots`] is the authority a `--p2p-weights`
+/// joiner verifies against: a shard is accepted only when its `shard_name` is pinned
+/// *and* the donor's verified BLAKE3 root and byte length agree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardRootPin {
+    pub shard_name: String,
+    pub total_bytes: u64,
+    pub root_blake3: [u8; 32],
+}
+
+/// Wire/planner-ready model memory specification (dense or MoE) without compute-plane deps.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterModelSpec {
+    pub total_layers: u16,
+    pub tie_word_embeddings: bool,
+    pub embed_bytes: u64,
+    pub head_bytes: u64,
+    pub per_layer_pinned_bytes: Vec<u64>,
+    pub per_layer_expert_bytes: Vec<u64>,
+    pub kv_bytes_per_token_per_layer_fp16: u64,
+    pub model_hash: String,
+    /// Expected per-shard BLAKE3 roots.
+    ///
+    /// Empty means "unpinned" (local/dev swarms keep the architecture-anchor identity
+    /// path); non-empty is a fail-closed allowlist: a P2P shard whose name is missing
+    /// from the set, or whose verified root/length disagrees, is rejected — the
+    /// joiner never falls back to an unpinned transfer.
+    pub expected_shard_roots: Vec<ShardRootPin>,
 }
 
 /// FNV-1a, 64-bit. Stable across platforms and releases (unlike `DefaultHasher`),
@@ -859,6 +1092,31 @@ pub struct VerificationResult {
 
     /// Logits of the first layer (for next token prediction)
     pub output_activations: Option<TensorPayload>,
+}
+
+/// Parameters for terminal-stage single-token sampling (avoids returning full-vocab `Fp32` logits).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TerminalSampleParams {
+    /// Sampling temperature (`0.0` = greedy argmax; `> 0.0` = stochastic).
+    pub temperature: f32,
+    /// Nucleus sampling threshold in `(0.0, 1.0]` (`1.0` = disabled).
+    pub top_p: f32,
+    /// Top-k cutoff (`0` = disabled).
+    pub top_k: u32,
+    /// Deterministic PRNG seed for this sampling step.
+    pub seed: u64,
+    /// Optional number of top-k logprobs to return alongside the sampled token.
+    #[serde(default)]
+    pub top_logprobs: Option<u8>,
+}
+
+/// Compact `(token_id, logprob)` pair returned when `top_logprobs` is requested.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TokenLogprob {
+    /// Vocabulary token ID.
+    pub token_id: u32,
+    /// Natural log-probability under the active sampling distribution.
+    pub logprob: f32,
 }
 
 /// LSH centroid record published to DHT for federated retrieval.

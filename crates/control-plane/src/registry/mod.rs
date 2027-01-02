@@ -7,6 +7,9 @@
 //! over its authenticated connection) are routable; gossip is never inserted
 //! directly.
 
+pub mod allocation;
+pub mod cluster_planner;
+pub mod coordinator;
 mod planner;
 pub mod rebalance;
 pub mod reputation;
@@ -25,11 +28,12 @@ pub use rebalance::{
 pub use reputation::PeerReputation;
 
 use crate::router::PipelineRouter;
+use coordinator::{ClusterPlanCoordinator, CoordinatorStatusSnapshot};
 use planner::recommend_from_capabilities;
 use protocol::{
-    ClaimLayersResponse, ExecutionMode, LayerRange, LoadMetrics, NodeRole, PeerCapability,
-    PeerHeartbeat, PeerId, PeerRecord, PeerRegister, PublishCentroids, SpilloverPolicy,
-    KV_COMPASS_BLOOM_WORDS,
+    ClaimLayersResponse, ClusterAssignmentResponse, ClusterModelSpec, ExecutionMode,
+    GetClusterAssignmentRequest, LayerRange, LoadMetrics, NodeRole, PeerCapability, PeerHeartbeat,
+    PeerId, PeerRecord, PeerRegister, PublishCentroids, SpilloverPolicy, KV_COMPASS_BLOOM_WORDS,
 };
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -182,10 +186,22 @@ pub struct PeerRegistry {
     allowed_peers: Arc<RwLock<Option<HashSet<PeerId>>>>,
     /// Explicitly revoked peer ids rejected across TLS handshakes and routing.
     revoked_peers: Arc<RwLock<HashSet<PeerId>>>,
+    /// Coordinator-owned global cluster assignment state machine.
+    coordinator: Mutex<ClusterPlanCoordinator>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn host_ip_from_listen_addr(addr: &str) -> String {
+    if let Ok(sock) = addr.parse::<std::net::SocketAddr>() {
+        return sock.ip().to_string();
+    }
+    addr.rsplit_once(':')
+        .map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']'))
+        .unwrap_or(addr)
+        .to_string()
 }
 impl PeerRegistry {
     pub fn new(plan: LayerPlan) -> Self {
@@ -201,7 +217,72 @@ impl PeerRegistry {
             quarantined: Mutex::new(HashSet::new()),
             allowed_peers: Arc::new(RwLock::new(None)),
             revoked_peers: Arc::new(RwLock::new(HashSet::new())),
+            coordinator: Mutex::new(ClusterPlanCoordinator::default()),
         }
+    }
+
+    pub fn set_coordinator_model_spec(&self, spec: ClusterModelSpec) {
+        lock(&self.coordinator).set_model_spec(spec);
+    }
+
+    pub fn set_coordinator_objective(&self, objective: allocation::AllocationObjective) {
+        lock(&self.coordinator).set_objective(objective);
+    }
+
+    pub fn sync_coordinator_host_ip(&self, peer_id: &str, host_ip: String) {
+        if host_ip.is_empty() {
+            return;
+        }
+        lock(&self.coordinator).upsert_peer_telemetry(
+            peer_id,
+            host_ip,
+            protocol::AllocationRequest::Auto,
+            None,
+            None,
+        );
+    }
+
+    pub fn configure_coordinator(
+        &self,
+        expected_peers: Option<usize>,
+        plan_debounce_ms: u64,
+        rebalance_on_join: bool,
+        allow_layer_overlap: bool,
+    ) {
+        lock(&self.coordinator).configure(
+            expected_peers,
+            plan_debounce_ms,
+            rebalance_on_join,
+            allow_layer_overlap,
+        );
+    }
+
+    pub fn set_coordinator_wire_quant(&self, wire_quant: Option<protocol::WireQuantMode>) {
+        lock(&self.coordinator).set_wire_quant(wire_quant);
+    }
+
+    /// Cap how many layers the coordinator may assign to a single stage.
+    pub fn set_coordinator_max_slice_layers(&self, max_slice_layers: u16) {
+        lock(&self.coordinator).set_max_slice_layers(max_slice_layers);
+    }
+
+    /// Publish the coordinator's expected per-shard BLAKE3 roots to joining peers
+    /// (`ClusterModelSpec::expected_shard_roots`, echoed in every
+    /// `ClusterAssignmentResponse`). An empty set leaves P2P shard transfers unpinned.
+    pub fn set_coordinator_shard_pins(&self, pins: Vec<protocol::ShardRootPin>) {
+        lock(&self.coordinator).set_shard_pins(pins);
+    }
+
+    pub fn handle_cluster_assignment(
+        &self,
+        req: GetClusterAssignmentRequest,
+        host_ip: String,
+    ) -> ClusterAssignmentResponse {
+        lock(&self.coordinator).handle_assignment_request(req, host_ip, Instant::now())
+    }
+
+    pub fn coordinator_snapshot(&self) -> CoordinatorStatusSnapshot {
+        lock(&self.coordinator).snapshot()
     }
 
     /// Record latest gateway-observed `(stored_bytes, fp16_equiv_bytes)` from forward responses.
@@ -680,6 +761,8 @@ impl PeerRegistry {
                         specialization: protocol::ComputeSpecialization::default(),
                         advertised_adapters: Vec::new(),
                         activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+                        build_sha: None,
+                        compiled_backends: Vec::new(),
                     },
                     role: NodeRole::ComputeWorker,
                     load: LoadMetrics::default(),
@@ -879,6 +962,82 @@ impl PeerRegistry {
             ));
         }
 
+        let (allow_layer_overlap, coord_assignments) = {
+            let coord = lock(&self.coordinator);
+            let allow = coord.options.allow_layer_overlap;
+            let assignments = if !allow
+                && reg.capability.execution_mode == ExecutionMode::TensorSlice
+                && range.start < range.end
+            {
+                coord.latest_assignments().map(|a| a.to_vec())
+            } else {
+                None
+            };
+            (allow, assignments)
+        };
+        if !allow_layer_overlap
+            && reg.capability.execution_mode == ExecutionMode::TensorSlice
+            && range.start < range.end
+        {
+            let mut peers = lock(&self.peers);
+            let mut stale_updates: Vec<(String, LayerRange)> = Vec::new();
+            for (existing_id, entry) in peers.iter() {
+                if existing_id == peer_id
+                    || entry.provisional
+                    || !entry.is_healthy()
+                    || entry.capability.execution_mode != ExecutionMode::TensorSlice
+                {
+                    continue;
+                }
+                let er = entry.capability.layer_range;
+                if er.start < er.end && er.start < range.end && range.start < er.end {
+                    let planned = coord_assignments
+                        .as_deref()
+                        .and_then(|list| list.iter().find(|a| &a.peer_id == existing_id));
+                    match planned {
+                        Some(assign) if assign.mode == protocol::AssignmentMode::Standby => {
+                            stale_updates
+                                .push((existing_id.clone(), LayerRange { start: 0, end: 0 }));
+                            continue;
+                        }
+                        Some(assign) if assign.mode == protocol::AssignmentMode::Auto => {
+                            if let Some(new_er) = assign.range {
+                                if !(new_er.start < range.end && range.start < new_er.end) {
+                                    stale_updates.push((existing_id.clone(), new_er));
+                                    continue;
+                                }
+                            } else {
+                                stale_updates
+                                    .push((existing_id.clone(), LayerRange { start: 0, end: 0 }));
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                    return Err(format!(
+                        "layer range [{}..{}) overlaps active peer {} [{}..{}) while allow_layer_overlap=false",
+                        range.start, range.end, existing_id, er.start, er.end
+                    ));
+                }
+            }
+            for (stale_id, new_er) in stale_updates {
+                if let Some(entry) = peers.get_mut(&stale_id) {
+                    entry.capability.layer_range = new_er;
+                    if new_er.start == new_er.end {
+                        entry.capability.token_input = false;
+                        entry.capability.total_layers = None;
+                    } else if new_er.start > 0 {
+                        entry.capability.token_input = false;
+                    }
+                }
+            }
+        }
+
+        let host_ip = host_ip_from_listen_addr(&reg.capability.listen_addr);
+        let reg_allocation_request = reg.allocation_request;
+        let reg_hardware = reg.hardware.clone();
+        let reg_link_rtt_ms = reg.link_rtt_ms;
+
         let (verified_tokens, gateway_forward_steps) = lock(&self.peers)
             .get(peer_id)
             .map(|entry| (entry.verified_tokens, entry.gateway_forward_steps))
@@ -901,6 +1060,13 @@ impl PeerRegistry {
                 kv_prefix_bloom,
                 kv_block_tokens,
             },
+        );
+        lock(&self.coordinator).upsert_peer_telemetry(
+            peer_id,
+            host_ip,
+            reg_allocation_request,
+            reg_hardware,
+            reg_link_rtt_ms,
         );
         Ok(())
     }
@@ -938,6 +1104,17 @@ impl PeerRegistry {
             rep.faulted = true;
         }
         rep
+    }
+
+    /// Update `peer_id`'s local registry entry to Standby (`[0, 0)`) so
+    /// incoming gossip slices never collide with a stale pre-demotion self-slice.
+    pub fn set_local_standby(&self, peer_id: &str) {
+        let mut peers = lock(&self.peers);
+        if let Some(entry) = peers.get_mut(peer_id) {
+            entry.capability.layer_range = LayerRange { start: 0, end: 0 };
+            entry.capability.token_input = false;
+            entry.capability.total_layers = None;
+        }
     }
 
     /// Record a clean shadow audit pass for `peer_id`.
@@ -1143,6 +1320,13 @@ impl PeerRegistry {
             .collect();
         for id in &stale {
             peers.remove(id);
+        }
+        drop(peers);
+        if !stale.is_empty() {
+            let mut coord = lock(&self.coordinator);
+            for id in &stale {
+                coord.on_peer_removed(id);
+            }
         }
         stale
     }

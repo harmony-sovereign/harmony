@@ -1045,4 +1045,115 @@ describe("@harmony-sovereign/sdk gateway HTTP, retries, SSE, and cluster telemet
       warnSpy.mockRestore();
     }
   });
+
+  it("surfaces optional inferenceReceipt in RagQueryResponse, DeepResearchResponse, and ResearchEvent final_answer", async () => {
+    const sampleReceipt = {
+      receipt: {
+        schema_version: "harmony.receipt.v1",
+        model_ref: "Qwen/Qwen2.5-7B@deadbeef",
+        weight_manifest_hash: "a".repeat(64),
+        peer_ids: ["0".repeat(64), "1".repeat(64)],
+        layer_ranges: [
+          { start: 0, end: 16 },
+          { start: 16, end: 32 },
+        ],
+        quant_mode: "wire:fp16,kv:q8",
+        speculative: false,
+        rag_chunk_blake3: ["b".repeat(64)],
+        task_id: "task-123",
+        timestamp: 1735600000000,
+        output_sha256: "c".repeat(64),
+        eu_ai_act_art50: {
+          article: "EU-AI-Act-Art-50",
+          ai_generated: true,
+          provider: "harmony-sovereign",
+          disclosure_version: "1.0",
+        },
+      },
+      jws: {
+        protected: "eyJhbGciOiJFZERTQSIsImtpZCI6Imhhcm1vbnk6ZWQyNTUxOTowMDAwIiwidHlwIjoiSk9TRSJ9",
+        signature: "dGVzdC1zaWduYXR1cmU",
+      },
+    };
+
+    const client = new HarmonySovereignClient({
+      baseUrl: "http://127.0.0.1:8787",
+      fetch: async (input) => {
+        const url = String(input);
+        if (url.endsWith("/v1/rag/query")) {
+          return new Response(
+            JSON.stringify({
+              query: "provenance",
+              embedder_id: "hash-v1-256",
+              query_lsh_signature: "0011",
+              top_k: 1,
+              queried_peers: 2,
+              latency_ms: 4.5,
+              chunks: [],
+              answer: "grounded answer",
+              inference_receipt: sampleReceipt,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            query: "deep provenance",
+            answer: "deep grounded answer",
+            aggregate: "agg",
+            context_chars: 100,
+            context_threshold_chars: 16000,
+            chunks: [],
+            iterations: [],
+            sub_answers: [],
+            peers_used: 2,
+            plan_ticks: 10,
+            plan_time_ms: 1.0,
+            fan_out_wall_ms: 5.0,
+            fan_out_busy_ms: 5.0,
+            inference_receipt: sampleReceipt,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    const ragRes = await client.rag.query({ query: "provenance" });
+    expect(ragRes.inferenceReceipt).toEqual(sampleReceipt);
+
+    const deepRes = await client.research.deep({ query: "deep provenance" });
+    expect(deepRes.inferenceReceipt).toEqual(sampleReceipt);
+
+    const streamClient = new HarmonySovereignClient({
+      baseUrl: "http://127.0.0.1:8787",
+      fetch: async () => {
+        const sse =
+          `data: ${JSON.stringify({
+            type: "final_answer",
+            answer: "streamed",
+            aggregate: "agg",
+            iterations_executed: 1,
+            sub_queries_executed: 1,
+            peers_used: 2,
+            plan_ticks: 10,
+            plan_time_ms: 1.0,
+            fan_out_wall_ms: 5.0,
+            inference_receipt: sampleReceipt,
+          })}\n\n`;
+        return new Response(sse, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+    const events = [];
+    for await (const ev of streamClient.research.deepStream({ query: "deep provenance" })) {
+      events.push(ev);
+    }
+    expect(events).toHaveLength(1);
+    expect(events[0]?.type).toBe("final_answer");
+    if (events[0]?.type === "final_answer") {
+      expect(events[0].inferenceReceipt).toEqual(sampleReceipt);
+    }
+  });
 });

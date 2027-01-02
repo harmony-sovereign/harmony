@@ -1474,6 +1474,8 @@ async fn test_readyz_reports_warming_up_then_ready_without_auth_or_sensitive_met
             specialization: protocol::ComputeSpecialization::default(),
             advertised_adapters: Vec::new(),
             activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+            build_sha: None,
+            compiled_backends: Vec::new(),
         },
         role: NodeRole::ComputeWorker,
         load: LoadMetrics::default(),
@@ -1481,6 +1483,10 @@ async fn test_readyz_reports_warming_up_then_ready_without_auth_or_sensitive_met
         admission: None,
         kv_prefix_bloom: Vec::new(),
         kv_block_tokens: 0,
+        allocation_request: protocol::AllocationRequest::Auto,
+        hardware: None,
+        link_rtt_ms: None,
+        wire_quant: None,
     };
 
     gateway

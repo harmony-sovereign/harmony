@@ -15,11 +15,11 @@
     }
   };
   function mustGetElementById(id) {
-    const el = document.getElementById(id);
-    if (!el) {
+    const el2 = document.getElementById(id);
+    if (!el2) {
       throw new Error(`Expected DOM element #${id}`);
     }
-    return el;
+    return el2;
   }
   function normalizeHealthStatus(status) {
     const upper = String(status ?? "HEALTHY").toUpperCase();
@@ -246,6 +246,77 @@
       }, this.nextDelayMs());
     }
   };
+
+  // src/shared/theme.ts
+  var THEME_STORAGE_KEY = "harmony.theme";
+  function getStoredThemePreference() {
+    try {
+      const raw = localStorage.getItem(THEME_STORAGE_KEY);
+      if (raw === "dark" || raw === "light" || raw === "system") {
+        return raw;
+      }
+    } catch {
+    }
+    return "dark";
+  }
+  function resolveTheme(pref) {
+    if (pref === "light" || pref === "dark") return pref;
+    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+      return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+    }
+    return "dark";
+  }
+  function applyThemePreference(pref) {
+    const resolved = resolveTheme(pref);
+    if (typeof document !== "undefined") {
+      document.documentElement.setAttribute("data-theme", resolved);
+      document.documentElement.setAttribute("data-theme-pref", pref);
+    }
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, pref);
+    } catch {
+    }
+    return resolved;
+  }
+  function initThemeSwitcher(container = document, onThemeChange) {
+    const syncButtons = (pref) => {
+      const btns2 = Array.from(container.querySelectorAll("[data-theme-option]"));
+      for (const btn of btns2) {
+        const opt = btn.dataset.themeOption;
+        const active = opt === pref;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+      }
+    };
+    const initialPref = getStoredThemePreference();
+    const initialResolved = applyThemePreference(initialPref);
+    syncButtons(initialPref);
+    onThemeChange?.(initialResolved, initialPref);
+    const btns = Array.from(container.querySelectorAll("[data-theme-option]"));
+    for (const btn of btns) {
+      btn.addEventListener("click", () => {
+        const next = btn.dataset.themeOption;
+        if (next !== "dark" && next !== "light" && next !== "system") return;
+        const resolved = applyThemePreference(next);
+        syncButtons(next);
+        onThemeChange?.(resolved, next);
+      });
+    }
+    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+      const mql = window.matchMedia("(prefers-color-scheme: light)");
+      const handleMediaChange = () => {
+        const currentPref = getStoredThemePreference();
+        if (currentPref === "system") {
+          const resolved = applyThemePreference("system");
+          syncButtons("system");
+          onThemeChange?.(resolved, "system");
+        }
+      };
+      if (typeof mql.addEventListener === "function") {
+        mql.addEventListener("change", handleMediaChange);
+      }
+    }
+  }
 
   // src/dashboard/auth-modal.ts
   var INVALID_TOKEN_MESSAGE = "Authentication failed: token does not match the gateway's active API token printed in your terminal.";
@@ -528,17 +599,17 @@
 
   // src/dashboard/charts.ts
   var THROUGHPUT_ROLLING_WINDOW_MS = 5e3;
-  var PALETTE = ["#4493f8", "#a371f7", "#39c5cf", "#3fb950", "#d29922", "#f85149", "#ff9bce", "#8ddb8c"];
+  var PALETTE = ["#3b82f6", "#22b573", "#eab308", "#0ea5e9", "#f97316", "#ec4899", "#14b8a6", "#6366f1"];
   function shortPeer(peerId) {
     return (peerId || "unknown").slice(0, 8);
   }
   function colorForPeer(peerId) {
     let hash = 0;
     for (let i = 0; i < peerId.length; i++) hash = (hash << 5) - hash + peerId.charCodeAt(i) | 0;
-    return PALETTE[Math.abs(hash) % PALETTE.length] ?? "#06b6d4";
+    return PALETTE[Math.abs(hash) % PALETTE.length] ?? "#3b82f6";
   }
-  function badge(kind, label) {
-    return `<span class="dash-badge ${kind}">${label}</span>`;
+  function statusCell(kind, label) {
+    return `<span class="status-cell ${kind}">${escapeHtml(label)}</span>`;
   }
   function isLocalInProcessPeer(peer, status) {
     if (peer.is_local === true) return true;
@@ -559,12 +630,47 @@
     const windowedRate = dtSec > 0 ? deltaTokens / dtSec : 0;
     return windowedRate > 0 ? windowedRate : safeBackend;
   }
+  function attachChartCrosshair(svg, tooltipEl, pointCount, padL, innerW, padT, innerH, formatTooltip) {
+    if (!tooltipEl || pointCount <= 0) {
+      if (tooltipEl) tooltipEl.hidden = true;
+      return;
+    }
+    let crosshair = svg.querySelector(".chart-crosshair");
+    if (!crosshair) {
+      crosshair = document.createElementNS("http://www.w3.org/2000/svg", "line");
+      crosshair.setAttribute("class", "chart-crosshair");
+      crosshair.setAttribute("y1", String(padT));
+      crosshair.setAttribute("y2", String(padT + innerH));
+      crosshair.setAttribute("stroke", "var(--stroke-strong)");
+      crosshair.setAttribute("stroke-width", "1");
+      crosshair.setAttribute("stroke-dasharray", "3 3");
+      crosshair.style.display = "none";
+      svg.appendChild(crosshair);
+    }
+    svg.onmousemove = (ev) => {
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width) return;
+      const relX = (ev.clientX - rect.left) / rect.width * 800;
+      const ratio = Math.max(0, Math.min(1, (relX - padL) / Math.max(1, innerW)));
+      const idx = pointCount <= 1 ? 0 : Math.round(ratio * (pointCount - 1));
+      const snapX = padL + (pointCount <= 1 ? 0 : idx / (pointCount - 1) * innerW);
+      crosshair?.setAttribute("x1", String(snapX));
+      crosshair?.setAttribute("x2", String(snapX));
+      if (crosshair) crosshair.style.display = "block";
+      tooltipEl.textContent = formatTooltip(idx);
+      tooltipEl.hidden = false;
+    };
+    svg.onmouseleave = () => {
+      if (crosshair) crosshair.style.display = "none";
+      tooltipEl.hidden = true;
+    };
+  }
   function drawLineChart(svg, seriesByName, options) {
     const width = 800;
     const height = 190;
     const padL = 48;
     const padR = 12;
-    const padT = 10;
+    const padT = 12;
     const padB = 20;
     const innerW = width - padL - padR;
     const innerH = height - padT - padB;
@@ -583,15 +689,15 @@
     for (let i = 0; i <= 4; i++) {
       const y = padT + innerH * i / 4;
       const value = maxY - (maxY - minY) * i / 4;
-      grid.push(`<line x1="${padL}" y1="${y}" x2="${width - padR}" y2="${y}" stroke="#1e293b" stroke-width="1" />`);
-      grid.push(`<text x="4" y="${y + 4}" fill="#94a3b8" font-size="10" font-family="var(--mono)">${value.toFixed(2)}</text>`);
+      grid.push(`<line x1="${padL}" y1="${y}" x2="${width - padR}" y2="${y}" stroke="var(--chart-grid)" stroke-width="1" />`);
+      grid.push(`<text x="6" y="${y + 4}" fill="var(--muted)" font-size="10" font-family="var(--mono)">${value.toFixed(1)}</text>`);
     }
     const lines = [];
     const xScale = (idx, len) => padL + (len <= 1 ? 0 : idx / (len - 1) * innerW);
     const yScale = (value) => padT + (maxY - value) / spanY * innerH;
     for (const [name, series] of Object.entries(seriesByName)) {
       if (!series.length) continue;
-      const color = options.colors?.[name] ?? "#06b6d4";
+      const color = options.colors?.[name] ?? "var(--accent)";
       const segments = [];
       let currentPts = [];
       const flushSegment = () => {
@@ -613,12 +719,33 @@
       flushSegment();
       lines.push(...segments);
     }
-    const emptyOverlay = allValues.length === 0 && options.emptyLabel ? `<text x="${padL + innerW / 2}" y="${padT + innerH / 2 + 4}" text-anchor="middle" fill="#64748b" font-size="11" font-family="var(--mono)">${escapeHtml(options.emptyLabel)}</text>` : "";
-    svg.innerHTML = `<rect x="0" y="0" width="${width}" height="${height}" fill="#0b0f14" />${grid.join("")}${lines.join("")}${emptyOverlay}`;
+    const emptyOverlay = allValues.length === 0 && options.emptyLabel ? `<text x="${padL + innerW / 2}" y="${padT + innerH / 2 + 4}" text-anchor="middle" fill="var(--muted)" font-size="12" font-family="var(--sans)">${escapeHtml(options.emptyLabel)}</text>` : "";
+    svg.innerHTML = `<rect x="0" y="0" width="${width}" height="${height}" fill="var(--chart-bg)" />${grid.join("")}${lines.join("")}${emptyOverlay}`;
+    const hist = options.history ?? [];
+    attachChartCrosshair(
+      svg,
+      options.tooltipEl ?? null,
+      hist.length,
+      padL,
+      innerW,
+      padT,
+      innerH,
+      (idx) => {
+        const pt = hist[idx];
+        if (!pt) return "";
+        const time = new Date(pt.at).toLocaleTimeString();
+        const vals = Object.entries(seriesByName).map(([peerId, s]) => {
+          const val = s[idx]?.y;
+          return val !== null && val !== void 0 ? `${shortPeer(peerId)}: ${val.toFixed(1)} ms` : null;
+        }).filter(Boolean).join(" \xB7 ");
+        return vals ? `${time} \xB7 ${vals}` : time;
+      }
+    );
   }
   function updateRttChart(status, history2, hiddenRttPeers2) {
     const svg = document.getElementById("rtt-chart");
     const legend = document.getElementById("rtt-legend");
+    const tooltipEl = document.getElementById("rtt-tooltip");
     if (!svg || !legend) return;
     const peers = (status.peers || []).slice().sort((a, b) => (a.layer_range?.start || 0) - (b.layer_range?.start || 0));
     const colors = {};
@@ -638,17 +765,19 @@
       minY: 0,
       minMaxY: 0.1,
       emptyMaxY: 1,
-      emptyLabel: "No remote QUIC RTT samples"
+      emptyLabel: "No remote QUIC RTT samples yet",
+      tooltipEl,
+      history: history2
     });
     legend.innerHTML = peers.map((peer) => {
       const color = colorForPeer(peer.peer_id);
-      const rangeText = `[${Number(peer.layer_range?.start || 0)}..${Number(peer.layer_range?.end || 0)})`;
+      const rangeText = `[${Number(peer.layer_range?.start || 0)}, ${Number(peer.layer_range?.end || 0)})`;
       if (isLocalInProcessPeer(peer, status)) {
-        return `<span class="legend-item off" data-local-peer="${escapeHtml(peer.peer_id)}"><span class="legend-dot" style="background:#64748b"></span>${escapeHtml(shortPeer(peer.peer_id))} ${rangeText} in-process (no QUIC hop)</span>`;
+        return `<span class="legend-item off" data-local-peer="${escapeHtml(peer.peer_id)}"><span class="legend-dot" style="background:var(--muted)"></span>${escapeHtml(shortPeer(peer.peer_id))} ${rangeText} in-process</span>`;
       }
       const cls = hiddenRttPeers2.has(peer.peer_id) ? "legend-item off" : "legend-item";
       const hasRtt = peer.rtt_ms !== null && peer.rtt_ms !== void 0 && Number.isFinite(Number(peer.rtt_ms));
-      const label = `${escapeHtml(shortPeer(peer.peer_id))} ${rangeText} ${hasRtt ? `${Number(peer.rtt_ms).toFixed(2)}ms` : "n/a"}`;
+      const label = `${escapeHtml(shortPeer(peer.peer_id))} ${rangeText} ${hasRtt ? `${Number(peer.rtt_ms).toFixed(1)} ms` : "n/a"}`;
       return `<button class="${cls}" data-peer="${escapeHtml(peer.peer_id)}" type="button"><span class="legend-dot" style="background:${color}"></span>${label}</button>`;
     }).join("");
     for (const btn of Array.from(legend.querySelectorAll("button[data-peer]"))) {
@@ -664,12 +793,13 @@
   function updateThroughputChart(history2) {
     const svg = document.getElementById("throughput-chart");
     const legend = document.getElementById("throughput-legend");
+    const tooltipEl = document.getElementById("throughput-tooltip");
     if (!svg || !legend) return;
     const width = 800;
     const height = 190;
     const padL = 48;
     const padR = 42;
-    const padT = 10;
+    const padT = 12;
     const padB = 20;
     const innerW = width - padL - padR;
     const innerH = height - padT - padB;
@@ -685,9 +815,9 @@
       const y = padT + innerH * i / 4;
       const tokTick = maxTok - maxTok * i / 4;
       const kvTick = maxKv - kvStep * i;
-      grid.push(`<line x1="${padL}" y1="${y}" x2="${width - padR}" y2="${y}" stroke="#1e293b" stroke-width="1" />`);
-      grid.push(`<text x="4" y="${y + 4}" fill="#10b981" font-size="10" font-family="var(--mono)">${tokTick.toFixed(1)}</text>`);
-      grid.push(`<text x="${width - 4}" y="${y + 4}" text-anchor="end" fill="#06b6d4" font-size="10" font-family="var(--mono)">${kvTick}</text>`);
+      grid.push(`<line x1="${padL}" y1="${y}" x2="${width - padR}" y2="${y}" stroke="var(--chart-grid)" stroke-width="1" />`);
+      grid.push(`<text x="6" y="${y + 4}" fill="var(--accent)" font-size="10" font-family="var(--mono)">${tokTick.toFixed(1)}</text>`);
+      grid.push(`<text x="${width - 6}" y="${y + 4}" text-anchor="end" fill="var(--status-info)" font-size="10" font-family="var(--mono)">${kvTick}</text>`);
     }
     const xScale = (idx, len) => padL + (len <= 1 ? 0 : idx / (len - 1) * innerW);
     const yTok = (val) => padT + (maxTok - val) / maxTok * innerH;
@@ -696,15 +826,21 @@
     if (history2.length >= 2) {
       const tokPath = tokValues.map((v, i) => `${i === 0 ? "M" : "L"}${xScale(i, tokValues.length)},${yTok(v)}`).join(" ");
       const kvPath = kvValues.map((v, i) => `${i === 0 ? "M" : "L"}${xScale(i, kvValues.length)},${yKv(v)}`).join(" ");
-      shapes.push(`<path data-series="throughput" d="${tokPath}" fill="none" stroke="#10b981" stroke-width="2" />`);
-      shapes.push(`<path data-series="kv" d="${kvPath}" fill="none" stroke="#06b6d4" stroke-width="2" />`);
+      shapes.push(`<path data-series="throughput" d="${tokPath}" fill="none" stroke="var(--accent)" stroke-width="2" />`);
+      shapes.push(`<path data-series="kv" d="${kvPath}" fill="none" stroke="var(--status-info)" stroke-width="2" />`);
     } else if (history2.length === 1) {
-      shapes.push(`<circle data-series="throughput" cx="${xScale(0, 1)}" cy="${yTok(tokValues[0] ?? 0)}" r="3" fill="#10b981" />`);
-      shapes.push(`<circle data-series="kv" cx="${xScale(0, 1)}" cy="${yKv(kvValues[0] ?? 0)}" r="3" fill="#06b6d4" />`);
+      shapes.push(`<circle data-series="throughput" cx="${xScale(0, 1)}" cy="${yTok(tokValues[0] ?? 0)}" r="3" fill="var(--accent)" />`);
+      shapes.push(`<circle data-series="kv" cx="${xScale(0, 1)}" cy="${yKv(kvValues[0] ?? 0)}" r="3" fill="var(--status-info)" />`);
     }
-    svg.innerHTML = `<rect x="0" y="0" width="${width}" height="${height}" fill="#0b0f14" />${grid.join("")}${shapes.join("")}`;
+    const emptyHint = peakTok === 0 && peakKv === 0 ? `<text x="${padL + innerW / 2}" y="${padT + innerH / 2 + 4}" text-anchor="middle" fill="var(--muted)" font-size="12" font-family="var(--sans)">Send a chat prompt to start live throughput samples</text>` : "";
+    svg.innerHTML = `<rect x="0" y="0" width="${width}" height="${height}" fill="var(--chart-bg)" />${grid.join("")}${shapes.join("")}${emptyHint}`;
+    attachChartCrosshair(svg, tooltipEl, history2.length, padL, innerW, padT, innerH, (idx) => {
+      const pt = history2[idx];
+      if (!pt) return "";
+      return `${new Date(pt.at).toLocaleTimeString()} \xB7 ${pt.tokPerSec.toFixed(1)} tok/s \xB7 ${Math.round(pt.kvSessions)} KV`;
+    });
     const latest = history2[history2.length - 1] ?? { tokPerSec: 0, kvSessions: 0 };
-    legend.innerHTML = `<span class="legend-item"><span class="legend-dot" style="background:#10b981"></span>throughput ${Number(latest.tokPerSec || 0).toFixed(2)} tok/s (left)</span><span class="legend-item"><span class="legend-dot" style="background:#06b6d4"></span>kv sessions ${Math.round(Number(latest.kvSessions || 0))} (right)</span>`;
+    legend.innerHTML = `<span class="legend-item"><span class="legend-dot" style="background:var(--accent)"></span>Throughput ${Number(latest.tokPerSec || 0).toFixed(1)} tok/s (left)</span><span class="legend-item"><span class="legend-dot" style="background:var(--status-info)"></span>KV sessions ${Math.round(Number(latest.kvSessions || 0))} (right)</span>`;
   }
   function labelsToText(labels, peerMap) {
     const parts = [];
@@ -712,7 +848,7 @@
       if (k === "peer_id") {
         const peer = peerMap.get(v);
         if (peer) {
-          parts.push(`${k}=${shortPeer(v)} [${Number(peer.layer_range?.start || 0)}..${Number(peer.layer_range?.end || 0)})`);
+          parts.push(`${k}=${shortPeer(v)} [${Number(peer.layer_range?.start || 0)}, ${Number(peer.layer_range?.end || 0)})`);
           continue;
         }
         parts.push(`${k}=${shortPeer(v)}`);
@@ -724,32 +860,52 @@
   }
   function metricStatus(name, value) {
     if (name === "harmony_failovers_total") {
-      return value === 0 ? badge("ok", "0 failovers") : value <= 2 ? badge("warn", "recovering") : badge("bad", "frequent");
+      return value === 0 ? statusCell("ok", "0 failovers") : value <= 2 ? statusCell("warn", "recovering") : statusCell("bad", "frequent");
     }
     if (name === "harmony_peer_rtt_ms") {
-      return value < 5 ? badge("ok", "low RTT") : value <= 50 ? badge("warn", "medium RTT") : badge("bad", "high RTT");
+      return value < 10 ? statusCell("ok", "low RTT") : value <= 50 ? statusCell("warn", "medium RTT") : statusCell("bad", "high RTT");
     }
-    if (name === "harmony_active_peers") return value > 0 ? badge("ok", "online") : badge("bad", "no peers");
-    if (name === "harmony_tokens_per_second") return value > 0 ? badge("ok", "decoding") : badge("warn", "idle");
-    return badge("ok", "ok");
+    if (name === "harmony_active_peers") return value > 0 ? statusCell("ok", "online") : statusCell("bad", "no peers");
+    if (name === "harmony_tokens_per_second") return value > 0 ? statusCell("ok", "decoding") : statusCell("warn", "idle");
+    return statusCell("ok", "ok");
   }
-  function renderMetricsTable(metricsBodyEl2, metrics, peerMap) {
-    const rows = metrics.samples.map((sample) => {
+  function matchesCategory(name, category) {
+    if (category === "all") return true;
+    if (category === "peers") {
+      return /peer|rtt|loss|retransmit|mtu|stage|layer/.test(name);
+    }
+    if (category === "tokens") {
+      return /token|kv|cache|early_exit|aswt|throughput/.test(name);
+    }
+    if (category === "governance") {
+      return /audit|queue|rag|adapter|model|failover|request/.test(name);
+    }
+    return true;
+  }
+  function renderMetricsTable(metricsBodyEl2, metrics, peerMap, filter) {
+    const query = (filter?.query ?? "").trim().toLowerCase();
+    const category = filter?.category ?? "all";
+    const rows = metrics.samples.filter((sample) => {
+      if (!matchesCategory(sample.name, category)) return false;
+      if (!query) return true;
+      const help = (metrics.help[sample.name] ?? "").toLowerCase();
+      return sample.name.toLowerCase().includes(query) || help.includes(query);
+    }).map((sample) => {
       const help = metrics.help[sample.name] ?? "";
       const type = metrics.type[sample.name] ?? "";
       const labels = labelsToText(sample.labels, peerMap);
       return `
       <tr>
-        <td>${sample.name}</td>
-        <td>${labels || "-"}</td>
-        <td>${Number(sample.value).toLocaleString(void 0, { maximumFractionDigits: 6 })}</td>
-        <td>${type || "-"}</td>
-        <td>${help || "-"}</td>
+        <td class="mono">${escapeHtml(sample.name)}</td>
+        <td class="mono">${escapeHtml(labels || "-")}</td>
+        <td class="tabular-nums">${Number(sample.value).toLocaleString(void 0, { maximumFractionDigits: 6 })}</td>
+        <td>${escapeHtml(type || "-")}</td>
+        <td>${escapeHtml(help || "-")}</td>
         <td>${metricStatus(sample.name, Number(sample.value))}</td>
       </tr>
     `;
     }).join("");
-    metricsBodyEl2.innerHTML = rows || `<tr><td colspan="6">No metrics samples found</td></tr>`;
+    metricsBodyEl2.innerHTML = rows || `<tr><td colspan="6">No matching metrics found</td></tr>`;
   }
 
   // src/dashboard/corpus-table.ts
@@ -757,37 +913,81 @@
     const data = await apiListDocuments();
     const docs = Array.isArray(data.documents) ? data.documents : [];
     if (!docs.length) {
-      corpusBodyEl2.innerHTML = `<tr><td colspan="8">No indexed documents in swarm corpus</td></tr>`;
+      corpusBodyEl2.innerHTML = `<tr><td colspan="8">No indexed documents in swarm corpus. Upload documents from the Chat console.</td></tr>`;
       return;
     }
     corpusBodyEl2.innerHTML = docs.map((doc) => {
       const tags = Array.isArray(doc.tags) && doc.tags.length ? doc.tags.join(", ") : "-";
-      const ready = doc.vectors_ready ? `<span class="dash-badge ok">READY</span>` : `<span class="dash-badge warn">LEXICAL</span>`;
-      const hashShort = `${String(doc.document_id || "").slice(0, 8)} (${String(doc.blake3 || "").slice(0, 12)}\u2026)`;
+      const ready = doc.vectors_ready ? `<span class="status-cell ok">Ready</span>` : `<span class="status-cell warn">Lexical</span>`;
+      const fullHash = String(doc.blake3 || doc.document_id || "");
+      const hashShort = `${String(doc.document_id || "").slice(0, 8)} (${String(doc.blake3 || "").slice(0, 10)}...)`;
       return `
         <tr>
           <td>${escapeHtml(doc.filename)}</td>
-          <td>${escapeHtml(hashShort)}</td>
-          <td>${Number(doc.chunks || 0)}</td>
-          <td>${Number(doc.compressed_bytes || 0).toLocaleString()} B</td>
-          <td>${escapeHtml(String(doc.source_peer || "").slice(0, 12))}</td>
+          <td><button type="button" class="copy-hash-btn" data-copy-hash="${escapeHtml(fullHash)}" title="Copy full BLAKE3 hash">${escapeHtml(hashShort)}</button></td>
+          <td class="tabular-nums">${Number(doc.chunks || 0)}</td>
+          <td class="tabular-nums">${Number(doc.compressed_bytes || 0).toLocaleString()} B</td>
+          <td class="mono">${escapeHtml(String(doc.source_peer || "").slice(0, 12))}</td>
           <td>${ready}</td>
           <td>${escapeHtml(tags)}</td>
-          <td><button type="button" class="btn corpus-del" data-doc-id="${escapeHtml(doc.document_id)}">Delete</button></td>
+          <td>
+            <div class="corpus-action-wrap">
+              <button type="button" class="btn corpus-del" data-doc-id="${escapeHtml(doc.document_id)}">Delete</button>
+              <span class="corpus-confirm" hidden>
+                <button type="button" class="btn-primary corpus-del-confirm" data-doc-id="${escapeHtml(doc.document_id)}">Confirm</button>
+                <button type="button" class="btn corpus-del-cancel">Cancel</button>
+              </span>
+            </div>
+          </td>
         </tr>
       `;
     }).join("");
+    for (const hashBtn of Array.from(corpusBodyEl2.querySelectorAll(".copy-hash-btn"))) {
+      hashBtn.addEventListener("click", () => {
+        const hash = hashBtn.dataset.copyHash;
+        if (!hash || !navigator.clipboard) return;
+        const orig = hashBtn.textContent;
+        void navigator.clipboard.writeText(hash).then(() => {
+          hashBtn.textContent = "Copied";
+          setTimeout(() => {
+            hashBtn.textContent = orig;
+          }, 1200);
+        }).catch(() => {
+        });
+      });
+    }
     for (const btn of Array.from(corpusBodyEl2.querySelectorAll(".corpus-del"))) {
       btn.addEventListener("click", () => {
-        const id = btn.dataset.docId;
+        const wrap = btn.closest(".corpus-action-wrap");
+        const confirmSpan = wrap?.querySelector(".corpus-confirm");
+        if (confirmSpan) {
+          btn.hidden = true;
+          confirmSpan.hidden = false;
+        }
+      });
+    }
+    for (const cancelBtn of Array.from(corpusBodyEl2.querySelectorAll(".corpus-del-cancel"))) {
+      cancelBtn.addEventListener("click", () => {
+        const wrap = cancelBtn.closest(".corpus-action-wrap");
+        const delBtn = wrap?.querySelector(".corpus-del");
+        const confirmSpan = wrap?.querySelector(".corpus-confirm");
+        if (delBtn && confirmSpan) {
+          confirmSpan.hidden = true;
+          delBtn.hidden = false;
+        }
+      });
+    }
+    for (const confirmBtn of Array.from(corpusBodyEl2.querySelectorAll(".corpus-del-confirm"))) {
+      confirmBtn.addEventListener("click", () => {
+        const id = confirmBtn.dataset.docId;
         if (!id) return;
-        btn.disabled = true;
+        confirmBtn.disabled = true;
         void (async () => {
           try {
             await apiDeleteDocument(id);
             if (onDeleted) await onDeleted();
           } catch {
-            btn.disabled = false;
+            confirmBtn.disabled = false;
           }
         })();
       });
@@ -1065,9 +1265,30 @@
       }
     }
     bindEvents() {
-      this.openBtn.addEventListener("click", () => {
-        if (typeof this.drawerEl.scrollIntoView === "function") {
+      const backdrop = document.getElementById("access-drawer-backdrop");
+      const closeBtn = document.getElementById("access-drawer-close");
+      const openDrawer = () => {
+        if (backdrop) {
+          backdrop.classList.add("open");
+          backdrop.setAttribute("aria-hidden", "false");
+        } else if (typeof this.drawerEl.scrollIntoView === "function") {
           this.drawerEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+      };
+      const closeDrawer = () => {
+        if (backdrop) {
+          backdrop.classList.remove("open");
+          backdrop.setAttribute("aria-hidden", "true");
+        }
+      };
+      this.openBtn.addEventListener("click", openDrawer);
+      closeBtn?.addEventListener("click", closeDrawer);
+      backdrop?.addEventListener("click", (ev) => {
+        if (ev.target === backdrop) closeDrawer();
+      });
+      document.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape" && backdrop?.classList.contains("open")) {
+          closeDrawer();
         }
       });
       this.regenBtn.addEventListener("click", () => {
@@ -1114,9 +1335,6 @@
   };
 
   // src/dashboard/kpi-grid.ts
-  function badge2(kind, label) {
-    return `<span class="dash-badge ${kind}">${label}</span>`;
-  }
   function mean(values) {
     if (!values.length) return Number.NaN;
     return values.reduce((a, b) => a + b, 0) / values.length;
@@ -1126,8 +1344,24 @@
     return sample ? sample.value : 0;
   }
   function formatBytes(bytes) {
-    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-    return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${Math.round(bytes)} B`;
+  }
+  function infoPopover(label, what, target, metricName, alignRight = false) {
+    return `
+    <div class="info-popover-wrap${alignRight ? " align-right" : ""}">
+      <button type="button" class="info-trigger" aria-label="About ${escapeHtml(label)}" aria-expanded="false">?</button>
+      <div class="info-popover" role="tooltip">
+        <strong>What it is</strong>
+        <p>${escapeHtml(what)}</p>
+        <strong>Healthy target</strong>
+        <p>${escapeHtml(target)}</p>
+        <div class="info-metric-name">${escapeHtml(metricName)}</div>
+      </div>
+    </div>
+  `;
   }
   function updateKpis(kpisEl2, status, metrics, throughputToks, coverage) {
     const knownPeers = Number(status.known_peers || 0);
@@ -1135,10 +1369,13 @@
     const peers = Array.isArray(status.peers) ? status.peers : [];
     const totalNodes = peers.length > 0 ? peers.length : Math.max(knownPeers, meshPeers);
     const healthyNodes = peers.length > 0 ? peers.filter((p) => normalizeHealthStatus(p.health_status) === "HEALTHY").length : knownPeers;
-    const localNodes = peers.length > 0 ? status.peer_id ? peers.filter((p) => p.peer_id === status.peer_id).length : Math.max(0, totalNodes - meshPeers) : Math.max(0, totalNodes - meshPeers);
-    const remoteNodes = peers.length > 0 ? Math.max(0, totalNodes - localNodes) : meshPeers;
+    const gpuNodes = peers.filter((p) => Number(p.available_vram_mb || 0) > 0).length;
+    const cpuNodes = Math.max(0, totalNodes - gpuNodes);
+    const hwSummaryParts = [];
+    if (gpuNodes > 0) hwSummaryParts.push(`${gpuNodes} GPU`);
+    if (cpuNodes > 0) hwSummaryParts.push(`${cpuNodes} CPU`);
+    const hwSummary = hwSummaryParts.length > 0 ? hwSummaryParts.join(" \xB7 ") : "No workers yet";
     const totalLayers = Number(status.total_layers || 0);
-    const modelCount = Number(status.model_count || 0);
     const verifiedTotal = Number(
       metricValue(metrics, "harmony_verified_tokens_total") || status.verified_tokens_total || 0
     );
@@ -1147,94 +1384,170 @@
         (p) => p.is_local !== true && (!status.peer_id || p.peer_id !== status.peer_id) && p.rtt_ms !== null && p.rtt_ms !== void 0
       ).map((p) => Number(p.rtt_ms)).filter((v) => Number.isFinite(v))
     );
-    const kvSessions = Number(
-      metricValue(metrics, "harmony_active_kv_sessions") || status.active_kv_sessions || 0
+    const covPct = totalLayers > 0 ? Math.min(100, Math.round(coverage.covered / totalLayers * 100)) : 0;
+    const computedOverlapLayers = (coverage.overlaps ?? []).reduce(
+      (sum, r) => sum + Math.max(0, r.end - r.start),
+      0
     );
-    const requests = Number(metricValue(metrics, "harmony_requests_total") || status.requests_total || 0);
-    const failovers = Number(
-      metricValue(metrics, "harmony_failovers_total") || status.failovers_total || 0
+    const statusOverlapCount = Number(
+      status.overlapping_layer_count ?? 0
     );
-    const coverageBadge = coverage.covered === 0 ? badge2("bad", "NO WORKERS") : totalLayers > 0 && coverage.covered >= totalLayers ? badge2("ok", "100% READY") : badge2("warn", "PARTIAL");
-    const meshBadge = totalNodes === 0 ? badge2("bad", "NO NODES") : healthyNodes >= totalNodes ? badge2("ok", "HEALTHY") : healthyNodes > 0 ? badge2("warn", "DEGRADED") : badge2("bad", "UNHEALTHY");
-    const rttBadge = !Number.isFinite(meanRtt) ? badge2("bad", "NO RTT") : meanRtt < 5 ? badge2("ok", "LAN") : meanRtt <= 50 ? badge2("warn", "WAN") : badge2("bad", "HIGH RTT");
-    const failoverBadge = failovers === 0 ? badge2("ok", "STABLE") : failovers <= 2 ? badge2("warn", "DEGRADED") : badge2("bad", "UNSTABLE");
-    const kvCompression = Number(
-      metricValue(metrics, "harmony_kv_compression_ratio") || status.kv_compression_ratio || 1
-    );
-    const kvSavedBytes = Number(metricValue(metrics, "harmony_kv_saved_bytes") || status.kv_saved_bytes || 0);
-    const kvQuantMode = status.kv_quant_mode || "auto";
-    const cacheHit = status.cache_hit || "none";
-    const exactHits = status.cache_hits_total?.exact ?? 0;
-    const semanticHits = status.cache_hits_total?.semantic ?? 0;
-    const earlyExitLayer = status.early_exit_layer ?? null;
-    const earlyExitsTotal = Number(
-      status.early_exits_total ?? metricValue(metrics, "harmony_early_exits_total") ?? 0
-    );
-    const activeAdapter = status.active_adapter || (status.available_adapters?.join(",") || "none");
-    const ragSilos = Number(
-      status.rag_silos ?? (Array.isArray(status.rag_route_peers) ? status.rag_route_peers.length : 0)
-    );
-    const indexedDocs = Number(status.indexed_documents || 0);
-    const indexedChunks = Number(status.indexed_chunks || 0);
-    const ragTopPeers = Number(status.rag_route_top_peers || 3);
-    const clusterAuth = Boolean(status.cluster_auth_enabled);
-    const apiAuth = Boolean(status.api_auth_enabled);
-    const allowedPeers = Number(status.allowed_peers_count || 0);
-    const auditRate = Number(status.audit_rate ?? 0.05);
-    const queueTier = status.queue_tier || "consumer";
-    const cards = [
-      {
-        title: "Pipeline Layer Coverage",
-        value: `${coverage.covered} / ${totalLayers || "unknown"}   models=${modelCount}`,
-        badge: coverageBadge
-      },
-      {
-        title: "Healthy Mesh Peers",
-        value: `${healthyNodes} / ${totalNodes} ${totalNodes === 1 ? "node" : "nodes"}`,
-        sublabel: `${localNodes} local \xB7 ${remoteNodes} remote ${remoteNodes === 1 ? "peer" : "peers"}`,
-        badge: meshBadge
-      },
-      {
-        title: "Live Token Throughput",
-        value: `${throughputToks.toFixed(2)} tok/s   verified=${Math.floor(verifiedTotal)}`,
-        badge: throughputToks > 0 ? badge2("ok", "ACTIVE") : badge2("warn", "IDLE")
-      },
-      {
-        title: "Mean Inter-Stage QUIC RTT",
-        value: Number.isFinite(meanRtt) ? `${meanRtt.toFixed(2)} ms` : "n/a",
-        badge: rttBadge
-      },
-      {
-        title: "KV Sessions And Failovers",
-        value: `kv=${kvSessions}   req=${Math.floor(requests)}   failovers=${Math.floor(failovers)}`,
-        badge: failoverBadge
-      },
-      {
-        title: "TurboQuant KV Compression",
-        value: `${kvCompression.toFixed(2)}x   saved=${formatBytes(kvSavedBytes)} (${kvQuantMode})`,
-        badge: kvCompression >= 2 ? badge2("ok", "TURBOQUANT") : badge2("warn", kvQuantMode.toUpperCase())
-      },
-      {
-        title: "Cache, Early Exit & LoRA",
-        value: `cache=${cacheHit} (ex=${exactHits}/sem=${semanticHits})   exit=${earlyExitLayer ?? "none"} (${earlyExitsTotal})   lora=${activeAdapter}`,
-        badge: badge2("ok", queueTier.toUpperCase())
-      },
-      {
-        title: "RAGRoute & Governance Tier",
-        value: `silos=${ragSilos} (top=${ragTopPeers}) \xB7 docs=${indexedDocs}/${indexedChunks}ch \xB7 auth=${clusterAuth || apiAuth ? "on" : "open"} \xB7 allow=${allowedPeers} \xB7 audit=${(auditRate * 100).toFixed(0)}%`,
-        badge: queueTier === "contributor" ? badge2("ok", "CONTRIBUTOR") : badge2("warn", "CONSUMER")
-      }
-    ];
-    kpisEl2.innerHTML = cards.map(
-      (c) => `
-    <div class="kpi">
-      <h3>${c.title}</h3>
-      <div class="value">${c.value}</div>
-      ${c.sublabel ? `<div class="mono">${c.sublabel}</div>` : ""}
-      ${c.badge}
+    const overlappingLayerCount = Number.isFinite(statusOverlapCount) && statusOverlapCount > 0 ? statusOverlapCount : computedOverlapLayers;
+    const hasOverlap = overlappingLayerCount > 0;
+    const hasGap = coverage.gaps.length > 0;
+    const covSub = coverage.covered === 0 ? "Waiting for layer assignments" : hasOverlap && hasGap ? `${coverage.gaps.length} gap(s) and ${overlappingLayerCount} overlapping layer(s) detected` : hasOverlap ? `Overlap on ${overlappingLayerCount} layer(s)` : totalLayers > 0 && coverage.covered >= totalLayers ? "Every transformer layer is assigned" : `${coverage.gaps.length} uncovered gap(s) \xB7 /readyz warming up`;
+    const covBarClass = coverage.covered === 0 ? "bad" : hasGap || hasOverlap ? "warn" : "";
+    const rttDisplay = Number.isFinite(meanRtt) ? `${meanRtt.toFixed(1)} ms` : "Local only";
+    const rttSub = !Number.isFinite(meanRtt) ? "In-process execution" : meanRtt < 10 ? "Target < 10 ms LAN" : meanRtt <= 50 ? "Elevated RTT \xB7 check Wi-Fi or link" : "High RTT \xB7 > 50 ms";
+    const throughputState = throughputToks > 0 ? "Active" : "Idle";
+    const throughputSub = `${throughputState} \xB7 ${Math.floor(verifiedTotal).toLocaleString()} verified tokens`;
+    kpisEl2.innerHTML = `
+    <div class="metric-block">
+      <div class="metric-label-row">
+        <span class="metric-label">Layer coverage</span>
+        ${infoPopover(
+      "Layer coverage",
+      "Half-open [start, end) layer slices assigned across workers. Gaps or overlaps prevent clean pipeline routing.",
+      "100% coverage holds /readyz in ready state; < 100% holds /readyz in warming_up.",
+      "harmony_total_layers"
+    )}
+      </div>
+      <div class="metric-value tabular-nums">${coverage.covered} / ${totalLayers || "--"}</div>
+      <div class="metric-bar"><div class="metric-bar-fill ${covBarClass}" style="width:${covPct}%"></div></div>
+      <div class="metric-sub">${escapeHtml(covSub)}</div>
     </div>
-  `
-    ).join("");
+
+    <div class="metric-block">
+      <div class="metric-label-row">
+        <span class="metric-label">Healthy nodes</span>
+        ${infoPopover(
+      "Healthy nodes",
+      "Gateway and compute workers passing heartbeat health checks, split by GPU (VRAM > 0) vs CPU.",
+      "All registered peers healthy with 0 quarantined nodes.",
+      "harmony_active_peers"
+    )}
+      </div>
+      <div class="metric-value tabular-nums">${healthyNodes} / ${totalNodes}</div>
+      <div class="metric-sub">${escapeHtml(hwSummary)}</div>
+    </div>
+
+    <div class="metric-block">
+      <div class="metric-label-row">
+        <span class="metric-label">Throughput</span>
+        ${infoPopover(
+      "Throughput",
+      "Rolling verified token generation rate across the pipeline.",
+      "Steady decode speed matching GPU/CPU tier; 0.0 tok/s when idle.",
+      "harmony_tokens_per_second"
+    )}
+      </div>
+      <div class="metric-value tabular-nums">${throughputToks.toFixed(1)} tok/s</div>
+      <div class="metric-sub">${escapeHtml(throughputSub)}</div>
+    </div>
+
+    <div class="metric-block">
+      <div class="metric-label-row">
+        <span class="metric-label">Inter-stage RTT</span>
+        ${infoPopover(
+      "Inter-stage RTT",
+      "Mean QUIC round-trip latency between pipeline hops. Spikes come from Wi-Fi jitter, CPU stalls, or firewall hairpinning.",
+      "Target < 10 ms on wired LAN.",
+      "harmony_peer_rtt_ms",
+      true
+    )}
+      </div>
+      <div class="metric-value tabular-nums">${escapeHtml(rttDisplay)}</div>
+      <div class="metric-sub">${escapeHtml(rttSub)}</div>
+    </div>
+  `;
+    const capEl = document.getElementById("capabilities-row");
+    if (capEl) {
+      const kvSessions = Number(
+        metricValue(metrics, "harmony_active_kv_sessions") || status.active_kv_sessions || 0
+      );
+      const requests = Number(metricValue(metrics, "harmony_requests_total") || status.requests_total || 0);
+      const failovers = Number(metricValue(metrics, "harmony_failovers_total") || status.failovers_total || 0);
+      const kvCompression = Number(
+        metricValue(metrics, "harmony_kv_compression_ratio") || status.kv_compression_ratio || 1
+      );
+      const kvSavedBytes = Number(metricValue(metrics, "harmony_kv_saved_bytes") || status.kv_saved_bytes || 0);
+      const kvQuantMode = status.kv_quant_mode || "auto";
+      const exactHits = status.cache_hits_total?.exact ?? 0;
+      const semanticHits = status.cache_hits_total?.semantic ?? 0;
+      const cacheText = exactHits + semanticHits === 0 ? "No cache hits yet" : `${exactHits} exact \xB7 ${semanticHits} semantic`;
+      const earlyExitLayer = status.early_exit_layer ?? null;
+      const earlyExitsTotal = Number(
+        status.early_exits_total ?? metricValue(metrics, "harmony_early_exits_total") ?? 0
+      );
+      const exitText = earlyExitLayer !== null ? `Early exit L${earlyExitLayer} (${earlyExitsTotal})` : "Early exit off";
+      const activeAdapter = status.active_adapter || (status.available_adapters?.length ? status.available_adapters.join(", ") : "No LoRA");
+      const ragSilos = Number(
+        status.rag_silos ?? (Array.isArray(status.rag_route_peers) ? status.rag_route_peers.length : 0)
+      );
+      const indexedDocs = Number(status.indexed_documents || 0);
+      const indexedChunks = Number(status.indexed_chunks || 0);
+      const auditRate = Number(status.audit_rate ?? 0.05);
+      const queueTier = status.queue_tier || "consumer";
+      capEl.innerHTML = `
+      <div class="cap-item">
+        <div class="cap-title-row">
+          <span class="cap-title">KV sessions &amp; failovers</span>
+          ${infoPopover(
+        "KV sessions and failovers",
+        "Active KV cache sessions, total served requests, and automatic route failovers triggered by peer timeouts or faults.",
+        "0 failovers indicates stable pipeline routing.",
+        "harmony_active_kv_sessions \xB7 harmony_failovers_total"
+      )}
+        </div>
+        <div class="cap-detail">${kvSessions} active \xB7 ${Math.floor(requests)} req \xB7 ${Math.floor(failovers)} failovers</div>
+      </div>
+
+      <div class="cap-item">
+        <div class="cap-title-row">
+          <span class="cap-title">KV compression (TurboQuant)</span>
+          ${infoPopover(
+        "KV compression",
+        "TurboQuant shrinks KV cache memory on RAM-constrained workers while keeping GPU attention in FP16 where supported.",
+        "Higher ratio saves RAM for longer context windows.",
+        "harmony_kv_compression_ratio \xB7 harmony_kv_saved_bytes"
+      )}
+        </div>
+        <div class="cap-detail">${kvCompression.toFixed(2)}x \xB7 ${formatBytes(kvSavedBytes)} saved \xB7 ${escapeHtml(kvQuantMode)}</div>
+      </div>
+
+      <div class="cap-item">
+        <div class="cap-title-row">
+          <span class="cap-title">Cache, early exit &amp; LoRA</span>
+          ${infoPopover(
+        "Cache, early exit and LoRA",
+        "Exact and semantic prompt cache hits, confidence-gated early-exit layer count, and active hot-swappable LoRA adapter.",
+        "Cache hits and early exits reduce latency without sacrificing quality.",
+        "harmony_cache_hits_total \xB7 harmony_early_exits_total"
+      )}
+        </div>
+        <div class="cap-detail">${escapeHtml(cacheText)} \xB7 ${escapeHtml(exitText)} \xB7 ${escapeHtml(activeAdapter)}</div>
+      </div>
+
+      <div class="cap-item">
+        <div class="cap-title-row">
+          <span class="cap-title">Retrieval &amp; governance</span>
+          ${infoPopover(
+        "Retrieval and governance",
+        "Federated RAG silos, indexed documents/chunks, risk-adaptive audit sampling rate, and queue tier (consumer = standard single-user/small-team scheduling).",
+        "Contributors earn priority scheduling; audit rate decays to 5% on healthy peers.",
+        "harmony_rag_silos \xB7 harmony_queue_requests_total",
+        true
+      )}
+        </div>
+        <div class="cap-detail">${ragSilos} silos \xB7 ${indexedDocs} docs (${indexedChunks} ch) \xB7 ${(auditRate * 100).toFixed(0)}% audit \xB7 ${escapeHtml(queueTier)}</div>
+      </div>
+    `;
+    }
+    const summaryEl = document.getElementById("cluster-summary-line");
+    if (summaryEl) {
+      const modelName = status.models?.[0] ?? "swarm-auto";
+      summaryEl.textContent = `${modelName} \xB7 ${totalNodes} ${totalNodes === 1 ? "node" : "nodes"} \xB7 ${coverage.covered}/${totalLayers || "--"} layers`;
+    }
   }
 
   // src/dashboard/pipeline-topology.ts
@@ -1253,7 +1566,7 @@
   }
   function formatHostLabel(hostIp) {
     if (hostIp === "127.0.0.1") {
-      return "Local Host (127.0.0.1)";
+      return "Local host (127.0.0.1)";
     }
     if (hostIp === "quarantined") {
       return "Quarantined";
@@ -1282,6 +1595,12 @@
     }
     return parseHostFromAddr(peer.listen_addr);
   }
+  function peerProcessRamMb(peer) {
+    if (peer.process_rss_mb !== void 0 && Number(peer.process_rss_mb) > 0) {
+      return Number(peer.process_rss_mb);
+    }
+    return Number(peer.ram_used_mb || 0);
+  }
   function groupPeersByMachine(peers) {
     const byHost = /* @__PURE__ */ new Map();
     for (const p of peers) {
@@ -1290,61 +1609,99 @@
       if (bucket) bucket.push(p);
       else byHost.set(host, [p]);
     }
-    return Array.from(byHost.entries()).map(([hostIp, hostPeers]) => ({
-      hostIp,
-      totalRamMb: hostPeers.reduce((sum, p) => sum + Number(p.available_ram_mb || 0), 0),
-      totalVramMb: hostPeers.reduce((sum, p) => sum + Number(p.available_vram_mb || 0), 0),
-      peers: hostPeers
-    }));
+    return Array.from(byHost.entries()).map(([hostIp, hostPeers]) => {
+      const hostTotals = hostPeers.map((p) => Number(p.host_ram_total_mb || 0)).filter((v) => Number.isFinite(v) && v > 0);
+      const totalRamMb = hostTotals.length > 0 ? Math.max(...hostTotals) : hostPeers.reduce((sum, p) => sum + Number(p.available_ram_mb || 0), 0);
+      return {
+        hostIp,
+        totalRamMb,
+        totalVramMb: hostPeers.reduce((sum, p) => sum + Number(p.available_vram_mb || 0), 0),
+        peers: hostPeers
+      };
+    });
   }
-  function resolveWirePrecision(peer) {
+  function precisionFromWireDtype(raw) {
+    const norm = String(raw || "").trim().toLowerCase();
+    if (!norm) return null;
+    if (norm === "int8_per_token" || norm === "int8") {
+      return { precision: "INT8", color: "var(--accent)" };
+    }
+    if (norm === "f16" || norm === "fp16" || norm === "bf16" || norm === "f32" || norm === "fp32") {
+      return { precision: "FP16", color: "var(--status-info)" };
+    }
+    if (norm === "int4" || norm === "hadamard_int4") {
+      return { precision: "INT4", color: "var(--status-warn)" };
+    }
+    return null;
+  }
+  function resolveWirePrecision(peer, direction = "outbound") {
+    const telemetry = peer;
+    const rawDtype = direction === "inbound" ? telemetry?.inbound_wire_dtype ?? telemetry?.outbound_wire_dtype : telemetry?.outbound_wire_dtype ?? telemetry?.inbound_wire_dtype;
+    const fromTelemetry = precisionFromWireDtype(rawDtype);
+    if (fromTelemetry) {
+      return fromTelemetry;
+    }
     const rtt = peer?.rtt_ms !== null && peer?.rtt_ms !== void 0 ? Number(peer.rtt_ms) : Number.NaN;
     if (Number.isFinite(rtt) && rtt > 15) {
-      return { precision: "INT4", color: "#f59e0b" };
+      return { precision: "INT4", color: "var(--status-warn)" };
     }
-    if (peer?.quantization_capable === false || peer?.token_input && (!Number.isFinite(rtt) || rtt <= 15)) {
-      return { precision: "FP16", color: "#06b6d4" };
+    if (peer?.quantization_capable === false) {
+      return { precision: "FP16", color: "var(--status-info)" };
     }
-    return { precision: "INT8", color: "#10b981" };
-  }
-  function classForRtt(rtt) {
-    if (rtt === null || Number.isNaN(rtt)) return "";
-    if (rtt < 5) return "rtt-good";
-    if (rtt <= 50) return "rtt-warn";
-    return "rtt-bad";
+    return { precision: "INT8", color: "var(--accent)" };
   }
   function healthBadgeClass(status) {
     if (status === "QUARANTINED") return "bad";
     if (status === "DEGRADED") return "warn";
     return "ok";
   }
+  function groupContiguousRanges(flags) {
+    const ranges = [];
+    let i = 0;
+    while (i < flags.length) {
+      if (!flags[i]) {
+        i += 1;
+        continue;
+      }
+      const start = i;
+      while (i < flags.length && flags[i]) i += 1;
+      ranges.push({ start, end: i });
+    }
+    return ranges;
+  }
   function computeCoverage(status) {
     const totalLayers = Number(status.total_layers || 0);
     const peers = (status.peers || []).slice().sort((a, b) => (a.layer_range?.start || 0) - (b.layer_range?.start || 0));
-    if (!totalLayers || totalLayers <= 0) return { covered: 0, ratio: 0, gaps: [], spans: [] };
-    const marks = Array(totalLayers).fill(false);
-    const spans = [];
+    if (!totalLayers || totalLayers <= 0) return { covered: 0, ratio: 0, gaps: [], overlaps: [], spans: [] };
+    const counts = Array(totalLayers).fill(0);
+    const rawSpans = [];
     for (const peer of peers) {
       const start = Math.max(0, Math.min(totalLayers, Number(peer.layer_range?.start || 0)));
       const end = Math.max(start, Math.min(totalLayers, Number(peer.layer_range?.end || start)));
       if (peer.execution_mode === "TensorSlice") {
-        for (let i2 = start; i2 < end; i2++) marks[i2] = true;
+        for (let i = start; i < end; i += 1) counts[i] = (counts[i] ?? 0) + 1;
       }
-      spans.push({ start, end, peer });
+      rawSpans.push({ start, end, peer });
     }
-    const gaps = [];
-    let i = 0;
-    while (i < totalLayers) {
-      if (marks[i]) {
-        i++;
-        continue;
+    const gaps = groupContiguousRanges(counts.map((c) => c === 0));
+    const overlaps = groupContiguousRanges(counts.map((c) => c > 1));
+    const spans = rawSpans.map((s) => {
+      let hasOverlap = false;
+      for (let i = s.start; i < s.end; i += 1) {
+        if ((counts[i] ?? 0) > 1) {
+          hasOverlap = true;
+          break;
+        }
       }
-      const start = i;
-      while (i < totalLayers && !marks[i]) i++;
-      gaps.push({ start, end: i });
-    }
-    const covered = marks.filter(Boolean).length;
-    return { covered, ratio: covered / totalLayers, gaps, spans };
+      return { ...s, overlaps: hasOverlap };
+    });
+    const covered = counts.filter((c) => c > 0).length;
+    return { covered, ratio: covered / totalLayers, gaps, overlaps, spans };
+  }
+  function formatLayerSpanText(range) {
+    const count = Math.max(0, range.end - range.start);
+    if (count <= 1) return `layer ${range.start}`;
+    return `layers ${range.start} to ${range.end - 1}`;
   }
   function renderTopologySvg(svgEl, status, stages, prevForwards2, selectedPeerId2, onSelect) {
     const w = 800;
@@ -1364,7 +1721,7 @@
         return {
           id: s.peer_id,
           label: `Stage ${s.stage_index}`,
-          sub: `[${s.layer_range.start}..${s.layer_range.end})`,
+          sub: `[${s.layer_range.start}, ${s.layer_range.end})`,
           status: normalizeHealthStatus(s.status),
           steps: s.forward_steps || 0,
           active
@@ -1375,7 +1732,7 @@
       nodes.push({
         id: `${status.peer_id}#ret`,
         label: "Gateway",
-        sub: "Verify/SSE",
+        sub: "Output",
         status: "HEALTHY",
         active: tokRate > 0
       });
@@ -1384,46 +1741,41 @@
     const padX = 72;
     const stepX = count > 1 ? (w - padX * 2) / (count - 1) : 0;
     const cy = 84;
-    const strokeWidth = Math.max(2, Math.min(5, 2 + tokRate / 12));
+    const strokeWidth = Math.max(2, Math.min(4, 2 + tokRate / 12));
     const peerById = new Map((status.peers || []).map((p) => [p.peer_id, p]));
     const edges = [];
-    for (let i = 0; i < nodes.length - 1; i++) {
+    for (let i = 0; i < nodes.length - 1; i += 1) {
       const left = nodes[i];
       const right = nodes[i + 1];
       if (!left || !right) continue;
-      const x1 = padX + i * stepX + 34;
-      const x2 = padX + (i + 1) * stepX - 34;
-      const p = peerById.get(right.id) ?? peerById.get(left.id);
-      const { precision, color } = resolveWirePrecision(p);
+      const x1 = padX + i * stepX + 42;
+      const x2 = padX + (i + 1) * stepX - 42;
+      const leftPeer = peerById.get(left.id);
+      const rightPeer = peerById.get(right.id);
+      const { precision, color } = leftPeer?.outbound_wire_dtype ? resolveWirePrecision(leftPeer, "outbound") : rightPeer?.inbound_wire_dtype ? resolveWirePrecision(rightPeer, "inbound") : resolveWirePrecision(rightPeer ?? leftPeer);
       const pulsing = left.active || right.active;
-      const dur = Math.max(0.45, Math.min(2, 14 / Math.max(tokRate, 6))).toFixed(2);
       const midX = (x1 + x2) / 2;
       edges.push(
         `<line x1="${x1}" y1="${cy}" x2="${x2}" y2="${cy}" stroke="${color}" stroke-width="${strokeWidth}" class="${pulsing ? "pulse-edge" : ""}" />`
       );
       edges.push(
-        `<text x="${midX}" y="${cy - 10}" text-anchor="middle" fill="${color}" font-size="9" font-family="var(--mono)">${precision}</text>`
+        `<text x="${midX}" y="${cy - 10}" text-anchor="middle" fill="${color}" font-size="10" font-family="var(--mono)">${precision}</text>`
       );
-      if (pulsing) {
-        edges.push(
-          `<circle r="4.5" fill="${color}"><animateMotion dur="${dur}s" repeatCount="indefinite" path="M${x1},${cy} L${x2},${cy}" /></circle>`
-        );
-      }
     }
     const boxes = nodes.map((n, idx) => {
       const cx = count === 1 ? w / 2 : padX + idx * stepX;
       const baseId = n.id.replace("#ret", "");
-      const stroke = baseId === selectedPeerId2 ? "#06b6d4" : n.status === "QUARANTINED" ? "#ef4444" : n.status === "DEGRADED" ? "#f59e0b" : "#1e293b";
+      const stroke = baseId === selectedPeerId2 ? "var(--accent)" : n.status === "QUARANTINED" ? "var(--status-err)" : n.status === "DEGRADED" ? "var(--status-warn)" : "var(--stroke-strong)";
       return `
       <g class="topo-node" data-peer-id="${escapeHtml(baseId)}" style="cursor:pointer">
-        <rect x="${cx - 42}" y="${cy - 30}" width="84" height="60" rx="10" fill="#161d26" stroke="${stroke}" stroke-width="2" />
-        <text x="${cx}" y="${cy - 8}" text-anchor="middle" fill="#06b6d4" font-size="11" font-family="var(--mono)">${escapeHtml(n.label)}</text>
-        <text x="${cx}" y="${cy + 9}" text-anchor="middle" fill="#e2e8f0" font-size="10" font-family="var(--mono)">${escapeHtml(n.sub)}</text>
-        <text x="${cx}" y="${cy + 23}" text-anchor="middle" fill="#94a3b8" font-size="9" font-family="var(--mono)">${n.steps !== void 0 ? `fwd=${n.steps}` : escapeHtml(n.status)}</text>
+        <rect x="${cx - 44}" y="${cy - 30}" width="88" height="60" rx="8" fill="var(--elevated)" stroke="${stroke}" stroke-width="1.5" />
+        <text x="${cx}" y="${cy - 9}" text-anchor="middle" fill="var(--accent)" font-size="11" font-weight="600" font-family="var(--sans)">${escapeHtml(n.label)}</text>
+        <text x="${cx}" y="${cy + 8}" text-anchor="middle" fill="var(--ink)" font-size="10" font-family="var(--mono)">${escapeHtml(n.sub)}</text>
+        <text x="${cx}" y="${cy + 23}" text-anchor="middle" fill="var(--muted)" font-size="9" font-family="var(--mono)">${n.steps !== void 0 ? `fwd ${n.steps}` : escapeHtml(n.status.toLowerCase())}</text>
       </g>
     `;
     });
-    svgEl.innerHTML = `<rect x="0" y="0" width="${w}" height="${h}" fill="#0b0f14" />${edges.join("")}${boxes.join("")}`;
+    svgEl.innerHTML = `<rect x="0" y="0" width="${w}" height="${h}" fill="var(--chart-bg)" />${edges.join("")}${boxes.join("")}`;
     for (const g of Array.from(svgEl.querySelectorAll(".topo-node"))) {
       g.addEventListener("click", () => {
         const pid = g.dataset.peerId;
@@ -1462,60 +1814,62 @@
   }
   function renderInspector(inspectorEl, peer, totalLayers = 0) {
     if (!peer) {
-      inspectorEl.textContent = "Select a stage or node card to inspect hardware, KV, and audit telemetry.";
+      inspectorEl.textContent = "Select a stage or node row to inspect hardware, KV, and audit telemetry.";
       return;
     }
     const adapters = Array.isArray(peer.advertised_adapters) && peer.advertised_adapters.length ? peer.advertised_adapters.join(", ") : "none";
     const intermediate = isIntermediatePipelineStage(peer, totalLayers);
-    const stageMetricsLine = intermediate ? `slice=[${Number(peer.layer_range?.start || 0)}..${Number(peer.layer_range?.end || 0)}) \xB7 forward_steps=${Number(peer.forward_steps || 0)} \xB7 forwarded=${Number(peer.forwarded_tokens || 0)} \xB7 stage=intermediate (activation pass)` : `slice=[${Number(peer.layer_range?.start || 0)}..${Number(peer.layer_range?.end || 0)}) \xB7 forward_steps=${Number(peer.forward_steps || 0)} \xB7 verified=${Number(peer.verified_tokens || 0)} \xB7 forwarded=${Number(peer.forwarded_tokens || 0)}`;
+    const stageMetricsLine = intermediate ? `slice=[${Number(peer.layer_range?.start || 0)}, ${Number(peer.layer_range?.end || 0)}) \xB7 forward_steps=${Number(peer.forward_steps || 0)} \xB7 forwarded=${Number(peer.forwarded_tokens || 0)} \xB7 stage=intermediate` : `slice=[${Number(peer.layer_range?.start || 0)}, ${Number(peer.layer_range?.end || 0)}) \xB7 forward_steps=${Number(peer.forward_steps || 0)} \xB7 verified=${Number(peer.verified_tokens || 0)} \xB7 forwarded=${Number(peer.forwarded_tokens || 0)}`;
+    const procRamMb = peerProcessRamMb(peer);
+    const standbyCode = peer.standby_reason_code;
+    const standbySuffix = standbyCode ? ` \xB7 standby=${escapeHtml(standbyCode)}` : "";
     inspectorEl.innerHTML = `
-    <div><strong>Node ${escapeHtml(peer.peer_id)}</strong> (${escapeHtml(peer.health_status || "HEALTHY")})</div>
-    <div>addr=${escapeHtml(peer.listen_addr || "local")} \xB7 role=${escapeHtml(peer.role || "Worker")} \xB7 spec=${escapeHtml(peer.specialization || "Balanced")} \xB7 mode=${escapeHtml(peer.execution_mode)}</div>
+    <div><strong>Node ${escapeHtml(peer.peer_id)}</strong> (${escapeHtml(peer.health_status || "HEALTHY")})${standbySuffix}</div>
+    <div>addr=${escapeHtml(peer.listen_addr || "local")} \xB7 role=${escapeHtml(peer.role || "Worker")} \xB7 mode=${escapeHtml(peer.execution_mode)}</div>
     <div>${stageMetricsLine}</div>
     <div>kv=${escapeHtml(peer.kv_quant_mode || "auto")} (${Number(peer.kv_compression_ratio || 1).toFixed(2)}x, saved=${Number(peer.kv_saved_bytes || 0)} B) \xB7 sessions=${Number(peer.active_sessions || 0)} \xB7 queue=${Number(peer.queue_depth || 0)}</div>
-    <div>cpu=${Number(peer.cpu_load_pct || 0).toFixed(1)}% \xB7 ram=${Number(peer.ram_used_mb || 0)}/${Number(peer.available_ram_mb || 0)} MB \xB7 vram=${Number(peer.available_vram_mb || 0)} MB \xB7 audit_rate=${(Number(peer.audit_rate ?? 1) * 100).toFixed(1)}% \xB7 rag=${Number(peer.rag_documents || 0)}docs/${Number(peer.rag_chunks || 0)}ch \xB7 adapters=${escapeHtml(adapters)}</div>
+    <div>cpu=${Number(peer.cpu_load_pct || 0).toFixed(1)}% \xB7 ram=${procRamMb}/${Number(peer.available_ram_mb || 0)} MB \xB7 vram=${Number(peer.available_vram_mb || 0)} MB \xB7 audit=${(Number(peer.audit_rate ?? 1) * 100).toFixed(1)}% \xB7 adapters=${escapeHtml(adapters)}</div>
   `;
   }
   function renderMachineCard(group, totalLayers, selectedPeerId2, peerCounters2) {
-    const cards = group.peers.map((peer) => {
+    const rows = group.peers.map((peer) => {
       const start = Number(peer.layer_range?.start || 0);
       const end = Number(peer.layer_range?.end || 0);
       const layerCount = Math.max(0, end - start);
-      const pct = totalLayers > 0 ? layerCount / totalLayers * 100 : 0;
       const nowTokens = Number(peer.verified_tokens || 0);
       const nowSteps = Number(peer.forward_steps || 0);
       const nowAt = Date.now();
       const { tokRate, stepRate } = computePeerRates(peerCounters2, peer.peer_id, nowTokens, nowSteps, nowAt);
       const intermediate = isIntermediatePipelineStage(peer, totalLayers);
       const hasGpu = Number(peer.available_vram_mb || 0) > 0;
-      const computeBadge = hasGpu ? `GPU \xB7 ${(peer.available_vram_mb / 1024).toFixed(1)}G VRAM` : `CPU \xB7 ${(peer.available_ram_mb / 1024).toFixed(1)}G RAM`;
+      const hwLabel = hasGpu ? `GPU \xB7 ${(peer.available_vram_mb / 1024).toFixed(1)} GB VRAM` : `CPU \xB7 ${(peer.available_ram_mb / 1024).toFixed(1)} GB RAM`;
       const health = normalizeHealthStatus(peer.health_status);
       const sel = peer.peer_id === selectedPeerId2 ? "stage selected" : "stage";
-      const stageLabel = layerCount > 0 ? `[${start}..${end})` : peer.role || "Edge";
-      const rttLabel = peer.rtt_ms !== null && Number.isFinite(Number(peer.rtt_ms)) ? `${Number(peer.rtt_ms).toFixed(2)} ms` : "rtt n/a";
-      const telemetryLine = intermediate ? `fwd=${nowSteps} \xB7 q=${Number(peer.queue_depth || 0)} \xB7 ${stepRate.toFixed(1)} steps/s` : `fwd=${nowSteps} \xB7 verified=${Math.floor(nowTokens)} \xB7 q=${Number(peer.queue_depth || 0)} \xB7 ${tokRate.toFixed(1)} tok/s`;
+      const stageLabel = layerCount > 0 ? `Layers ${start} to ${end - 1} \xB7 --layers ${start}-${end}` : peer.role || "Gateway";
+      const rttLabel = peer.rtt_ms !== null && Number.isFinite(Number(peer.rtt_ms)) ? `${Number(peer.rtt_ms).toFixed(1)} ms` : "local";
+      const offloadMs = Number(peer.offload_h2d_ms || 0);
+      const procRamMb = peerProcessRamMb(peer);
+      const telemetryLine = intermediate ? `CPU ${Number(peer.cpu_load_pct || 0).toFixed(0)}% \xB7 RAM ${procRamMb}/${Number(peer.available_ram_mb || 0)} MB \xB7 fwd ${nowSteps} \xB7 offload ${offloadMs.toFixed(1)} ms \xB7 ${stepRate.toFixed(1)} steps/s` : `CPU ${Number(peer.cpu_load_pct || 0).toFixed(0)}% \xB7 RAM ${procRamMb}/${Number(peer.available_ram_mb || 0)} MB \xB7 fwd ${nowSteps} \xB7 offload ${offloadMs.toFixed(1)} ms \xB7 ${tokRate.toFixed(1)} tok/s`;
       return `
         <div class="${sel}" data-peer-id="${escapeHtml(peer.peer_id)}">
-          <div class="stage-head">
-            <span class="stage-title">${escapeHtml(shortPeer2(peer.peer_id))} \xB7 ${escapeHtml(stageLabel)}</span>
-            <span class="dash-badge ${healthBadgeClass(health)}">${escapeHtml(health)}</span>
+          <div>
+            <div class="stage-title">${escapeHtml(shortPeer2(peer.peer_id))} \xB7 ${escapeHtml(stageLabel)}</div>
+            <div class="stage-meta-line">${escapeHtml(hwLabel)} \xB7 ${escapeHtml(telemetryLine)}</div>
           </div>
-          <div class="stage-head">
-            <span class="pill">${escapeHtml(computeBadge)}</span>
-            <span class="pill ${classForRtt(peer.rtt_ms)}">${rttLabel}</span>
+          <div class="stage-right">
+            <span class="mono">${escapeHtml(rttLabel)}</span>
+            <span class="status-cell ${healthBadgeClass(health)}">${escapeHtml(health)}</span>
           </div>
-          <div class="stage-meter"><div class="stage-fill" style="width:${Math.max(4, Math.min(100, pct))}%"></div></div>
-          <div class="mono">${telemetryLine}</div>
         </div>
       `;
     }).join("");
     return `
-    <div class="machine-card">
+    <div class="machine-group">
       <div class="machine-head">
         <span>${escapeHtml(formatHostLabel(group.hostIp))}</span>
-        <span class="pill">${group.peers.length} node(s) \xB7 ${(group.totalRamMb / 1024).toFixed(1)}G RAM${group.totalVramMb > 0 ? ` / ${(group.totalVramMb / 1024).toFixed(1)}G VRAM` : ""}</span>
+        <span class="mono tabular-nums">${group.peers.length} ${group.peers.length === 1 ? "node" : "nodes"} \xB7 ${(group.totalRamMb / 1024).toFixed(1)} GB RAM${group.totalVramMb > 0 ? ` \xB7 ${(group.totalVramMb / 1024).toFixed(1)} GB VRAM` : ""}</span>
       </div>
-      <div class="stage-row">${cards}</div>
+      <div class="stage-row">${rows}</div>
     </div>
   `;
   }
@@ -1538,14 +1892,25 @@
       rtt_ms: p.rtt_ms,
       forward_steps: p.forward_steps || 0
     }));
-    pipelineMetaEl.textContent = `peer=${shortPeer2(status.peer_id)} mode=${status.local_model?.execution_mode ?? "Gateway"} total_layers=${totalLayers || "unknown"}`;
+    pipelineMetaEl.textContent = `Gateway ${shortPeer2(status.peer_id)} \xB7 ${status.local_model?.execution_mode ?? "TensorSlice"} \xB7 ${totalLayers || "--"} layers`;
     coverageEl.innerHTML = !totalLayers || totalLayers <= 0 ? "" : coverage.spans.filter((s) => s.end > s.start).map(
-      (s) => `<div class="coverage-span" style="left:${s.start / totalLayers * 100}%;width:${Math.max(
+      (s) => `<div class="coverage-span${s.overlaps ? " overlap" : ""}" style="left:${s.start / totalLayers * 100}%;width:${Math.max(
         1,
         (s.end - s.start) / totalLayers * 100
       )}%"></div>`
     ).join("");
-    gapsEl.innerHTML = coverage.gaps.length ? coverage.gaps.map((g) => `<div class="gap">Layer gap detected: [${g.start}..${g.end})</div>`).join("") : "";
+    const alerts = [];
+    for (const ov of coverage.overlaps || []) {
+      alerts.push(
+        `<div class="overlap-alert">Overlap detected: ${escapeHtml(formatLayerSpanText(ov))} hosted on multiple nodes. Adjust --layers to eliminate duplicate work.</div>`
+      );
+    }
+    for (const g of coverage.gaps) {
+      alerts.push(
+        `<div class="gap-alert">Missing ${escapeHtml(formatLayerSpanText(g))} ([${g.start}, ${g.end})). Assign a worker to complete the pipeline.</div>`
+      );
+    }
+    gapsEl.innerHTML = alerts.join("");
     const selectPeer = (pid) => {
       onSelect(pid);
       renderPipelineTopology(status, coverage, { ...opts, selectedPeerId: pid });
@@ -1553,21 +1918,167 @@
     renderTopologySvg(svgEl, status, stages, prevForwards2, selectedPeerId2, selectPeer);
     for (const s of stages) prevForwards2.set(s.peer_id, Number(s.forward_steps || 0));
     if (!peers.length) {
-      machinesEl.innerHTML = `<div class="gap">No registered peers available.</div>`;
+      machinesEl.innerHTML = `<div class="gap-alert">No registered peers available.</div>`;
       renderInspector(inspectorEl, null);
       return;
     }
     const machineGroups = groupPeersByMachine(peers);
     machinesEl.innerHTML = machineGroups.map((g) => renderMachineCard(g, totalLayers, selectedPeerId2, peerCounters2)).join("");
-    for (const el of Array.from(machinesEl.querySelectorAll(".stage"))) {
-      el.addEventListener("click", () => {
-        const pid = el.dataset.peerId;
+    for (const el2 of Array.from(machinesEl.querySelectorAll(".stage"))) {
+      el2.addEventListener("click", () => {
+        const pid = el2.dataset.peerId;
         if (pid) selectPeer(pid);
       });
     }
     const inspected = peers.find((p) => p.peer_id === selectedPeerId2) ?? peers[0] ?? null;
     renderInspector(inspectorEl, inspected, totalLayers);
   }
+
+  // src/dashboard/raw-data-view.ts
+  var RawDataController = class {
+    source = "json";
+    format = "pretty";
+    lastJsonPayload = null;
+    lastPromText = "";
+    viewTelemetryEl;
+    viewRawEl;
+    tabTelemetryBtn;
+    tabRawBtn;
+    sourceJsonBtn;
+    sourcePromBtn;
+    formatPrettyBtn;
+    formatRawBtn;
+    refreshBtn;
+    copyBtn;
+    downloadBtn;
+    authPromptEl;
+    openAccessBtn;
+    outputEl;
+    fetchStatus;
+    fetchMetrics;
+    onOpenAccess;
+    constructor(options = {}) {
+      this.viewTelemetryEl = document.getElementById("view-telemetry");
+      this.viewRawEl = document.getElementById("view-raw");
+      this.tabTelemetryBtn = document.getElementById("nav-tab-telemetry");
+      this.tabRawBtn = document.getElementById("nav-tab-raw");
+      this.sourceJsonBtn = document.getElementById("raw-source-json");
+      this.sourcePromBtn = document.getElementById("raw-source-prom");
+      this.formatPrettyBtn = document.getElementById("raw-format-pretty");
+      this.formatRawBtn = document.getElementById("raw-format-raw");
+      this.refreshBtn = document.getElementById("raw-refresh-btn");
+      this.copyBtn = document.getElementById("raw-copy-btn");
+      this.downloadBtn = document.getElementById("raw-download-btn");
+      this.authPromptEl = document.getElementById("raw-auth-prompt");
+      this.openAccessBtn = document.getElementById("raw-open-access-btn");
+      this.outputEl = document.getElementById("raw-output");
+      this.fetchStatus = options.fetchStatus ?? (() => apiGetStatus());
+      this.fetchMetrics = options.fetchMetrics ?? (() => apiGetMetrics());
+      this.onOpenAccess = options.onOpenAccess;
+      this.bindEvents();
+    }
+    showView(view) {
+      const isRaw = view === "raw";
+      if (this.viewTelemetryEl) this.viewTelemetryEl.hidden = isRaw;
+      if (this.viewRawEl) this.viewRawEl.hidden = !isRaw;
+      this.tabTelemetryBtn?.classList.toggle("active", !isRaw);
+      this.tabTelemetryBtn?.setAttribute("aria-pressed", String(!isRaw));
+      this.tabRawBtn?.classList.toggle("active", isRaw);
+      this.tabRawBtn?.setAttribute("aria-pressed", String(isRaw));
+      if (isRaw) {
+        void this.refresh();
+      }
+    }
+    async refresh() {
+      if (!this.outputEl) return;
+      if (this.authPromptEl) this.authPromptEl.hidden = true;
+      this.outputEl.textContent = "Loading...";
+      try {
+        if (this.source === "json") {
+          this.lastJsonPayload = await this.fetchStatus();
+        } else {
+          this.lastPromText = await this.fetchMetrics();
+        }
+        this.renderOutput();
+      } catch (err) {
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          if (this.authPromptEl) this.authPromptEl.hidden = false;
+          this.outputEl.textContent = "Unauthorized: set a valid Bearer token in Access.";
+          return;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        this.outputEl.textContent = `Failed to load ${this.source === "json" ? "status JSON" : "Prometheus metrics"}: ${msg}`;
+      }
+    }
+    getFormattedText() {
+      if (this.source === "json") {
+        if (this.lastJsonPayload === null) return "";
+        return this.format === "pretty" ? JSON.stringify(this.lastJsonPayload, null, 2) : JSON.stringify(this.lastJsonPayload);
+      }
+      if (this.format === "pretty") {
+        return this.lastPromText;
+      }
+      return this.lastPromText.split(/\r?\n/).filter((line) => line.trim().length > 0 && !line.trim().startsWith("#")).join("\n");
+    }
+    renderOutput() {
+      if (!this.outputEl) return;
+      this.outputEl.textContent = this.getFormattedText() || "No data available.";
+    }
+    setSource(next) {
+      this.source = next;
+      this.sourceJsonBtn?.classList.toggle("active", next === "json");
+      this.sourceJsonBtn?.setAttribute("aria-pressed", String(next === "json"));
+      this.sourcePromBtn?.classList.toggle("active", next === "prom");
+      this.sourcePromBtn?.setAttribute("aria-pressed", String(next === "prom"));
+      void this.refresh();
+    }
+    setFormat(next) {
+      this.format = next;
+      this.formatPrettyBtn?.classList.toggle("active", next === "pretty");
+      this.formatPrettyBtn?.setAttribute("aria-pressed", String(next === "pretty"));
+      this.formatRawBtn?.classList.toggle("active", next === "raw");
+      this.formatRawBtn?.setAttribute("aria-pressed", String(next === "raw"));
+      this.renderOutput();
+    }
+    bindEvents() {
+      this.tabTelemetryBtn?.addEventListener("click", () => this.showView("telemetry"));
+      this.tabRawBtn?.addEventListener("click", () => this.showView("raw"));
+      this.sourceJsonBtn?.addEventListener("click", () => this.setSource("json"));
+      this.sourcePromBtn?.addEventListener("click", () => this.setSource("prom"));
+      this.formatPrettyBtn?.addEventListener("click", () => this.setFormat("pretty"));
+      this.formatRawBtn?.addEventListener("click", () => this.setFormat("raw"));
+      this.refreshBtn?.addEventListener("click", () => void this.refresh());
+      this.openAccessBtn?.addEventListener("click", () => this.onOpenAccess?.());
+      this.copyBtn?.addEventListener("click", () => {
+        const text = this.getFormattedText();
+        if (!text || !navigator.clipboard) return;
+        void navigator.clipboard.writeText(text).then(() => {
+          if (this.copyBtn) {
+            this.copyBtn.textContent = "Copied";
+            setTimeout(() => {
+              if (this.copyBtn) this.copyBtn.textContent = "Copy";
+            }, 1200);
+          }
+        }).catch(() => {
+        });
+      });
+      this.downloadBtn?.addEventListener("click", () => {
+        const text = this.getFormattedText();
+        if (!text) return;
+        const ext = this.source === "json" ? "json" : "prom";
+        const mime = this.source === "json" ? "application/json;charset=utf-8" : "text/plain;charset=utf-8";
+        const blob = new Blob([text], { type: mime });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `harmony-telemetry.${ext}`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1e3);
+      });
+    }
+  };
 
   // src/dashboard/setup-wizard-model.ts
   var DEFAULT_ENGINE_SETTINGS = {
@@ -1927,8 +2438,46 @@
     }
     return logical > 1 ? Math.max(1, Math.floor(logical / 2)) : 1;
   }
-  function escapeHtml2(raw) {
-    return raw.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== void 0) node.textContent = text;
+    return node;
+  }
+  function createAccelIconSvg(hasGpu) {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("width", "15");
+    svg.setAttribute("height", "15");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("aria-hidden", "true");
+    const rect = document.createElementNS(ns, "rect");
+    const path = document.createElementNS(ns, "path");
+    if (hasGpu) {
+      rect.setAttribute("x", "3");
+      rect.setAttribute("y", "6");
+      rect.setAttribute("width", "18");
+      rect.setAttribute("height", "12");
+      rect.setAttribute("rx", "2");
+      const circle = document.createElementNS(ns, "circle");
+      circle.setAttribute("cx", "9");
+      circle.setAttribute("cy", "12");
+      circle.setAttribute("r", "2.5");
+      path.setAttribute("d", "M15 10h3M15 14h3M7 18v2M17 18v2");
+      svg.append(rect, circle, path);
+    } else {
+      rect.setAttribute("x", "6");
+      rect.setAttribute("y", "6");
+      rect.setAttribute("width", "12");
+      rect.setAttribute("height", "12");
+      rect.setAttribute("rx", "1.5");
+      path.setAttribute("d", "M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4");
+      svg.append(rect, path);
+    }
+    return svg;
   }
   function copyText(text, statusEl, label) {
     if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
@@ -1952,8 +2501,6 @@
     a.remove();
     URL.revokeObjectURL(url);
   }
-  var GPU_ICON_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="2"/><circle cx="9" cy="12" r="2.5"/><path d="M15 10h3M15 14h3M7 18v2M17 18v2"/></svg>`;
-  var CPU_ICON_SVG = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1.5"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>`;
   var SetupWizardController = class {
     overlayEl;
     openBtn;
@@ -2012,8 +2559,11 @@
     selectedModelId = "";
     activeCmdIndex = 0;
     commandsDrawerOpen = false;
+    isSaving = false;
+    onUnauthorized;
     engineSettings = { ...DEFAULT_ENGINE_SETTINGS };
-    constructor() {
+    constructor(options) {
+      this.onUnauthorized = options?.onUnauthorized;
       this.overlayEl = mustGetElementById("setup-wizard-overlay");
       this.openBtn = mustGetElementById("open-setup-wizard");
       this.closeBtn = mustGetElementById("wizard-close");
@@ -2276,11 +2826,16 @@
         this.applyRecommendation(rec, preferWorkloadTop);
         this.updateHeaderStatus();
       } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          this.statusEl.textContent = "Authentication required (401). Please sign in via Access and retry.";
+          this.onUnauthorized?.();
+          return;
+        }
         this.statusEl.textContent = err instanceof Error ? err.message : "Failed to fetch recommendation";
       }
     }
     async saveProfile(fromDetailed) {
-      if (!this.rec) return;
+      if (!this.rec || this.isSaving) return;
       const model = this.selectedModel() ?? this.rec.recommended_models[0];
       if (!model) {
         this.statusEl.textContent = "No eligible model selected.";
@@ -2309,13 +2864,23 @@
         max_knowledge_gb: this.rec.max_knowledge_gb,
         trusted_providers: this.rec.active_profile?.trusted_providers ?? ["huggingface"]
       };
+      this.isSaving = true;
+      this.applySetupBtn.disabled = true;
       this.statusEl.textContent = "Saving node-profile.json...";
       try {
         const saved = await apiSaveProfile(payload);
         this.applyRecommendation(saved);
         this.statusEl.textContent = `Saved profile (${model.repo_id}) - restart workers to reload weights.`;
       } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          this.statusEl.textContent = "Authentication required (401). Please sign in via Access and retry.";
+          this.onUnauthorized?.();
+          return;
+        }
         this.statusEl.textContent = err instanceof Error ? err.message : "Failed to save profile";
+      } finally {
+        this.isSaving = false;
+        this.applySetupBtn.disabled = false;
       }
     }
     applyRecommendation(rec, preferWorkloadTop = false) {
@@ -2429,7 +2994,7 @@
       const restartCount = countRestartRequiredChanges(this.engineSettings);
       if (this.restartDiffEl) {
         if (restartCount > 0) {
-          this.restartDiffEl.textContent = `${restartCount} restart-required ${restartCount === 1 ? "change" : "changes"} \u2014 download updated launcher or copy per-node commands to apply.`;
+          this.restartDiffEl.textContent = `${restartCount} restart-required ${restartCount === 1 ? "change" : "changes"}. Download updated launcher or copy per-node commands to apply.`;
           this.restartDiffEl.hidden = false;
         } else {
           this.restartDiffEl.hidden = true;
@@ -2440,28 +3005,34 @@
       const model = this.selectedModel() ?? rec.recommended_models[0];
       if (!model) {
         this.capacityBannerEl.textContent = rec.plain_english_summary;
-        if (this.layerMapEl) this.layerMapEl.innerHTML = "";
+        if (this.layerMapEl) this.layerMapEl.replaceChildren();
         return;
       }
       const compute = deriveClusterComputeSummary(rec, this.liveStatus, model);
-      const icon = compute.hasGpu ? GPU_ICON_SVG : CPU_ICON_SVG;
-      const unpinnedBadge = !isPinnedSha(this.engineSettings.hfRevision) ? `<span class="inline-amber-badge">Unpinned revision (main)</span>` : "";
-      this.capacityBannerEl.innerHTML = `
-      <div class="hero-headline-row">
-        <h3 class="hero-model-title">${escapeHtml2(model.repo_id)} \xB7 ${escapeHtml2(compute.acceleratorLabel)}</h3>
-      </div>
-      <div class="hero-meta-line">
-        <span class="hero-accel-icon">${icon}</span>
-        <span>${escapeHtml2(compute.throughputLabel)}</span>
-        <span aria-hidden="true">\xB7</span>
-        <span>${escapeHtml2(model.spdx_license)}</span>
-        <span aria-hidden="true">\xB7</span>
-        <span>${escapeHtml2(model.provider_badge)}</span>
-        <span aria-hidden="true">\xB7</span>
-        <span>${escapeHtml2(model.replica_tier_label)}</span>
-        ${unpinnedBadge}
-      </div>
-    `;
+      const headlineRow = el("div", "hero-headline-row");
+      headlineRow.append(el("h3", "hero-model-title", `${model.repo_id} \xB7 ${compute.acceleratorLabel}`));
+      const metaLine = el("div", "hero-meta-line");
+      const accelSpan = el("span", "hero-accel-icon");
+      accelSpan.append(createAccelIconSvg(compute.hasGpu));
+      const dot = () => {
+        const s = el("span", void 0, "\xB7");
+        s.setAttribute("aria-hidden", "true");
+        return s;
+      };
+      metaLine.append(
+        accelSpan,
+        el("span", void 0, compute.throughputLabel),
+        dot(),
+        el("span", void 0, model.spdx_license),
+        dot(),
+        el("span", void 0, model.provider_badge),
+        dot(),
+        el("span", void 0, model.replica_tier_label)
+      );
+      if (!isPinnedSha(this.engineSettings.hfRevision)) {
+        metaLine.append(el("span", "inline-amber-badge", "Unpinned revision (main)"));
+      }
+      this.capacityBannerEl.replaceChildren(headlineRow, metaLine);
       this.renderLayerMap(rec, model, compute.hasGpu);
     }
     renderLayerMap(rec, model, hasGpu) {
@@ -2486,132 +3057,185 @@
         });
       }
       const report = analyzeLayerCoverage(sliceInputs, totalLayers);
-      const segmentsHtml = [];
+      const header = el("div", "layer-map-header");
+      header.append(
+        el("span", void 0, `Layer Allocation Map (0..${report.totalLayers - 1})`),
+        el("span", "tabular-nums", `${report.coveredCount}/${report.totalLayers} covered`)
+      );
+      const bar = el("div", "layer-bar");
+      bar.setAttribute("role", "img");
+      bar.setAttribute(
+        "aria-label",
+        `Layer allocation map ${report.coveredCount} of ${report.totalLayers} layers covered`
+      );
       for (let i = 0; i < report.totalLayers; i += 1) {
         const owners = report.slices.map((s, idx) => ({ s, idx })).filter(({ s }) => i >= s.start && i < s.end);
         if (owners.length === 0) {
-          segmentsHtml.push(`<span class="layer-cell gap" title="Layer ${i}: missing"></span>`);
+          const cell = el("span", "layer-cell gap");
+          cell.title = `Layer ${i}: missing`;
+          bar.append(cell);
         } else if (owners.length > 1) {
-          segmentsHtml.push(
-            `<span class="layer-cell overlap" title="Layer ${i}: overlap (${owners.length} nodes)"></span>`
-          );
+          const cell = el("span", "layer-cell overlap");
+          cell.title = `Layer ${i}: overlap (${owners.length} nodes)`;
+          bar.append(cell);
         } else {
           const firstOwner = owners[0];
-          const color = SLICE_PALETTE[firstOwner.idx % SLICE_PALETTE.length];
-          segmentsHtml.push(
-            `<span class="layer-cell" style="background:${color}" title="Layer ${i}: ${escapeHtml2(firstOwner.s.label)}"></span>`
-          );
+          const cell = el("span", "layer-cell");
+          cell.style.background = SLICE_PALETTE[firstOwner.idx % SLICE_PALETTE.length] ?? "#059669";
+          cell.title = `Layer ${i}: ${firstOwner.s.label}`;
+          bar.append(cell);
         }
       }
-      const legendHtml = report.slices.map((s, idx) => {
-        const color = SLICE_PALETTE[idx % SLICE_PALETTE.length];
-        return `
-          <div class="layer-slice-item">
-            <span class="slice-swatch" style="background:${color}"></span>
-            <span class="slice-node">${escapeHtml2(s.label)}</span>
-            <span class="slice-range">${escapeHtml2(s.inclusiveLabel)}</span>
-            <code class="slice-cli">${escapeHtml2(s.cliFlag)}</code>
-          </div>
-        `;
-      }).join("");
-      const gapWarn = report.missingLayers.length ? `<div class="inline-validation error">Missing layers: ${report.missingLayers.join(", ")} \u2014 /readyz remains 503 warming_up</div>` : "";
-      const overlapWarn = report.overlappingLayers.length ? `<div class="inline-validation warn">Overlapping layers: ${report.overlappingLayers.join(", ")}</div>` : "";
-      this.layerMapEl.innerHTML = `
-      <div class="layer-map-header">
-        <span>Layer Allocation Map (0..${report.totalLayers - 1})</span>
-        <span class="tabular-nums">${report.coveredCount}/${report.totalLayers} covered</span>
-      </div>
-      <div class="layer-bar" role="img" aria-label="Layer allocation map ${report.coveredCount} of ${report.totalLayers} layers covered">${segmentsHtml.join("")}</div>
-      <div class="layer-slice-legend">${legendHtml}</div>
-      ${gapWarn}
-      ${overlapWarn}
-    `;
+      const legend = el("div", "layer-slice-legend");
+      report.slices.forEach((s, idx) => {
+        const item = el("div", "layer-slice-item");
+        const swatch = el("span", "slice-swatch");
+        swatch.style.background = SLICE_PALETTE[idx % SLICE_PALETTE.length] ?? "#059669";
+        item.append(
+          swatch,
+          el("span", "slice-node", s.label),
+          el("span", "slice-range", s.inclusiveLabel),
+          el("code", "slice-cli", s.cliFlag)
+        );
+        legend.append(item);
+      });
+      const nodes = [header, bar, legend];
+      if (report.missingLayers.length) {
+        nodes.push(
+          el(
+            "div",
+            "inline-validation error",
+            `Missing layers: ${report.missingLayers.join(", ")} (/readyz remains 503 warming_up)`
+          )
+        );
+      }
+      if (report.overlappingLayers.length) {
+        nodes.push(
+          el(
+            "div",
+            "inline-validation warn",
+            `Overlapping layers: ${report.overlappingLayers.join(", ")}`
+          )
+        );
+      }
+      this.layerMapEl.replaceChildren(...nodes);
     }
     renderGuidedSummary(rec) {
       if (!this.guidedSummaryEl) return;
       const model = this.selectedModel() ?? rec.recommended_models[0];
       const badges = getEngineStateBadges(model, this.engineSettings);
       const revLabel = isPinnedSha(this.engineSettings.hfRevision) ? this.engineSettings.hfRevision.slice(0, 10) : "main (unpinned)";
-      this.guidedSummaryEl.innerHTML = `
-      <div class="guided-row">
-        <span class="guided-label">Placement</span>
-        <span class="guided-value">Layers: <code>${escapeHtml2(this.layersInputEl.value.trim() || "auto")}</code> \xB7 Spillover: <code>${escapeHtml2(this.engineSettings.spilloverPolicy)}</code> \xB7 Offload: <code>${escapeHtml2(this.engineSettings.offloadMode)}</code></span>
-      </div>
-      <div class="guided-row">
-        <span class="guided-label">Network</span>
-        <span class="guided-value">Wire: <code>${escapeHtml2(this.engineSettings.wireQuant === "int8" ? "aswt-int8" : this.engineSettings.wireQuant)}</code> \xB7 Revision: <code>${escapeHtml2(revLabel)}</code></span>
-      </div>
-      <div class="guided-row">
-        <span class="guided-label">MoE Engine</span>
-        <span class="guided-value">${escapeHtml2(badges.moeBadge)} (split: <code>${escapeHtml2(this.engineSettings.moeSplitMode)}</code>, repack: <code>${escapeHtml2(this.engineSettings.moeCpuRepack)}</code>, replicas: <code>${this.engineSettings.moeExpertReplicas}</code>)</span>
-      </div>
-    `;
+      const makeRow = (label, parts) => {
+        const row = el("div", "guided-row");
+        const val = el("span", "guided-value");
+        for (const p of parts) {
+          val.append(typeof p === "string" ? document.createTextNode(p) : p);
+        }
+        row.append(el("span", "guided-label", label), val);
+        return row;
+      };
+      const wireMode = this.engineSettings.wireQuant === "int8" ? "aswt-int8" : this.engineSettings.wireQuant;
+      this.guidedSummaryEl.replaceChildren(
+        makeRow("Placement", [
+          "Layers: ",
+          el("code", void 0, this.layersInputEl.value.trim() || "auto"),
+          " \xB7 Spillover: ",
+          el("code", void 0, this.engineSettings.spilloverPolicy),
+          " \xB7 Offload: ",
+          el("code", void 0, this.engineSettings.offloadMode)
+        ]),
+        makeRow("Network", [
+          "Wire: ",
+          el("code", void 0, wireMode),
+          " \xB7 Revision: ",
+          el("code", void 0, revLabel)
+        ]),
+        makeRow("MoE Engine", [
+          `${badges.moeBadge} (split: `,
+          el("code", void 0, this.engineSettings.moeSplitMode),
+          ", repack: ",
+          el("code", void 0, this.engineSettings.moeCpuRepack),
+          ", replicas: ",
+          el("code", void 0, String(this.engineSettings.moeExpertReplicas)),
+          ")"
+        ])
+      );
     }
     renderHardwareTable(rec) {
       const host = rec.scan.local_host;
-      const gpuLines = host.gpus.length ? host.gpus.map(
-        (g) => `${escapeHtml2(g.vendor)} ${escapeHtml2(g.name)} (${g.usable_vram_mb} MB usable / ${g.display_reserve_mb} MB reserve)`
-      ).join("<br />") : "CPU / TurboQuant only";
       const gapText = rec.scan.mesh.uncovered_gaps.length ? rec.scan.mesh.uncovered_gaps.map((g) => `[${g.start}..${g.end})`).join(", ") : "None";
-      const peerRows = rec.scan.mesh.peers.map(
-        (p) => `
-          <tr>
-            <td>${escapeHtml2(p.peer_id.slice(0, 12))}</td>
-            <td>${escapeHtml2(p.host_ip)}</td>
-            <td>${p.rtt_ms !== null ? `${p.rtt_ms.toFixed(1)} ms` : "--"}</td>
-            <td>${Math.round(p.available_ram_mb / 1024)} GB RAM / ${Math.round(p.available_vram_mb / 1024)} GB VRAM</td>
-            <td>[${p.layer_range.start}..${p.layer_range.end})</td>
-          </tr>
-        `
-      ).join("");
       const physicalCores = resolvePhysicalCores(host);
-      this.hardwareTableEl.innerHTML = `
-      <div class="mono">
-        Local: ${physicalCores}P/${host.logical_cores}L cores |
-        ${Math.round(host.available_ram_mb / 1024)} GB free RAM |
-        ${host.free_disk_gb.toFixed(1)} GB free disk |
-        Gaps: ${escapeHtml2(gapText)}
-      </div>
-      <div class="mono">GPU: ${gpuLines}</div>
-      ${peerRows ? `<div class="wizard-table-wrap"><table><thead><tr><th>Peer</th><th>Host IP</th><th>RTT</th><th>Memory</th><th>Layers</th></tr></thead><tbody>${peerRows}</tbody></table></div>` : `<div class="mono">No remote mesh peers discovered yet (seed mode).</div>`}
-    `;
+      const summaryEl = el(
+        "div",
+        "mono",
+        `Local: ${physicalCores}P/${host.logical_cores}L cores | ${Math.round(host.available_ram_mb / 1024)} GB free RAM | ${host.free_disk_gb.toFixed(1)} GB free disk | Gaps: ${gapText}`
+      );
+      const gpuEl = el("div", "mono");
+      gpuEl.append(document.createTextNode("GPU: "));
+      if (host.gpus.length) {
+        host.gpus.forEach((g, idx) => {
+          if (idx > 0) gpuEl.append(document.createElement("br"));
+          gpuEl.append(
+            document.createTextNode(
+              `${g.vendor} ${g.name} (${g.usable_vram_mb} MB usable / ${g.display_reserve_mb} MB reserve)`
+            )
+          );
+        });
+      } else {
+        gpuEl.append(document.createTextNode("CPU / TurboQuant only"));
+      }
+      let meshEl;
+      if (rec.scan.mesh.peers.length) {
+        const wrap = el("div", "wizard-table-wrap");
+        const table = el("table");
+        const thead = el("thead");
+        const headRow = el("tr");
+        for (const h of ["Peer", "Host IP", "RTT", "Memory", "Layers"]) {
+          headRow.append(el("th", void 0, h));
+        }
+        thead.append(headRow);
+        const tbody = el("tbody");
+        for (const p of rec.scan.mesh.peers) {
+          const tr = el("tr");
+          tr.append(
+            el("td", void 0, p.peer_id.slice(0, 12)),
+            el("td", void 0, p.host_ip),
+            el("td", void 0, p.rtt_ms !== null ? `${p.rtt_ms.toFixed(1)} ms` : "--"),
+            el(
+              "td",
+              void 0,
+              `${Math.round(p.available_ram_mb / 1024)} GB RAM / ${Math.round(p.available_vram_mb / 1024)} GB VRAM`
+            ),
+            el("td", void 0, `[${p.layer_range.start}..${p.layer_range.end})`)
+          );
+          tbody.append(tr);
+        }
+        table.append(thead, tbody);
+        wrap.append(table);
+        meshEl = wrap;
+      } else {
+        meshEl = el("div", "mono", "No remote mesh peers discovered yet (seed mode).");
+      }
+      this.hardwareTableEl.replaceChildren(summaryEl, gpuEl, meshEl);
     }
     renderModelsTable(rec) {
-      const rows = rec.recommended_models.map((m) => {
-        const checked = m.model_id === this.selectedModelId ? "checked" : "";
-        const execLabel = m.execution_mode === "native_slice" ? "Native Slice" : "Local Runtime";
-        const authTag = m.requires_hf_token ? `<span class="wizard-badge warn">HF_TOKEN Required</span>` : "";
-        const parenIdx = m.replica_tier_label.indexOf(" (");
-        const replicaHead = parenIdx > 0 ? m.replica_tier_label.slice(0, parenIdx) : m.replica_tier_label;
-        const replicaSub = parenIdx > 0 ? m.replica_tier_label.slice(parenIdx + 2).replace(/\)$/, "") : "";
-        return `
-          <tr data-model-row="${escapeHtml2(m.model_id)}">
-            <td><input type="radio" name="wizard-model-choice" value="${escapeHtml2(m.model_id)}" ${checked} /></td>
-            <td>
-              <strong>${escapeHtml2(m.display_name)}</strong>
-              <div><a class="wizard-repo-link" href="${escapeHtml2(m.repo_url)}" target="_blank" rel="noreferrer">${escapeHtml2(m.repo_id)}</a></div>
-            </td>
-            <td>
-              <div class="replica-status">
-                <strong>${escapeHtml2(replicaHead)}</strong>
-                ${replicaSub ? `<span class="muted-subtext">${escapeHtml2(replicaSub)}</span>` : ""}
-              </div>
-            </td>
-            <td><div class="wizard-badge-stack"><span class="wizard-badge">${execLabel}</span>${authTag}</div></td>
-            <td><span class="muted-subtext">${escapeHtml2(m.estimated_tok_per_sec_band)}</span></td>
-            <td><span class="wizard-badge">${escapeHtml2(m.spdx_license)}</span></td>
-          </tr>
-        `;
-      }).join("");
-      this.modelsTableEl.innerHTML = `
-      <table>
-        <thead>
-          <tr><th>Pick</th><th>Model</th><th>Replica Tier</th><th>Execution</th><th>Est. Speed</th><th>License</th></tr>
-        </thead>
-        <tbody>${rows}</tbody>
-      </table>
-    `;
-      for (const radio of this.modelsTableEl.querySelectorAll('input[name="wizard-model-choice"]')) {
+      const table = el("table");
+      const thead = el("thead");
+      const headRow = el("tr");
+      for (const h of ["Pick", "Model", "Replica Tier", "Execution", "Est. Speed", "License"]) {
+        headRow.append(el("th", void 0, h));
+      }
+      thead.append(headRow);
+      const tbody = el("tbody");
+      for (const m of rec.recommended_models) {
+        const tr = el("tr");
+        tr.dataset.modelRow = m.model_id;
+        const pickTd = el("td");
+        const radio = el("input");
+        radio.type = "radio";
+        radio.name = "wizard-model-choice";
+        radio.value = m.model_id;
+        radio.checked = m.model_id === this.selectedModelId;
         radio.addEventListener("change", () => {
           this.selectedModelId = radio.value;
           this.activeCmdIndex = 0;
@@ -2620,7 +3244,44 @@
           this.renderGuidedSummary(rec);
           this.renderCommandsAndEndpoints(rec);
         });
+        pickTd.append(radio);
+        const modelTd = el("td");
+        const linkWrap = el("div");
+        const link = el("a", "wizard-repo-link", m.repo_id);
+        if (/^https?:\/\//i.test(m.repo_url)) {
+          link.href = m.repo_url;
+        } else {
+          link.href = "#";
+        }
+        link.target = "_blank";
+        link.rel = "noreferrer";
+        linkWrap.append(link);
+        modelTd.append(el("strong", void 0, m.display_name), linkWrap);
+        const parenIdx = m.replica_tier_label.indexOf(" (");
+        const replicaHead = parenIdx > 0 ? m.replica_tier_label.slice(0, parenIdx) : m.replica_tier_label;
+        const replicaSub = parenIdx > 0 ? m.replica_tier_label.slice(parenIdx + 2).replace(/\)$/, "") : "";
+        const tierTd = el("td");
+        const replicaStatus = el("div", "replica-status");
+        replicaStatus.append(el("strong", void 0, replicaHead));
+        if (replicaSub) replicaStatus.append(el("span", "muted-subtext", replicaSub));
+        tierTd.append(replicaStatus);
+        const execLabel = m.execution_mode === "native_slice" ? "Native Slice" : "Local Runtime";
+        const execTd = el("td");
+        const badgeStack = el("div", "wizard-badge-stack");
+        badgeStack.append(el("span", "wizard-badge", execLabel));
+        if (m.requires_hf_token) {
+          badgeStack.append(el("span", "wizard-badge warn", "HF_TOKEN Required"));
+        }
+        execTd.append(badgeStack);
+        const speedTd = el("td");
+        speedTd.append(el("span", "muted-subtext", m.estimated_tok_per_sec_band));
+        const licTd = el("td");
+        licTd.append(el("span", "wizard-badge", m.spdx_license));
+        tr.append(pickTd, modelTd, tierTd, execTd, speedTd, licTd);
+        tbody.append(tr);
       }
+      table.append(thead, tbody);
+      this.modelsTableEl.replaceChildren(table);
     }
     renderCommandsAndEndpoints(rec) {
       const model = this.selectedModel();
@@ -2634,9 +3295,17 @@
         this.shellTarget
       );
       if (this.activeCmdIndex >= commands.length) this.activeCmdIndex = 0;
-      this.cmdTabsEl.innerHTML = commands.map(
-        (cmd, idx) => `<button type="button" class="mode-btn ${idx === this.activeCmdIndex ? "active" : ""}" data-cmd-index="${idx}">${escapeHtml2(cmd.label)}</button>`
-      ).join("");
+      const cmdButtons = commands.map((cmd, idx) => {
+        const btn = el("button", `mode-btn ${idx === this.activeCmdIndex ? "active" : ""}`.trim(), cmd.label);
+        btn.type = "button";
+        btn.dataset.cmdIndex = String(idx);
+        btn.addEventListener("click", () => {
+          this.activeCmdIndex = idx;
+          this.renderCommandsAndEndpoints(rec);
+        });
+        return btn;
+      });
+      this.cmdTabsEl.replaceChildren(...cmdButtons);
       const activeCommand = commands[this.activeCmdIndex]?.command ?? "";
       this.cmdPreviewEl.textContent = activeCommand;
       if (this.secretHintEl) {
@@ -2649,12 +3318,6 @@
           this.secretHintEl.hidden = true;
         }
       }
-      for (const btn of this.cmdTabsEl.querySelectorAll("[data-cmd-index]")) {
-        btn.addEventListener("click", () => {
-          this.activeCmdIndex = Number(btn.dataset.cmdIndex ?? 0);
-          this.renderCommandsAndEndpoints(rec);
-        });
-      }
       const eps = resolveDynamicEndpoints(rec.endpoints, this.liveStatus);
       const pills = [
         ["OpenAI Chat", eps.chat_completions_url],
@@ -2662,16 +3325,16 @@
         ["A2A Tasks", eps.a2a_tasks_url],
         ["MCP Server", eps.mcp_stdio_command]
       ];
-      this.endpointsListEl.innerHTML = pills.map(
-        ([label, value], idx) => `<button type="button" class="chip" data-copy-ep="${idx}">${escapeHtml2(label)}: ${escapeHtml2(value)}</button>`
-      ).join("");
-      for (const btn of this.endpointsListEl.querySelectorAll("[data-copy-ep]")) {
+      const epButtons = pills.map(([label, value], idx) => {
+        const btn = el("button", "chip", `${label}: ${value}`);
+        btn.type = "button";
+        btn.dataset.copyEp = String(idx);
         btn.addEventListener("click", () => {
-          const idx = Number(btn.dataset.copyEp ?? 0);
-          const item = pills[idx];
-          if (item) copyText(item[1], this.statusEl, item[0]);
+          copyText(value, this.statusEl, label);
         });
-      }
+        return btn;
+      });
+      this.endpointsListEl.replaceChildren(...epButtons);
     }
     downloadLauncher() {
       if (!this.rec) return;
@@ -2708,12 +3371,61 @@
   var toggleRefreshEl = mustGetElementById("toggle-refresh");
   var lastRefreshEl = mustGetElementById("last-refresh");
   var connBadgeEl = mustGetElementById("connection-badge");
-  var wizard = new SetupWizardController();
+  var connDotEl = document.getElementById("connection-dot");
+  var metricsSearchEl = document.getElementById("metrics-search");
+  var metricsCategoryEl = document.getElementById("metrics-category");
+  var wizard = new SetupWizardController({
+    onUnauthorized: () => authModal.requireAuth()
+  });
   var history = [];
   var peerCounters = /* @__PURE__ */ new Map();
   var prevForwards = /* @__PURE__ */ new Map();
   var hiddenRttPeers = /* @__PURE__ */ new Set();
   var selectedPeerId = null;
+  var lastStatus = null;
+  var lastMetrics = null;
+  var lastPeerMap = /* @__PURE__ */ new Map();
+  function initPopoverHandlers() {
+    document.addEventListener("click", (ev) => {
+      const target = ev.target;
+      const trigger = target?.closest(".info-trigger");
+      const openWraps = Array.from(document.querySelectorAll(".info-popover-wrap.open"));
+      if (trigger) {
+        const wrap = trigger.closest(".info-popover-wrap");
+        const wasOpen = wrap?.classList.contains("open") ?? false;
+        for (const w of openWraps) {
+          w.classList.remove("open");
+          w.querySelector(".info-trigger")?.setAttribute("aria-expanded", "false");
+        }
+        if (wrap && !wasOpen) {
+          wrap.classList.add("open");
+          trigger.setAttribute("aria-expanded", "true");
+        }
+        return;
+      }
+      if (!target?.closest(".info-popover")) {
+        for (const w of openWraps) {
+          w.classList.remove("open");
+          w.querySelector(".info-trigger")?.setAttribute("aria-expanded", "false");
+        }
+      }
+    });
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        for (const w of Array.from(document.querySelectorAll(".info-popover-wrap.open"))) {
+          w.classList.remove("open");
+          w.querySelector(".info-trigger")?.setAttribute("aria-expanded", "false");
+        }
+      }
+    });
+  }
+  initPopoverHandlers();
+  initThemeSwitcher(document, () => {
+    if (lastStatus) {
+      updateRttChart(lastStatus, history, hiddenRttPeers);
+      updateThroughputChart(history);
+    }
+  });
   function parsePrometheus(text) {
     const help = {};
     const type = {};
@@ -2747,9 +3459,27 @@
     return { help, type, samples };
   }
   function setConnectionStatus(live, detail = "") {
-    connBadgeEl.className = live ? "dash-badge ok" : "dash-badge warn";
-    connBadgeEl.textContent = live ? "Live" : detail ? `Reconnecting (${detail})` : "Reconnecting";
+    if (connDotEl) {
+      connDotEl.className = live ? "status-dot" : "status-dot warn";
+    }
+    connBadgeEl.textContent = live ? "Connected" : detail ? `Reconnecting (${detail})` : "Reconnecting";
   }
+  var rawDataController = new RawDataController({
+    onOpenAccess: () => {
+      const backdrop = document.getElementById("access-drawer-backdrop");
+      backdrop?.classList.add("open");
+      backdrop?.setAttribute("aria-hidden", "false");
+    }
+  });
+  function renderFilteredMetrics() {
+    if (!lastMetrics) return;
+    renderMetricsTable(metricsBodyEl, lastMetrics, lastPeerMap, {
+      query: metricsSearchEl?.value ?? "",
+      category: metricsCategoryEl?.value || "all"
+    });
+  }
+  metricsSearchEl?.addEventListener("input", renderFilteredMetrics);
+  metricsCategoryEl?.addEventListener("change", renderFilteredMetrics);
   var credentialsController = new CredentialsController({
     onCredentialsRotated: () => {
       void poller.runOnce();
@@ -2777,6 +3507,9 @@
     wizard.updateSwarmStatus(status);
     const metrics = parsePrometheus(metricsText);
     const peerMap = new Map((status.peers || []).map((p) => [p.peer_id, p]));
+    lastStatus = status;
+    lastMetrics = metrics;
+    lastPeerMap = peerMap;
     const coverage = computeCoverage(status);
     const totalVerified = Number(
       metricValue(metrics, "harmony_verified_tokens_total") || status.verified_tokens_total || 0
@@ -2817,10 +3550,10 @@
     });
     updateRttChart(status, history, hiddenRttPeers);
     updateThroughputChart(history);
-    renderMetricsTable(metricsBodyEl, metrics, peerMap);
+    renderFilteredMetrics();
     await refreshCorpusTable(corpusBodyEl, () => poller.runOnce()).catch(() => {
     });
-    lastRefreshEl.textContent = `Last refresh: ${(/* @__PURE__ */ new Date()).toLocaleTimeString()}`;
+    lastRefreshEl.textContent = `\xB7 Updated ${(/* @__PURE__ */ new Date()).toLocaleTimeString()}`;
   }
   var poller = new ExponentialBackoffPoller(
     pollOnce,
@@ -2837,7 +3570,19 @@
       toggleRefreshEl.textContent = "Resume";
     }
   });
-  refreshRateEl.addEventListener("change", () => poller.setIntervalMs(Number(refreshRateEl.value || 1500)));
+  refreshRateEl.addEventListener("change", () => {
+    const val = Number(refreshRateEl.value || 1500);
+    if (val <= 0) {
+      poller.pause();
+      toggleRefreshEl.textContent = "Resume";
+    } else {
+      poller.setIntervalMs(val);
+      if (poller.isPaused()) {
+        poller.resume();
+        toggleRefreshEl.textContent = "Pause";
+      }
+    }
+  });
   mustGetElementById("set-token").addEventListener("click", () => authModal.openManual());
   mustGetElementById("clear-token").addEventListener("click", () => {
     setAuthToken("");

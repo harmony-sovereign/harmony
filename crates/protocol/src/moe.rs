@@ -27,7 +27,7 @@ pub enum MoeConfigError {
     #[error("invalid MoE split mode '{0}' (expected layer, role-aware, or auto)")]
     InvalidSplitMode(String),
     /// Unrecognized `--moe-cpu-repack` string.
-    #[error("invalid MoE CPU repack mode '{0}' (expected off, auto, or force)")]
+    #[error("invalid MoE CPU repack mode '{0}' (expected off, on, auto, or force)")]
     InvalidCpuRepackMode(String),
     /// Checked integer arithmetic overflowed when computing layer byte totals.
     #[error("checked arithmetic overflow in MoE geometry at layer {layer_idx}")]
@@ -130,7 +130,7 @@ impl FromStr for CpuRepackMode {
         match s.trim().to_ascii_lowercase().as_str() {
             "off" => Ok(Self::Off),
             "auto" => Ok(Self::Auto),
-            "force" => Ok(Self::Force),
+            "on" | "force" => Ok(Self::Force),
             other => Err(MoeConfigError::InvalidCpuRepackMode(other.to_string())),
         }
     }
@@ -242,6 +242,120 @@ pub struct ExpertLayerStats {
     pub normalized_entropy: f32,
     /// Per-expert EWMA activation frequency in `[0.0, 1.0]`, length `== num_experts`.
     pub expert_frequencies: Vec<f32>,
+}
+
+/// Non-breaking MoE runtime telemetry snapshot emitted by `compute-plane` and surfaced by `node-daemon`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MoeTelemetrySnapshot {
+    pub moe_is_active: bool,
+    pub moe_dense_pinned_bytes: u64,
+    pub moe_cpu_branch_experts: u64,
+    pub moe_gpu_branch_experts: u64,
+    pub moe_remote_expert_hops: u64,
+    pub moe_replicated_hits: u64,
+    pub moe_branch_imbalance_ms: f64,
+    pub moe_migration_bytes: u64,
+    pub moe_thrash_fallbacks: u64,
+    /// Exclusive GQA KV-cache attention + attention norm + residual time (ms).
+    #[serde(default)]
+    pub kv_attn_ms: f64,
+    /// Exclusive MoE MLP norm + router gate + top-k selection time (ms).
+    #[serde(default)]
+    pub moe_router_gate_ms: f64,
+    /// Exclusive CPU expert compute time excluding nested GGUF I/O (ms).
+    #[serde(default)]
+    pub moe_cpu_compute_exclusive_ms: f64,
+    /// Exclusive GPU expert compute time excluding nested GGUF/H2D/D2H (ms).
+    #[serde(default)]
+    pub moe_gpu_compute_exclusive_ms: f64,
+    /// Exclusive GGUF expert weight I/O and QTensor parse time (ms).
+    #[serde(default)]
+    pub gguf_load_ms: f64,
+    /// Host-to-device transfer time for offloaded experts (ms).
+    #[serde(default)]
+    pub h2d_ms: f64,
+    /// Device-to-host transfer time for offloaded experts (ms).
+    #[serde(default)]
+    pub d2h_ms: f64,
+    /// Terminal `final_norm` + `lm_head` projection time (ms).
+    #[serde(default)]
+    pub head_lm_ms: f64,
+    /// Session KV-cache commit time (ms).
+    #[serde(default)]
+    pub kv_commit_ms: f64,
+    /// Outbound D2H transfer and wire payload framing time (ms).
+    #[serde(default)]
+    pub wire_out_ms: f64,
+    /// Unattributed step residual `(total_ms - sum_exclusive_ms).max(0.0)` (ms).
+    #[serde(default)]
+    pub unaccounted_ms: f64,
+    /// Resident GPU expert cache hits observed on this stage.
+    #[serde(default)]
+    pub gpu_cache_hits: u64,
+    /// Resident GPU expert cache misses observed on this stage.
+    #[serde(default)]
+    pub gpu_cache_misses: u64,
+    /// Resident GPU expert cache LRU evictions observed on this stage.
+    #[serde(default)]
+    pub gpu_cache_evictions: u64,
+    /// Current resident GPU expert cache footprint in bytes.
+    #[serde(default)]
+    pub gpu_cache_bytes: u64,
+    /// Number of on-OOM LRU eviction + retry recoveries on this stage.
+    #[serde(default)]
+    pub oom_recoveries: u64,
+}
+
+impl MoeTelemetrySnapshot {
+    /// Merge another stage's MoE telemetry into `self` across pipeline hops.
+    pub fn merge_stage(&mut self, other: &Self) {
+        if !other.moe_is_active {
+            return;
+        }
+        self.moe_is_active = true;
+        self.moe_dense_pinned_bytes = self
+            .moe_dense_pinned_bytes
+            .saturating_add(other.moe_dense_pinned_bytes);
+        self.moe_cpu_branch_experts = self
+            .moe_cpu_branch_experts
+            .saturating_add(other.moe_cpu_branch_experts);
+        self.moe_gpu_branch_experts = self
+            .moe_gpu_branch_experts
+            .saturating_add(other.moe_gpu_branch_experts);
+        self.moe_remote_expert_hops = self
+            .moe_remote_expert_hops
+            .saturating_add(other.moe_remote_expert_hops);
+        self.moe_replicated_hits = self
+            .moe_replicated_hits
+            .saturating_add(other.moe_replicated_hits);
+        if other.moe_branch_imbalance_ms > self.moe_branch_imbalance_ms {
+            self.moe_branch_imbalance_ms = other.moe_branch_imbalance_ms;
+        }
+        self.moe_migration_bytes = self
+            .moe_migration_bytes
+            .saturating_add(other.moe_migration_bytes);
+        self.moe_thrash_fallbacks = self
+            .moe_thrash_fallbacks
+            .saturating_add(other.moe_thrash_fallbacks);
+        self.kv_attn_ms += other.kv_attn_ms;
+        self.moe_router_gate_ms += other.moe_router_gate_ms;
+        self.moe_cpu_compute_exclusive_ms += other.moe_cpu_compute_exclusive_ms;
+        self.moe_gpu_compute_exclusive_ms += other.moe_gpu_compute_exclusive_ms;
+        self.gguf_load_ms += other.gguf_load_ms;
+        self.h2d_ms += other.h2d_ms;
+        self.d2h_ms += other.d2h_ms;
+        self.head_lm_ms += other.head_lm_ms;
+        self.kv_commit_ms += other.kv_commit_ms;
+        self.wire_out_ms += other.wire_out_ms;
+        self.unaccounted_ms += other.unaccounted_ms;
+        self.gpu_cache_hits = self.gpu_cache_hits.saturating_add(other.gpu_cache_hits);
+        self.gpu_cache_misses = self.gpu_cache_misses.saturating_add(other.gpu_cache_misses);
+        self.gpu_cache_evictions = self
+            .gpu_cache_evictions
+            .saturating_add(other.gpu_cache_evictions);
+        self.gpu_cache_bytes = self.gpu_cache_bytes.saturating_add(other.gpu_cache_bytes);
+        self.oom_recoveries = self.oom_recoveries.saturating_add(other.oom_recoveries);
+    }
 }
 
 #[cfg(test)]

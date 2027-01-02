@@ -14,6 +14,7 @@ pub mod kv_cache;
 pub mod messages;
 pub mod moe;
 pub mod serialization;
+pub mod signing;
 pub mod traits;
 pub mod turboquant;
 pub mod types;

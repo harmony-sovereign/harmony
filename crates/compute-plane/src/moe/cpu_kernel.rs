@@ -10,6 +10,7 @@ use crate::path_safety::GgufStorageMode;
 use half::f16;
 use protocol::moe::CpuRepackMode;
 use protocol::{KV_Q4_0_BLOCK_BYTES, KV_Q8_0_BLOCK_BYTES, KV_QUANT_BLOCK_SIZE};
+use rayon::prelude::*;
 use zeroize::{Zeroize, Zeroizing};
 
 /// Runtime-detected CPU SIMD capability seam for quantized MoE expert execution.
@@ -452,8 +453,18 @@ impl QuantizedMoeCpuKernel {
         }
 
         let mut scratch = Zeroizing::new(vec![0.0f32; rows]);
-        for (r, row_slice) in weight_bytes.chunks_exact(row_bytes).enumerate() {
-            scratch[r] = self.dot_f32(row_slice, dtype, input)?;
+        if rows.saturating_mul(cols) >= 65_536 && rayon::current_num_threads() > 1 {
+            scratch
+                .par_iter_mut()
+                .zip(weight_bytes.par_chunks_exact(row_bytes))
+                .try_for_each(|(dst, row_slice)| -> Result<(), MoeError> {
+                    *dst = self.dot_f32(row_slice, dtype, input)?;
+                    Ok(())
+                })?;
+        } else {
+            for (r, row_slice) in weight_bytes.chunks_exact(row_bytes).enumerate() {
+                scratch[r] = self.dot_f32(row_slice, dtype, input)?;
+            }
         }
         output.copy_from_slice(&scratch);
         Ok(())

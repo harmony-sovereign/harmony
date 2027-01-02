@@ -20,8 +20,9 @@ pub mod stats;
 mod tls;
 
 pub use scheduler::{
-    classify_transport_error, jittered_retry_delay, MtuProfile, StreamClass, TransportFaultClass,
-    BLACKHOLE_FLOOR_MTU, TRANSIENT_RETRY_BACKOFFS_MS,
+    classify_transport_error, is_offset_mismatch_message, is_worker_overload_timeout_message,
+    jittered_retry_delay, parse_offset_mismatch_cache_holds, MtuProfile, StreamClass,
+    TransportFaultClass, BLACKHOLE_FLOOR_MTU, TRANSIENT_RETRY_BACKOFFS_MS,
 };
 pub use stats::PeerPathSnapshot;
 

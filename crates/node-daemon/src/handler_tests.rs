@@ -1,6 +1,7 @@
 use super::*;
 use compute_plane::{reference_token, MockBackend};
 use protocol::SpeculativeBatch;
+use std::time::Duration;
 
 const RANGE: LayerRange = LayerRange { start: 0, end: 8 };
 
@@ -36,6 +37,7 @@ fn forward_req(offset: u32, tokens: u32, range: LayerRange) -> Message {
         grammar: None,
         prompt_token_len: 0,
         wire_dtype: None,
+        terminal_sample: None,
     })
 }
 
@@ -107,6 +109,7 @@ async fn accepts_int8_input_and_rejects_wrong_layer_range() {
         grammar: None,
         prompt_token_len: 0,
         wire_dtype: None,
+        terminal_sample: None,
     });
     assert!(matches!(
         h.handle(&"p".into(), req).await,
@@ -312,6 +315,38 @@ async fn chained_forwards_need_a_network_and_a_sane_hop_list() {
 }
 
 #[tokio::test]
+async fn cancel_session_sets_flag_without_waiting_for_state_lock() {
+    let h = handler(true).await;
+    let _state_guard = h.state.lock().await;
+    let req = Message::CancelSessionRequest(CancelSessionRequest {
+        session_id: SessionId(1),
+    });
+    let response = tokio::time::timeout(Duration::from_millis(50), h.handle(&"p".into(), req))
+        .await
+        .expect("cancel_session should not block on state lock");
+    assert_eq!(response, Message::Ack(protocol::Ack));
+    assert!(h.session_cancelled(SessionId(1)));
+}
+
+#[tokio::test]
+async fn dropped_forward_marks_session_cancelled_flag() {
+    let h = handler(true).await;
+    let engine = {
+        let state = h.state.lock().await;
+        Arc::clone(&state.engine)
+    };
+    let _engine_guard = engine.lock().await;
+    let peer = "p".to_string();
+    let fut = h.handle(&peer, forward_req(0, 2, RANGE));
+    let timed_out = tokio::time::timeout(Duration::from_millis(20), fut).await;
+    assert!(
+        timed_out.is_err(),
+        "forward should still be waiting on engine lock"
+    );
+    assert!(h.session_cancelled(SessionId(1)));
+}
+
+#[tokio::test]
 async fn sub_queries_are_bounded_and_need_an_answerer() {
     let bare = handler(true).await;
     let req = |prompt: String, ctx: String, max: u32| {
@@ -378,6 +413,7 @@ async fn terminal_stage_verifies_in_the_forward_call() {
             grammar: None,
             prompt_token_len: 0,
             wire_dtype: None,
+            terminal_sample: None,
         })
     };
 
@@ -684,6 +720,7 @@ async fn forward_and_verify_reject_invalid_activations_and_bound_kv_sessions() {
         grammar: None,
         prompt_token_len: 0,
         wire_dtype: None,
+        terminal_sample: None,
     });
     assert_eq!(
         code(&h.handle(&"p".into(), bad_rank_req).await),
@@ -801,6 +838,8 @@ async fn handler_negotiates_aswt_int8_with_v1_peer_and_falls_back_to_fp16_for_le
         .await
         .unwrap();
     h.attach_network(&net);
+    net.registry()
+        .configure_coordinator(None, 5000, false, true);
 
     let mut v1_cap = protocol::PeerCapability {
         peer_id: "peer-v1".to_string(),
@@ -821,6 +860,8 @@ async fn handler_negotiates_aswt_int8_with_v1_peer_and_falls_back_to_fp16_for_le
         answers_subqueries: false,
         advertised_models: Vec::new(),
         advertised_adapters: Vec::new(),
+        build_sha: None,
+        compiled_backends: Vec::new(),
     };
     net.registry()
         .register(
@@ -833,6 +874,10 @@ async fn handler_negotiates_aswt_int8_with_v1_peer_and_falls_back_to_fp16_for_le
                 knowledge: None,
                 kv_prefix_bloom: Vec::new(),
                 kv_block_tokens: 16,
+                allocation_request: protocol::AllocationRequest::Auto,
+                hardware: None,
+                link_rtt_ms: None,
+                wire_quant: None,
             },
         )
         .unwrap();
@@ -858,6 +903,10 @@ async fn handler_negotiates_aswt_int8_with_v1_peer_and_falls_back_to_fp16_for_le
                 knowledge: None,
                 kv_prefix_bloom: Vec::new(),
                 kv_block_tokens: 16,
+                allocation_request: protocol::AllocationRequest::Auto,
+                hardware: None,
+                link_rtt_ms: None,
+                wire_quant: None,
             },
         )
         .unwrap();
@@ -882,6 +931,10 @@ async fn handler_negotiates_aswt_int8_with_v1_peer_and_falls_back_to_fp16_for_le
                 knowledge: None,
                 kv_prefix_bloom: Vec::new(),
                 kv_block_tokens: 16,
+                allocation_request: protocol::AllocationRequest::Auto,
+                hardware: None,
+                link_rtt_ms: None,
+                wire_quant: None,
             },
         )
         .unwrap();
@@ -918,6 +971,8 @@ async fn handler_negotiates_aswt_int8_with_v1_peer_and_falls_back_to_fp16_for_le
         answers_subqueries: false,
         advertised_models: Vec::new(),
         advertised_adapters: Vec::new(),
+        build_sha: None,
+        compiled_backends: Vec::new(),
     };
     net.registry()
         .register(
@@ -930,6 +985,10 @@ async fn handler_negotiates_aswt_int8_with_v1_peer_and_falls_back_to_fp16_for_le
                 knowledge: None,
                 kv_prefix_bloom: Vec::new(),
                 kv_block_tokens: 16,
+                allocation_request: protocol::AllocationRequest::Auto,
+                hardware: None,
+                link_rtt_ms: None,
+                wire_quant: None,
             },
         )
         .unwrap();
@@ -951,6 +1010,10 @@ async fn handler_negotiates_aswt_int8_with_v1_peer_and_falls_back_to_fp16_for_le
                 knowledge: None,
                 kv_prefix_bloom: Vec::new(),
                 kv_block_tokens: 16,
+                allocation_request: protocol::AllocationRequest::Auto,
+                hardware: None,
+                link_rtt_ms: None,
+                wire_quant: None,
             },
         )
         .unwrap();
@@ -1045,6 +1108,8 @@ async fn chained_two_stage_forward_reports_both_stages_compute_micros_network_mi
         answers_subqueries: false,
         advertised_models: Vec::new(),
         advertised_adapters: Vec::new(),
+        build_sha: None,
+        compiled_backends: Vec::new(),
     };
     net0.registry()
         .register(
@@ -1057,6 +1122,10 @@ async fn chained_two_stage_forward_reports_both_stages_compute_micros_network_mi
                 knowledge: None,
                 kv_prefix_bloom: Vec::new(),
                 kv_block_tokens: 16,
+                allocation_request: protocol::AllocationRequest::Auto,
+                hardware: None,
+                link_rtt_ms: None,
+                wire_quant: None,
             },
         )
         .unwrap();
@@ -1082,6 +1151,7 @@ async fn chained_two_stage_forward_reports_both_stages_compute_micros_network_mi
         grammar: None,
         prompt_token_len: 0,
         wire_dtype: Some(protocol::WireDType::Int8PerToken),
+        terminal_sample: None,
     });
 
     let reply = h0.handle(&"gateway-peer".into(), req).await;
@@ -1103,6 +1173,146 @@ async fn chained_two_stage_forward_reports_both_stages_compute_micros_network_mi
             assert_eq!(s1.outbound_wire_dtype, None);
             assert_eq!(s1.outbound_wire_bytes, 0);
             assert_eq!(resp.compute_micros, s0.compute_micros + s1.compute_micros);
+        }
+        other => panic!("expected ForwardResponse, got {other:?}"),
+    }
+
+    net0.shutdown().await;
+    net1.shutdown().await;
+}
+
+#[tokio::test]
+async fn forward_respects_negotiated_target_wire_dtype_when_wire_dtype_is_none_and_mode_is_auto() {
+    use control_plane::NetworkDiscovery;
+    let mut e0 = MockBackend::new().with_reference_target();
+    e0.load_layer_slice(0, 12).await.unwrap();
+    let h0 = Arc::new(
+        NodeHandler::new(
+            Arc::new(Mutex::new(Box::new(e0))),
+            Arc::new(RwLock::new(Some(LayerRange { start: 0, end: 12 }))),
+            Arc::new(ActivationQuantizer::new(128)),
+            true,
+        )
+        .with_total_layers(28)
+        .with_wire_quant_mode(protocol::WireQuantMode::Auto)
+        .with_prefer_lan_fp16(),
+    );
+    let mut e1 = MockBackend::new().with_reference_target();
+    e1.load_layer_slice(12, 28).await.unwrap();
+    let h1 = Arc::new(
+        NodeHandler::new(
+            Arc::new(Mutex::new(Box::new(e1))),
+            Arc::new(RwLock::new(Some(LayerRange { start: 12, end: 28 }))),
+            Arc::new(ActivationQuantizer::new(128)),
+            true,
+        )
+        .with_total_layers(28)
+        .with_wire_quant_mode(protocol::WireQuantMode::Auto),
+    );
+
+    let net_cfg = |total_layers: u16, simulated_rtt_ms: u64| control_plane::NetworkConfig {
+        listen_addr: "127.0.0.1:0".parse().unwrap(),
+        plan: control_plane::LayerPlan {
+            total_layers,
+            layer_mem_mb: 512,
+            max_slice_layers: total_layers,
+            vocab_fingerprint: 0,
+        },
+        lan_discovery: false,
+        dns_seeds: Vec::new(),
+        transport: control_plane::TransportConfig {
+            simulated_rtt_ms,
+            ..control_plane::TransportConfig::default()
+        },
+        ..control_plane::NetworkConfig::default()
+    };
+    let mut net0 = control_plane::ControlPlaneNetwork::start(net_cfg(28, 4), h0.clone())
+        .await
+        .unwrap();
+    let net1 = control_plane::ControlPlaneNetwork::start(net_cfg(28, 0), h1.clone())
+        .await
+        .unwrap();
+    h0.attach_network(&net0);
+    h1.attach_network(&net1);
+
+    let addr1 = net1.local_addr().unwrap();
+    net0.bootstrap(vec![format!("{}@{}", net1.local_peer_id(), addr1)])
+        .await
+        .unwrap();
+    // Register remote-host IP so WireCodecNegotiator chooses Int8PerToken (not same-host F16).
+    let cap1 = protocol::PeerCapability {
+        peer_id: net1.local_peer_id().clone(),
+        available_ram_mb: 8192,
+        available_vram_mb: 8192,
+        compute_score: 1.0,
+        rtt_bucket_ms: 2,
+        layer_range: LayerRange { start: 12, end: 28 },
+        execution_mode: protocol::ExecutionMode::TensorSlice,
+        specialization: protocol::ComputeSpecialization::default(),
+        quantization_capable: true,
+        listen_addr: "192.168.0.180:7777".to_string(),
+        token_input: false,
+        vocab_fingerprint: 0,
+        total_layers: Some(28),
+        activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+        uptime_pct: 1.0,
+        answers_subqueries: false,
+        advertised_models: Vec::new(),
+        advertised_adapters: Vec::new(),
+        build_sha: None,
+        compiled_backends: Vec::new(),
+    };
+    net0.registry()
+        .register(
+            net1.local_peer_id(),
+            protocol::PeerRegister {
+                admission: None,
+                capability: cap1,
+                role: protocol::NodeRole::ComputeWorker,
+                load: protocol::LoadMetrics::default(),
+                knowledge: None,
+                kv_prefix_bloom: Vec::new(),
+                kv_block_tokens: 16,
+                allocation_request: protocol::AllocationRequest::Auto,
+                hardware: None,
+                link_rtt_ms: None,
+                wire_quant: None,
+            },
+        )
+        .unwrap();
+
+    let req = Message::ForwardRequest(ForwardRequest {
+        session_id: SessionId(708),
+        sequence_offset: SequenceOffset(0),
+        layer_range: LayerRange { start: 0, end: 12 },
+        activations: TensorPayload::from_f32(vec![1, 2, 16], &[0.25f32; 32]),
+        remaining_hops: vec![protocol::PipelineHop {
+            peer_id: net1.local_peer_id().clone(),
+            listen_addr: addr1.to_string(),
+            layer_range: LayerRange { start: 12, end: 28 },
+        }],
+        verify_draft_tokens: Some(vec![1]),
+        discard_output: false,
+        repetition_penalty: 1.0,
+        penalty_tokens: Vec::new(),
+        draft_id: None,
+        draft_probs: Vec::new(),
+        adapter_id: None,
+        early_exit_threshold: 1.0,
+        grammar: None,
+        prompt_token_len: 0,
+        wire_dtype: None,
+        terminal_sample: None,
+    });
+
+    let reply = h0.handle(&"gateway-peer".into(), req).await;
+    match reply {
+        Message::ForwardResponse(resp) => {
+            assert_eq!(resp.stage_telemetry.len(), 2);
+            assert_eq!(
+                resp.stage_telemetry[0].outbound_wire_dtype,
+                Some(protocol::WireDType::Int8PerToken)
+            );
         }
         other => panic!("expected ForwardResponse, got {other:?}"),
     }

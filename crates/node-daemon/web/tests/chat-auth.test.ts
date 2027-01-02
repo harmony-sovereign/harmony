@@ -119,7 +119,7 @@ describe("Unified Auth Token Storage, Header Injection & Chat Inline Token Banne
     await import("../src/chat/app.js");
 
     await vi.waitFor(() => {
-      expect(document.getElementById("model")?.textContent).toBe("model: qwen2.5-7b");
+      expect(document.getElementById("model")?.textContent).toBe("qwen2.5-7b");
     });
     expect((document.getElementById("chat-auth-banner") as HTMLElement).hidden).toBe(true);
 
@@ -235,7 +235,7 @@ describe("Unified Auth Token Storage, Header Injection & Chat Inline Token Banne
     saveBtn.click();
     await vi.waitFor(() => {
       expect(banner.hidden).toBe(true);
-      expect(document.getElementById("model")?.textContent).toBe("model: llama-3.2");
+      expect(document.getElementById("model")?.textContent).toBe("llama-3.2");
     });
     expect(getAuthToken()).toBe(validToken);
 
@@ -375,7 +375,7 @@ describe("Unified Auth Token Storage, Header Injection & Chat Inline Token Banne
     await vi.waitFor(() => {
       expect(banner.hidden).toBe(true);
       expect(overlay.hidden).toBe(true);
-      expect(document.getElementById("model")?.textContent).toBe("model: qwen2.5-7b");
+      expect(document.getElementById("model")?.textContent).toBe("qwen2.5-7b");
     });
     expect(getAuthToken()).toBe(validToken);
     expect(document.body.classList.contains("auth-locked")).toBe(false);

@@ -12,20 +12,10 @@ use crate::moe::{
 use crate::offload::OffloadTelemetry;
 use crate::path_safety::GgufStorageMode;
 use protocol::moe::CpuRepackMode;
+use protocol::LayerRange;
 
 /// Non-breaking MoE telemetry snapshot emitted by `compute-plane` and surfaced by `node-daemon`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct MoeStepTelemetry {
-    pub moe_is_active: bool,
-    pub moe_dense_pinned_bytes: u64,
-    pub moe_cpu_branch_experts: u64,
-    pub moe_gpu_branch_experts: u64,
-    pub moe_remote_expert_hops: u64,
-    pub moe_replicated_hits: u64,
-    pub moe_branch_imbalance_ms: f64,
-    pub moe_migration_bytes: u64,
-    pub moe_thrash_fallbacks: u64,
-}
+pub type MoeStepTelemetry = protocol::moe::MoeTelemetrySnapshot;
 
 /// Optional MoE runtime extension attached to `CandleSliceBackend` only when `is_moe() == true`.
 #[derive(Debug)]
@@ -34,6 +24,9 @@ pub struct MoeCandleExtension {
     dual_layout: DualLayoutPolicy,
     activation_map: ExpertActivationMap,
     telemetry: MoeStepTelemetry,
+    repack_active_count: u64,
+    repack_skipped_unsupported_dtype: u64,
+    repack_unsupported_logged: bool,
 }
 
 impl MoeCandleExtension {
@@ -41,6 +34,7 @@ impl MoeCandleExtension {
     pub fn try_new(
         config: &CandleConfig,
         profile: &ModelMemoryProfile,
+        range: LayerRange,
         repack_mode: CpuRepackMode,
         storage_mode: GgufStorageMode,
         host_ram_cap_bytes: u64,
@@ -62,7 +56,7 @@ impl MoeCandleExtension {
         .max(1);
         let num_layers = config.n_layers.max(1);
         let activation_map = ExpertActivationMap::new(num_layers, num_experts, activation_decay)?;
-        let dense_pinned_bytes = profile.hot_trunk_slice_bytes(0, num_layers);
+        let dense_pinned_bytes = profile.hot_trunk_slice_bytes(range.start, range.end);
         let telemetry = MoeStepTelemetry {
             moe_is_active: true,
             moe_dense_pinned_bytes: dense_pinned_bytes,
@@ -73,6 +67,9 @@ impl MoeCandleExtension {
             dual_layout: DualLayoutPolicy::new(repack_mode, storage_mode, host_ram_cap_bytes),
             activation_map,
             telemetry,
+            repack_active_count: 0,
+            repack_skipped_unsupported_dtype: 0,
+            repack_unsupported_logged: false,
         }))
     }
 
@@ -123,9 +120,45 @@ impl MoeCandleExtension {
         &mut self.dual_layout
     }
 
+    /// Borrow the dual-layout repack policy.
+    pub fn dual_layout(&self) -> &DualLayoutPolicy {
+        &self.dual_layout
+    }
+
+    /// Record a successfully repacked CPU expert tensor.
+    pub fn record_repack_active(&mut self) {
+        self.repack_active_count = self.repack_active_count.saturating_add(1);
+    }
+
+    /// Record a skipped repack due to an unsupported quantized dtype, logging once per slice.
+    pub fn record_repack_unsupported_dtype(&mut self, dtype: candle_core::quantized::GgmlDType) {
+        self.repack_skipped_unsupported_dtype =
+            self.repack_skipped_unsupported_dtype.saturating_add(1);
+        if !self.repack_unsupported_logged {
+            self.repack_unsupported_logged = true;
+            tracing::info!(
+                ?dtype,
+                "CPU expert repacking skipped for unsupported quantized dtype; falling back to canonical QMatMul"
+            );
+        }
+    }
+
+    /// Return `(repack_active_count, repack_skipped_unsupported_dtype)` diagnostics.
+    pub fn repack_diagnostics(&self) -> (u64, u64) {
+        (
+            self.repack_active_count,
+            self.repack_skipped_unsupported_dtype,
+        )
+    }
+
     /// Mutably borrow the fixed-capacity activation map.
     pub fn activation_map_mut(&mut self) -> &mut ExpertActivationMap {
         &mut self.activation_map
+    }
+
+    /// Updates the MoE telemetry snapshot with exclusive phase timing metrics.
+    pub fn record_phase_metrics(&mut self, metrics: &crate::telemetry::DecodePhaseMetrics) {
+        metrics.apply_to_snapshot(&mut self.telemetry);
     }
 
     /// Current MoE telemetry snapshot.

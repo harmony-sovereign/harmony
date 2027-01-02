@@ -8,6 +8,7 @@ use node_daemon::cli::launch::{
     render_harmony_animation, spawn_dashboard_ready_watcher_with_tls, HarmonyAnimOptions,
     ONE_TIME_REVEAL_NOTICE,
 };
+use node_daemon::cli::print_config::format_effective_config;
 use node_daemon::cli::swarm_config::{
     build_expiring_invite_uri, detect_primary_lan_ip, ensure_cluster_secret, load_swarm_config,
     parse_invite_ttl, resolve_identity_for_port, rotate_cluster_secret, SwarmJoinUri,
@@ -15,10 +16,8 @@ use node_daemon::cli::swarm_config::{
 };
 use node_daemon::cli::warn_if_cli_secret_args;
 use node_daemon::cli::wizard::{detect_wizard_hardware, run_wizard_with_opts, WizardRunOpts};
-use node_daemon::cli::{CliArgs, CliCommand, Config};
-use node_daemon::onboarding::{
-    apply_saved_profile_to_config, run_scan_command, run_setup_wizard, ScanCommandOpts,
-};
+use node_daemon::cli::{CliArgs, CliCommand, Config, NodeMode};
+use node_daemon::onboarding::{run_scan_command, run_setup_wizard, ScanCommandOpts};
 use node_daemon::orchestrator::read_api_key_file_sync;
 use node_daemon::orchestrator::scanner::{
     load_api_token_from_profile, load_cluster_secret_from_profile, load_credentials_revealed,
@@ -129,6 +128,16 @@ async fn main() -> Result<()> {
         .init();
 
     let cli_args = CliArgs::parse();
+    if let Some(CliCommand::VerifyReceipt(ref vr_args)) = cli_args.command {
+        let mut stdout = std::io::stdout().lock();
+        node_daemon::cli::verify_cmd::run_verify_receipt_command(vr_args, &mut stdout)?;
+        return Ok(());
+    }
+    if let Some(CliCommand::VerifyCard(ref vc_args)) = cli_args.command {
+        let mut stdout = std::io::stdout().lock();
+        node_daemon::cli::verify_cmd::run_verify_card_command(vc_args, &mut stdout)?;
+        return Ok(());
+    }
     let raw_args: Vec<String> = std::env::args().collect();
     warn_if_cli_secret_args(&raw_args);
     let _ = dotenvy::dotenv();
@@ -310,19 +319,37 @@ async fn main() -> Result<()> {
                 {
                     std::env::set_var("RAYON_NUM_THREADS", profile.rayon_num_threads.to_string());
                 }
-                let mut cfg = Config::from(cli_args);
-                apply_saved_profile_to_config(&mut cfg, &profile);
-                cfg
+                let saved_swarm = node_daemon::cli::swarm_config::load_swarm_config(&data_dir)?;
+                Config::resolve_unified(cli_args, saved_swarm.as_ref(), Some(&profile))?
             }
             Some(CliCommand::Invite { ttl, host, port }) => {
                 run_invite_command(&cli_args, &data_dir, ttl, host.as_deref(), *port)?;
                 return Ok(());
             }
-            _ => Config::from(cli_args),
+            _ => {
+                let saved_swarm = node_daemon::cli::swarm_config::load_swarm_config(&data_dir)?;
+                let legacy_profile = if saved_swarm.is_none() {
+                    node_daemon::orchestrator::scanner::load_node_profile(&data_dir)
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                Config::resolve_unified(cli_args, saved_swarm.as_ref(), legacy_profile.as_ref())?
+            }
         };
         let open = cfg.open_dashboard;
         (cfg, None, open)
     };
+
+    if config.print_config {
+        print!("{}", format_effective_config(&config));
+        return Ok(());
+    }
+
+    if config.serve_http || matches!(config.mode, NodeMode::SwarmNode | NodeMode::Hybrid) {
+        print!("{}", format_effective_config(&config));
+    }
 
     let serve_http = config.serve_http;
     let http_listen_addr = config.http_listen_addr.clone();

@@ -2,7 +2,7 @@
 //! management, deterministic per-port identity resolution, LAN IP probing, and
 //! `swarm://<PEER_ID>@<HOST>:<PORT>?token=<HEX_SECRET>` pairing URIs.
 
-use super::{parse_layer_spec, CliArgs, Config, LayerSpec, NodeMode};
+use super::{CliArgs, Config};
 use crate::orchestrator::model_catalog::WorkloadKind;
 use crate::orchestrator::scanner::{save_node_profile, NodeProfile, ResourcePreset};
 use anyhow::{bail, Context, Result};
@@ -367,6 +367,14 @@ pub struct SavedSwarmConfig {
     pub mtu_upper_bound: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spillover_policy: Option<protocol::SpilloverPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_quant: Option<protocol::KvQuantMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_budget_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moe_cpu_repack: Option<protocol::moe::CpuRepackMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_keepalive: Option<crate::gpu_power::GpuKeepaliveMode>,
     pub updated_at_unix_ms: u64,
 }
 
@@ -448,6 +456,7 @@ pub fn sync_node_profile_from_saved(
         rag_max_context_tokens: 1500,
         max_knowledge_gb: 2.0,
         trusted_providers,
+        advanced_tuning: None,
         api_token: None,
         cluster_secret: None,
         credentials_revealed: None,
@@ -456,105 +465,9 @@ pub fn sync_node_profile_from_saved(
 }
 
 /// Convert a persisted [`SavedSwarmConfig`] into a validated runtime [`Config`]
-/// with full operational flag parity.
+/// with full operational flag parity, enforcing `CLI > env > worker.toml > config.toml > defaults`.
 pub fn build_runtime_config(saved: &SavedSwarmConfig, base_args: &CliArgs) -> Result<Config> {
-    let mut cfg = Config::from(base_args.clone());
-    match saved.role {
-        SwarmRole::GatewayWorker => {
-            cfg.mode = NodeMode::Hybrid;
-            cfg.serve_http = true;
-            cfg.http_listen_addr = saved.http_listen_addr.clone();
-        }
-        SwarmRole::WorkerOnly => {
-            cfg.mode = NodeMode::SwarmNode;
-            cfg.serve_http = false;
-        }
-        SwarmRole::GatewayOnly => {
-            cfg.mode = NodeMode::Client;
-            cfg.serve_http = true;
-            cfg.http_listen_addr = saved.http_listen_addr.clone();
-        }
-    }
-    cfg.listen_addr = saved.listen_addr.clone();
-    // Port 7778 is the default LAN discovery UDP port; disable LAN beacon bind when
-    // QUIC itself auto-incremented onto 7778 on a co-located host.
-    if saved
-        .listen_addr
-        .parse::<SocketAddr>()
-        .is_ok_and(|sock| sock.port() == 7778)
-    {
-        cfg.lan_discovery = false;
-    }
-    cfg.identity_file = Some(saved.identity_file.clone());
-    cfg.cluster_secret_file = Some(saved.cluster_secret_file.clone());
-    cfg.bootstrap_peers = saved.bootstrap_peers.clone();
-    cfg.contribute_ram_gb = Some(saved.contribute_ram_gb);
-    cfg.contribute_vram_gb = Some(saved.contribute_vram_gb);
-
-    match &saved.model_source {
-        ModelSourceConfig::Local {
-            candle_model,
-            tokenizer_path,
-        } => {
-            cfg.candle_model = Some(candle_model.clone());
-            cfg.tokenizer_path = Some(tokenizer_path.clone());
-            cfg.hf_model = None;
-        }
-        ModelSourceConfig::HuggingFace { repo_id } => {
-            cfg.hf_model = Some(repo_id.clone());
-            cfg.candle_model = None;
-        }
-    }
-
-    if saved.role == SwarmRole::GatewayOnly {
-        cfg.layers = None;
-        cfg.auto_assign_layers = false;
-    } else {
-        match parse_layer_spec(&saved.layers).map_err(anyhow::Error::msg)? {
-            LayerSpec::Auto => {
-                cfg.layers = None;
-                cfg.auto_assign_layers = true;
-            }
-            LayerSpec::Range(start, end) => {
-                cfg.layers = Some((start, end));
-                cfg.auto_assign_layers = false;
-            }
-        }
-    }
-    if saved.air_gapped || cfg.air_gapped {
-        cfg.air_gapped = true;
-        cfg.lan_discovery = false;
-        cfg.trusted_providers =
-            crate::cli::config::sanitize_air_gapped_providers(&cfg.trusted_providers);
-        if !cfg.rag_private_explicit {
-            cfg.rag_private = true;
-        }
-    }
-    if cfg.serve_http && cfg.knowledge_dir.is_none() && !cfg.rag_private_explicit {
-        cfg.rag_private = true;
-    }
-    if !cfg.wire_quant_explicit && !cfg.wire_dtype_explicit && cfg.enable_quantization {
-        if let Some(wq) = saved.wire_quant {
-            cfg.wire_quant_mode = wq;
-            cfg.wire_quant_explicit = true;
-            cfg.wire_dtype = cfg.effective_wire_dtype();
-        }
-    }
-    if !cfg.spillover_policy_explicit {
-        if let Some(sp) = saved.spillover_policy {
-            cfg.spillover_policy = sp;
-            cfg.spillover_policy_explicit = true;
-        }
-    }
-    if base_args.mtu_upper_bound.is_none() {
-        if let Some(mtu) = saved.mtu_upper_bound {
-            if mtu != 0 && !(1200..=65527).contains(&mtu) {
-                bail!("saved config.toml mtu_upper_bound must be 0 or 1200..=65527, got {mtu}");
-            }
-            cfg.mtu_upper_bound = mtu;
-        }
-    }
-    Ok(cfg)
+    Config::resolve_unified(base_args.clone(), Some(saved), None)
 }
 
 #[cfg(test)]

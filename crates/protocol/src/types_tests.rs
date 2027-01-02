@@ -133,6 +133,8 @@ fn sample_peer_capability(available_vram_mb: u32) -> PeerCapability {
         specialization: ComputeSpecialization::Balanced,
         advertised_adapters: Vec::new(),
         activation_wire_version: 1,
+        build_sha: None,
+        compiled_backends: Vec::new(),
     }
 }
 
@@ -210,4 +212,85 @@ fn wire_dtype_parses_aswt_int8_aliases() {
         "ASWT_INT8".parse::<WireDType>().expect("ASWT_INT8"),
         WireDType::Int8PerToken
     );
+}
+
+#[test]
+fn allocation_objective_and_standby_reason_round_trip() {
+    assert_eq!(AllocationObjective::default(), AllocationObjective::Latency);
+    for (raw, expected, canonical) in [
+        ("latency", AllocationObjective::Latency, "latency"),
+        (
+            " THROUGHPUT ",
+            AllocationObjective::Throughput,
+            "throughput",
+        ),
+        ("Capacity", AllocationObjective::Capacity, "capacity"),
+    ] {
+        let parsed: AllocationObjective = raw.parse().expect("valid objective");
+        assert_eq!(parsed, expected);
+        assert_eq!(parsed.as_str(), canonical);
+        assert_eq!(parsed.to_string(), canonical);
+    }
+    assert!("unknown".parse::<AllocationObjective>().is_err());
+
+    for (reason, expected) in [
+        (StandbyReason::HurtsSerialLatency, "hurts_serial_latency"),
+        (StandbyReason::AllLayersCovered, "all_layers_covered"),
+        (
+            StandbyReason::ConvergedNoRebalance,
+            "converged_no_rebalance",
+        ),
+        (StandbyReason::OverlapConflict, "overlap_conflict"),
+        (StandbyReason::ForcedGpuOnly, "forced_gpu_only"),
+        (StandbyReason::InsufficientMemory, "insufficient_memory"),
+        (
+            StandbyReason::InteriorPlacementUnavailable,
+            "interior_placement_unavailable",
+        ),
+    ] {
+        assert_eq!(reason.as_str(), expected);
+        assert_eq!(reason.to_string(), expected);
+    }
+}
+
+#[test]
+fn worker_hardware_telemetry_round_trips_with_normalized_and_calibrated_fields() {
+    let default_hw = WorkerHardwareTelemetry::default();
+    assert_eq!(default_hw.gpu_uuid, None);
+    assert_eq!(default_hw.pci_bus_id, None);
+    assert_eq!(default_hw.visible_cuda_ordinal, None);
+    assert_eq!(default_hw.sm_arch, None);
+    assert_eq!(default_hw.calibrated_mem_bw_gbps, None);
+    assert_eq!(default_hw.calibrated_gemv_gflops, None);
+    assert_eq!(default_hw.calibrated_tok_s, None);
+    assert_eq!(default_hw.p_state_tag, None);
+
+    let full = WorkerHardwareTelemetry {
+        backend: "cuda".to_string(),
+        gpu_name: Some("NVIDIA GeForce GTX 1660".to_string()),
+        gpu_ordinal: Some(1),
+        gpu_count: 2,
+        vram_total_mb: 6144,
+        vram_free_mb: 5024,
+        vram_usable_mb: 4674,
+        ram_total_mb: 36330,
+        ram_free_mb: 32000,
+        ram_usable_mb: 14000,
+        cpu_cores: 12,
+        pcie_h2d_gbps: 6.5,
+        spillover_override: None,
+        ram_offload_override_mb: None,
+        gpu_uuid: Some("GPU-1660-aaaa-1111".to_string()),
+        pci_bus_id: Some("0000:02:00.0".to_string()),
+        visible_cuda_ordinal: Some(0),
+        sm_arch: Some(75),
+        calibrated_mem_bw_gbps: Some(192.0),
+        calibrated_gemv_gflops: Some(420.5),
+        calibrated_tok_s: Some(18.4),
+        p_state_tag: Some("P0".to_string()),
+    };
+    let encoded = bincode::serialize(&full).expect("serialize full WorkerHardwareTelemetry");
+    let decoded_full: WorkerHardwareTelemetry =
+        bincode::deserialize(&encoded).expect("deserialize full WorkerHardwareTelemetry");
+    assert_eq!(decoded_full, full);
 }

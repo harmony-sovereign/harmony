@@ -234,6 +234,10 @@ fn active_local_swarm_detection_identifies_occupied_port_and_isolates_data_dir()
         wire_quant: None,
         mtu_upper_bound: None,
         spillover_policy: None,
+        kv_quant: None,
+        vram_budget_mb: None,
+        moe_cpu_repack: None,
+        gpu_keepalive: None,
         updated_at_unix_ms: 1_700_000_000_000,
     };
 
@@ -467,4 +471,41 @@ async fn wait_for_healthz_refuses_307_redirects() {
 
     server.abort();
     trap_server.abort();
+}
+
+#[test]
+fn resolve_dashboard_urls_handles_wildcard_lan_and_loopback_binds() {
+    let lan_ip: IpAddr = "192.168.0.10".parse().unwrap();
+    let urls = resolve_dashboard_urls("0.0.0.0:8787", Some(lan_ip), false);
+    assert_eq!(
+        urls.lan_url.as_deref(),
+        Some("http://192.168.0.10:8787/dashboard")
+    );
+    assert_eq!(urls.loopback_url, "http://127.0.0.1:8787/dashboard");
+    assert!(urls.ssh_forward_hint);
+    assert!(urls.plaintext_lan_warning.is_some());
+
+    let banner = format_ready_banner_with_urls(&urls, BannerCredentials::default(), "0.0.0.0:7777");
+    assert!(banner.contains("Dashboard (LAN):  http://192.168.0.10:8787/dashboard"));
+    assert!(banner.contains("Dashboard (SSH):  http://127.0.0.1:8787/dashboard"));
+    assert!(banner.contains("unencrypted on the LAN"));
+
+    // TLS enabled suppresses the plaintext HTTP warning.
+    let tls_urls = resolve_dashboard_urls("0.0.0.0:8787", Some(lan_ip), true);
+    assert_eq!(
+        tls_urls.lan_url.as_deref(),
+        Some("https://192.168.0.10:8787/dashboard")
+    );
+    assert!(tls_urls.plaintext_lan_warning.is_none());
+
+    // Explicit loopback bind omits LAN URL and LAN warning.
+    let lo_urls = resolve_dashboard_urls("127.0.0.1:8787", Some(lan_ip), false);
+    assert!(lo_urls.lan_url.is_none());
+    assert_eq!(lo_urls.loopback_url, "http://127.0.0.1:8787/dashboard");
+    assert!(!lo_urls.ssh_forward_hint);
+    assert!(lo_urls.plaintext_lan_warning.is_none());
+    let lo_banner =
+        format_ready_banner_with_urls(&lo_urls, BannerCredentials::default(), "127.0.0.1:7777");
+    assert!(lo_banner.contains("Dashboard: http://127.0.0.1:8787/dashboard"));
+    assert!(!lo_banner.contains("unencrypted on the LAN"));
 }

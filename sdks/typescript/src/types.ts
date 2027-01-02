@@ -77,6 +77,46 @@ export interface RagChunk {
   hammingDistance: number;
 }
 
+export interface DetachedJws {
+  protected: string;
+  signature: string;
+  header?: Record<string, unknown>;
+}
+
+export interface LayerRange {
+  start: number;
+  end: number;
+}
+
+export interface EuAiActProvenance {
+  article: string;
+  ai_generated: boolean;
+  provider: string;
+  disclosure_version: string;
+}
+
+export interface InferenceReceipt {
+  schema_version: string;
+  model_ref: string;
+  weight_manifest_hash: string;
+  peer_ids: string[];
+  layer_ranges: LayerRange[];
+  quant_mode: string;
+  speculative: boolean;
+  rag_chunk_blake3: string[];
+  caller_tenant?: string | null;
+  task_id: string;
+  parent_task_id?: string | null;
+  timestamp: number;
+  output_sha256: string;
+  eu_ai_act_art50?: EuAiActProvenance | null;
+}
+
+export interface SignedInferenceReceipt {
+  receipt: InferenceReceipt;
+  jws: DetachedJws;
+}
+
 export interface RagQueryResponse {
   query: string;
   embedderId: string;
@@ -96,6 +136,7 @@ export interface RagQueryResponse {
   queueTier: QueueTier;
   chunks: RagChunk[];
   answer: string | null;
+  inferenceReceipt?: SignedInferenceReceipt | null;
 }
 
 export interface DeepResearchParams {
@@ -150,6 +191,7 @@ export interface DeepResearchResponse {
   queueTier: QueueTier;
   parametricFallback: boolean;
   timelineNotice: string | null;
+  inferenceReceipt?: SignedInferenceReceipt | null;
 }
 
 export type ResearchEvent =
@@ -202,6 +244,7 @@ export type ResearchEvent =
       queueTier: QueueTier;
       parametricFallback: boolean;
       timelineNotice: string | null;
+      inferenceReceipt?: SignedInferenceReceipt | null;
     };
 
 export interface VerifiedWorkReceipt {

@@ -211,7 +211,7 @@ impl SafeGgufHeaderParser {
             let dtype_u32 = read_u32(r)?;
             let ggml_dtype = ggml_dtype_from_u32(dtype_u32).ok_or_else(|| {
                 gguf_err(format!(
-                    "tensor '{name}' has unknown GGML dtype {dtype_u32}"
+                    "tensor '{name}' has unsupported ggml_type {dtype_u32} (only standard GGML types F32/F16/BF16/Q4_0..Q8_K are supported; use Q4_K_M or Q8_0 instead of IQ*/UD-* quants)"
                 ))
             })?;
             let offset = read_u64(r)?;

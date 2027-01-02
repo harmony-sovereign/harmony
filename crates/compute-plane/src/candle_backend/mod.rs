@@ -36,10 +36,16 @@ mod kv_state;
 mod model;
 pub mod moe_ext;
 mod verify;
-mod weights;
+pub(crate) mod weights;
 
 #[cfg(test)]
+mod lm_head_gate_tests;
+#[cfg(test)]
 mod moe_ext_tests;
+#[cfg(test)]
+mod phase_accounting_tests;
+#[cfg(test)]
+mod qwen3_moe_tests;
 #[cfg(test)]
 mod tests;
 
@@ -47,7 +53,7 @@ pub use config::CandleConfig;
 pub use drafter::CandleDrafter;
 pub use moe_ext::{MoeCandleExtension, MoeStepTelemetry};
 pub use verify::apply_repetition_penalty;
-pub use weights::{GgufWeights, Layout, SafetensorsWeights, WeightSource};
+pub use weights::{GgufWeights, Layout, RawQuantizedExpert, SafetensorsWeights, WeightSource};
 
 use crate::grammar::{JsonGrammarMasker, VocabMaskTable};
 use crate::SwarmTokenizer;
@@ -55,9 +61,9 @@ use async_trait::async_trait;
 use candle_core::Device;
 use kv_state::Inner;
 use protocol::{
-    AdapterDescriptor, DataType, EarlyExitDecision, GrammarConstraint, InferenceEngine,
-    KvMemoryStats, KvQuantMode, KvSessionSnapshot, ProtocolError, SessionId, TensorPayload,
-    VerificationResult, WireDType,
+    AdapterDescriptor, DataType, EarlyExitDecision, ForwardExecOptions, GrammarConstraint,
+    InferenceEngine, KvMemoryStats, KvQuantMode, KvSessionSnapshot, ProtocolError, SessionId,
+    TensorPayload, VerificationResult, WireDType,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -160,19 +166,38 @@ fn select_cuda_or_metal(
     }
 
     #[cfg(feature = "cuda")]
-    if let Ok(device) = Device::new_cuda(cuda_ordinal) {
-        info!(
-            cuda_ordinal,
-            estimated_slice_mb, "using CUDA device for candle slice"
-        );
-        return device;
+    match Device::new_cuda(cuda_ordinal) {
+        Ok(device) => {
+            info!(
+                cuda_ordinal,
+                estimated_slice_mb, "using CUDA device for candle slice"
+            );
+            return device;
+        }
+        Err(err) => {
+            warn!(
+                cuda_ordinal,
+                estimated_slice_mb,
+                error = %err,
+                "Device::new_cuda failed; falling back"
+            );
+        }
     }
 
     #[cfg(feature = "metal")]
     if allow_metal {
-        if let Ok(device) = Device::new_metal(0) {
-            info!(estimated_slice_mb, "using Metal device for candle slice");
-            return device;
+        match Device::new_metal(0) {
+            Ok(device) => {
+                info!(estimated_slice_mb, "using Metal device for candle slice");
+                return device;
+            }
+            Err(err) => {
+                warn!(
+                    estimated_slice_mb,
+                    error = %err,
+                    "Device::new_metal failed; falling back"
+                );
+            }
         }
     }
 
@@ -429,6 +454,98 @@ impl CandleSliceBackend {
         lock(&self.inner).offload_telemetry
     }
 
+    /// Return live Hybrid MoE telemetry (`moe_is_active == false` for dense models).
+    pub fn moe_telemetry(&self) -> MoeStepTelemetry {
+        lock(&self.inner)
+            .moe_ext
+            .as_ref()
+            .map_or_else(MoeStepTelemetry::default, MoeCandleExtension::telemetry)
+    }
+
+    /// Return the most recent step's exclusive [`crate::telemetry::DecodePhaseMetrics`].
+    /// Return `(repack_active_count, repack_skipped_unsupported_dtype)` diagnostics if MoE is active.
+    pub fn repack_diagnostics(&self) -> (u64, u64) {
+        lock(&self.inner).moe_ext.as_ref().map_or(
+            (0, 0),
+            super::candle_backend::moe_ext::MoeCandleExtension::repack_diagnostics,
+        )
+    }
+
+    pub fn last_phase_metrics(&self) -> Option<crate::telemetry::DecodePhaseMetrics> {
+        lock(&self.inner).last_phase_metrics
+    }
+
+    /// Return aggregated `(hits, misses, evictions)` across all `MoeLayer::expert_cache` instances.
+    #[cfg(test)]
+    pub(super) fn expert_cache_stats(&self) -> (u64, u64, u64) {
+        lock(&self.inner).expert_cache_stats()
+    }
+
+    /// Configure the MoE tensor partitioning mode (`auto`, `layer`, `role-aware`).
+    pub fn with_moe_split_mode(self, mode: protocol::moe::MoeSplitMode) -> Self {
+        lock(&self.inner).moe_split_mode = mode;
+        self
+    }
+
+    /// Configure the MoE CPU cache-line repacking policy (`auto`, `off`, `force`).
+    pub fn with_moe_cpu_repack(self, mode: protocol::moe::CpuRepackMode) -> Self {
+        lock(&self.inner).moe_cpu_repack = mode;
+        self
+    }
+
+    /// Configure the per-layer hot-expert replica slot cap (`1..=16`).
+    pub fn with_moe_expert_replicas(self, replicas: u16) -> Self {
+        lock(&self.inner).moe_expert_replicas =
+            replicas.clamp(1, crate::moe::plan::MAX_EXPERT_REPLICA_SLOTS);
+        self
+    }
+
+    /// Configure the host-RAM budget in bytes for the CPU MoE expert LRU cache across owned layers.
+    pub fn with_moe_cpu_cache_bytes(self, max_bytes: u64) -> Self {
+        lock(&self.inner).moe_cpu_cache_bytes = Some(max_bytes);
+        self
+    }
+
+    /// Configure the MoE activation map EWMA decay factor (`(0.0, 1.0]`).
+    pub fn with_moe_activation_decay(self, decay: f64) -> Self {
+        if decay.is_finite() && decay > 0.0 && decay <= 1.0 {
+            lock(&self.inner).moe_activation_decay = decay;
+        }
+        self
+    }
+
+    /// Configure the maximum MoE expert migration byte budget per step.
+    pub fn with_moe_max_migration_bytes(self, max_bytes: u64) -> Self {
+        lock(&self.inner).moe_max_migration_bytes = max_bytes;
+        self
+    }
+
+    /// Configure the MoE VRAM placement policy (`adaptive` or `legacy`).
+    pub fn with_moe_vram_policy(
+        self,
+        policy: crate::moe::placement_policy::MoeVramPolicyKind,
+    ) -> Self {
+        lock(&self.inner).moe_vram_policy_kind = policy;
+        self
+    }
+
+    /// Configure an additional VRAM reserve in bytes subtracted from the GPU expert pool budget.
+    pub fn with_moe_vram_reserve_bytes(self, reserve_bytes: u64) -> Self {
+        lock(&self.inner).moe_vram_reserve_bytes = reserve_bytes;
+        self
+    }
+
+    /// Configure the opt-in GPU expert prewarm budget in bytes (`0` = disabled).
+    pub fn with_moe_prewarm_bytes(self, prewarm_bytes: u64) -> Self {
+        lock(&self.inner).moe_prewarm_bytes = prewarm_bytes;
+        self
+    }
+
+    /// Return a snapshot of the slice-shared [`BoundedGpuExpertPool`] counters, if initialized.
+    pub fn gpu_expert_pool_stats(&self) -> Option<crate::moe::vram_cache::GpuExpertCacheStats> {
+        lock(&self.inner).gpu_expert_pool_stats()
+    }
+
     /// Configure the phase-aware offload scheduling mode (`auto`, `always-cpu-ram`, `always-gpu-prefetch`).
     pub fn with_offload_mode(self, mode: crate::offload::OffloadMode) -> Self {
         lock(&self.inner).offload_mode = mode;
@@ -612,6 +729,27 @@ impl InferenceEngine for CandleSliceBackend {
         .await
     }
 
+    async fn forward_activations_with_options(
+        &mut self,
+        activations: TensorPayload,
+        session_id: SessionId,
+        options: ForwardExecOptions,
+    ) -> protocol::Result<TensorPayload> {
+        let inner = self.inner.clone();
+        blocking(move || {
+            let mut guard = lock(&inner);
+            let wire_dtype = options.wire_dtype.unwrap_or(guard.wire_dtype);
+            guard.forward_with_options(
+                session_id.0,
+                &activations,
+                options.adapter_id.as_deref(),
+                wire_dtype,
+                options.logits_mode,
+            )
+        })
+        .await
+    }
+
     fn supports_native_wire_dtypes(&self) -> bool {
         true
     }
@@ -719,6 +857,84 @@ impl InferenceEngine for CandleSliceBackend {
         .await
     }
 
+    async fn sample_terminal_logits(
+        &self,
+        activations: TensorPayload,
+        params: &protocol::TerminalSampleParams,
+        repetition_penalty: f32,
+        penalty_tokens: Vec<u32>,
+        grammar: Option<&GrammarConstraint>,
+        prompt_token_len: u32,
+    ) -> protocol::Result<(u32, Vec<protocol::TokenLogprob>)> {
+        let inner = self.inner.clone();
+        let params = params.clone();
+        let grammar_owned = grammar.cloned();
+        let vocab_table = self.vocab_table.clone();
+        blocking(move || {
+            let guard = lock(&inner);
+            if !guard.is_terminal() {
+                return Err(engine_err(
+                    "unsupported: only the terminal stage can sample terminal logits",
+                ));
+            }
+            let vocab = guard.cfg.vocab_size;
+            drop(guard);
+            if activations.dtype != DataType::Fp32 || activations.shape.len() != 3 {
+                return Err(engine_err(
+                    "terminal sampling needs Fp32 logits [1, rows, vocab]",
+                ));
+            }
+            if activations.shape[2] as usize != vocab {
+                return Err(engine_err(
+                    "logit width disagrees with the model vocabulary",
+                ));
+            }
+            let rows = activations.shape[1] as usize;
+            if rows == 0 {
+                return Err(engine_err("terminal sampling needs at least 1 logit row"));
+            }
+            let logits = activations
+                .to_f32()
+                .map_err(|e| engine_err(e.to_string()))?;
+            let last_row = &logits[(rows - 1) * vocab..rows * vocab];
+            let sampling = crate::SamplingParams {
+                temperature: params.temperature,
+                top_p: params.top_p,
+                top_k: params.top_k as usize,
+                repetition_penalty,
+                stop_tokens: Vec::new(),
+            };
+            if let (Some(g), Some(table)) = (grammar_owned, vocab_table.as_deref()) {
+                let masker = JsonGrammarMasker::from_constraint(g).map_err(engine_err)?;
+                let gen_count = (activations.sequence_offset as usize)
+                    .saturating_add(1)
+                    .saturating_sub(prompt_token_len as usize);
+                let gen_prefix = &penalty_tokens[penalty_tokens.len().saturating_sub(gen_count)..];
+                let gen_str = table.decode_tokens(gen_prefix);
+                let mut masked = last_row.to_vec();
+                masker.mask_logits(table, &gen_str, &mut masked);
+                crate::sample_terminal_row(
+                    &masked,
+                    &sampling,
+                    params.seed,
+                    &penalty_tokens,
+                    params.top_logprobs,
+                )
+                .map_err(|e| engine_err(e.to_string()))
+            } else {
+                crate::sample_terminal_row(
+                    last_row,
+                    &sampling,
+                    params.seed,
+                    &penalty_tokens,
+                    params.top_logprobs,
+                )
+                .map_err(|e| engine_err(e.to_string()))
+            }
+        })
+        .await
+    }
+
     async fn evict_kv_cache(
         &mut self,
         session_id: SessionId,
@@ -735,6 +951,11 @@ impl InferenceEngine for CandleSliceBackend {
     fn offload_telemetry_snapshot(&self) -> (u16, f32) {
         let t = lock(&self.inner).offload_telemetry;
         (t.ram_offloaded_layers, t.last_step_h2d_ms)
+    }
+
+    fn moe_telemetry_snapshot(&self) -> Option<protocol::moe::MoeTelemetrySnapshot> {
+        let t = self.moe_telemetry();
+        t.moe_is_active.then_some(t)
     }
 
     fn prefers_lan_fp16(&self) -> bool {

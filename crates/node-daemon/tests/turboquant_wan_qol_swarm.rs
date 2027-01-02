@@ -479,6 +479,9 @@ async fn test_turboquant_kv_snapshot_migration_and_wavefront_microbatch_prefill(
             total_layers: Some(8),
             kv_quant: KvQuantMode::TurboQuant,
             probe_environment: false,
+            // `standby_w2` intentionally replicates w2's `4..8` stage for KV migration;
+            // overlapping manual `--layers` is an explicit opt-in.
+            allow_layer_overlap: true,
             generate_tokens: 0,
             ..Config::default()
         },
@@ -501,6 +504,9 @@ async fn test_turboquant_kv_snapshot_migration_and_wavefront_microbatch_prefill(
             total_layers: Some(8),
             kv_quant: KvQuantMode::TurboQuant,
             probe_environment: false,
+            // `standby_w2` intentionally replicates w2's `4..8` stage for KV migration;
+            // overlapping manual `--layers` is an explicit opt-in.
+            allow_layer_overlap: true,
             generate_tokens: 0,
             ..Config::default()
         },
@@ -524,6 +530,9 @@ async fn test_turboquant_kv_snapshot_migration_and_wavefront_microbatch_prefill(
             total_layers: Some(8),
             kv_quant: KvQuantMode::TurboQuant,
             probe_environment: false,
+            // `standby_w2` intentionally replicates w2's `4..8` stage for KV migration;
+            // overlapping manual `--layers` is an explicit opt-in.
+            allow_layer_overlap: true,
             generate_tokens: 0,
             ..Config::default()
         },
@@ -544,6 +553,9 @@ async fn test_turboquant_kv_snapshot_migration_and_wavefront_microbatch_prefill(
         total_layers: Some(8),
         kv_quant: KvQuantMode::TurboQuant,
         probe_environment: false,
+        // `standby_w2` intentionally replicates w2's `4..8` stage for KV migration;
+        // overlapping manual `--layers` is an explicit opt-in.
+        allow_layer_overlap: true,
         generate_tokens: 0,
         ..Config::default()
     })

@@ -250,6 +250,10 @@ fn end_to_end_m7_1_through_m7_5_pipeline_smoke() {
     assert!(MoeCandleExtension::try_new(
         &cfg,
         &ModelMemoryProfile::default(),
+        protocol::LayerRange {
+            start: 0,
+            end: cfg.n_layers,
+        },
         moe_cli.cpu_repack,
         GgufStorageMode::PureSafeReader,
         4096,
@@ -263,6 +267,10 @@ fn end_to_end_m7_1_through_m7_5_pipeline_smoke() {
     let mut ext = MoeCandleExtension::try_new(
         &cfg,
         &profile,
+        protocol::LayerRange {
+            start: 0,
+            end: cfg.n_layers,
+        },
         moe_cli.cpu_repack,
         GgufStorageMode::PureSafeReader,
         4096,

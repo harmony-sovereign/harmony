@@ -134,6 +134,30 @@ impl RooflineExpertSplitter {
         }
     }
 
+    /// Update rolling EWMA of empirical per-expert CPU and GPU+H2D latencies (in ms).
+    /// Non-finite or non-positive observations are safely ignored.
+    pub fn observe_step_latencies(
+        &mut self,
+        cpu_expert_ms: Option<f64>,
+        gpu_h2d_plus_exec_ms: Option<f64>,
+    ) {
+        const EWMA_ALPHA: f64 = 0.25;
+        let update_ewma = |slot: &mut Option<f64>, sample: Option<f64>| {
+            if let Some(v) = sample.filter(|v| v.is_finite() && *v > 0.0) {
+                let clamped = v.clamp(0.001, 10_000.0);
+                *slot = Some(match *slot {
+                    Some(prev) => prev * (1.0 - EWMA_ALPHA) + clamped * EWMA_ALPHA,
+                    None => clamped,
+                });
+            }
+        };
+        update_ewma(&mut self.cost_profile.observed_cpu_expert_ms, cpu_expert_ms);
+        update_ewma(
+            &mut self.cost_profile.observed_gpu_h2d_plus_exec_ms,
+            gpu_h2d_plus_exec_ms,
+        );
+    }
+
     fn compute_branch_costs(
         &self,
         expert_bytes: u64,
@@ -154,14 +178,20 @@ impl RooflineExpertSplitter {
         let cpu_compute_ms = est_flops / (safe.cpu_compute_tflops * 1_000_000_000.0);
 
         let overlapped_ms = pcie_transfer_ms.min(gpu_compute_ms) * DEFAULT_DMA_OVERLAP_EFFICIENCY;
-        let single_pcie_prefetch_ms = (pcie_transfer_ms + gpu_compute_ms - overlapped_ms).max(0.0);
+        let single_pcie_prefetch_ms = safe.observed_gpu_h2d_plus_exec_ms.map_or(
+            (pcie_transfer_ms + gpu_compute_ms - overlapped_ms).max(0.0),
+            |obs| obs + (toks - 1.0) * gpu_compute_ms,
+        );
 
         let cpu_branch_ms = if cpu_count == 0 {
             0.0
         } else {
             let bounce_ms =
                 safe.activation_bounce_base_ms + safe.activation_xfer_ms_per_token * toks;
-            (cpu_count as f64) * (ram_read_ms + cpu_compute_ms) + bounce_ms
+            let per_cpu_expert_ms = safe
+                .observed_cpu_expert_ms
+                .map_or(ram_read_ms + cpu_compute_ms, |obs| obs * toks);
+            (cpu_count as f64) * per_cpu_expert_ms + bounce_ms
         };
 
         let gpu_branch_ms = (resident_count as f64) * gpu_compute_ms

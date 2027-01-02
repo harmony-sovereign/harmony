@@ -30,8 +30,10 @@ pub mod moe;
 pub mod offload;
 pub mod path_safety;
 pub mod prompt_lookup;
+pub mod sizing;
 pub mod speculation;
 pub mod speculative_verifier;
+pub mod telemetry;
 pub mod tokenizer;
 pub mod tokenizer_gguf;
 pub mod turboquant;
@@ -87,8 +89,8 @@ pub use speculation::{
     verify_disco_candidates, ProgressiveSpeculationPolicy, SpeculationContext, SpeculationPolicy,
 };
 pub use speculative_verifier::{
-    AutoThrottleController, DeterministicRng, SamplingParams, SpeculativeVerifier,
-    SpeculativeVerifyOutcome,
+    sample_terminal_row, AutoThrottleController, DeterministicRng, SamplingParams,
+    SpeculativeVerifier, SpeculativeVerifyOutcome,
 };
 pub use tokenizer::{
     load_tokenizer, load_tokenizer_with_security, sanitize_chat_control_tokens,

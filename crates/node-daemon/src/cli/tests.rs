@@ -1730,3 +1730,147 @@ fn cli_resolves_independent_kv_cache_dtypes_from_flags_and_env() {
     assert_eq!(cli_cfg.cache_type_k, protocol::KvCacheDType::Q4_0);
     assert_eq!(cli_cfg.cache_type_v, protocol::KvCacheDType::F16);
 }
+
+#[test]
+fn planner_objective_cli_and_env_parsing() {
+    let _env = EnvGuard::acquire();
+    std::env::remove_var("HARMONY_PLANNER_OBJECTIVE");
+
+    let defaults: Config = parse(&["serve"]).unwrap().into();
+    assert_eq!(
+        defaults.planner_objective,
+        protocol::AllocationObjective::Latency
+    );
+
+    for (raw, expected) in [
+        ("latency", protocol::AllocationObjective::Latency),
+        ("throughput", protocol::AllocationObjective::Throughput),
+        ("capacity", protocol::AllocationObjective::Capacity),
+    ] {
+        let cfg: Config = parse(&["--planner-objective", raw, "serve"])
+            .unwrap()
+            .into();
+        assert_eq!(cfg.planner_objective, expected);
+    }
+    assert!(parse(&["--planner-objective", "bogus", "serve"]).is_err());
+
+    std::env::set_var("HARMONY_PLANNER_OBJECTIVE", "capacity");
+    let from_env: Config = parse(&["serve"]).unwrap().into();
+    assert_eq!(
+        from_env.planner_objective,
+        protocol::AllocationObjective::Capacity
+    );
+
+    // Invalid env falls back to Latency cleanly.
+    std::env::set_var("HARMONY_PLANNER_OBJECTIVE", "not-an-objective");
+    let fallback: Config = parse(&["serve"]).unwrap().into();
+    std::env::remove_var("HARMONY_PLANNER_OBJECTIVE");
+    assert_eq!(
+        fallback.planner_objective,
+        protocol::AllocationObjective::Latency
+    );
+}
+
+#[test]
+fn inference_receipts_and_eu_ai_act_provenance_precedence_and_print_config() {
+    let _env = EnvGuard::acquire();
+    std::env::remove_var("HARMONY_INFERENCE_RECEIPTS");
+    std::env::remove_var("HARMONY_EU_AI_ACT_PROVENANCE");
+
+    let defaults: Config = parse(&["serve"]).unwrap().into();
+    assert!(!defaults.inference_receipts);
+    assert!(!defaults.eu_ai_act_provenance);
+    let printed_default = super::print_config::format_effective_config(&defaults);
+    assert!(printed_default.contains("inference_receipts:    false"));
+    assert!(printed_default.contains("eu_ai_act_provenance:  false"));
+
+    // worker.toml enables both when CLI and env are unset
+    let dir = std::env::temp_dir().join(format!("harmony-cli-receipts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let toml_path = dir.join("worker.toml");
+    std::fs::write(
+        &toml_path,
+        "inference_receipts = true\neu_ai_act_provenance = true\n",
+    )
+    .unwrap();
+    let table = super::worker_toml::parse_worker_toml(
+        &std::fs::read_to_string(&toml_path).unwrap(),
+        &toml_path,
+    )
+    .unwrap();
+    let args_bare = parse(&["serve"]).unwrap();
+    let mut cfg_toml: Config = args_bare.clone().into();
+    super::worker_toml::apply_worker_toml_table(&mut cfg_toml, &args_bare, &table).unwrap();
+    assert!(cfg_toml.inference_receipts);
+    assert!(cfg_toml.eu_ai_act_provenance);
+
+    // env overrides worker.toml (HARMONY_INFERENCE_RECEIPTS=0 beats worker.toml true)
+    std::env::set_var("HARMONY_INFERENCE_RECEIPTS", "0");
+    std::env::set_var("HARMONY_EU_AI_ACT_PROVENANCE", "1");
+    let mut cfg_env: Config = args_bare.clone().into();
+    super::worker_toml::apply_worker_toml_table(&mut cfg_env, &args_bare, &table).unwrap();
+    assert!(!cfg_env.inference_receipts);
+    assert!(cfg_env.eu_ai_act_provenance);
+
+    // CLI overrides env=0
+    let cli_cfg: Config = parse(&["--inference-receipts", "--eu-ai-act-provenance", "serve"])
+        .unwrap()
+        .into();
+    assert!(cli_cfg.inference_receipts);
+    assert!(cli_cfg.eu_ai_act_provenance);
+    let printed_on = super::print_config::format_effective_config(&cli_cfg);
+    assert!(printed_on.contains("inference_receipts:    true"));
+    assert!(printed_on.contains("eu_ai_act_provenance:  true"));
+
+    std::env::remove_var("HARMONY_INFERENCE_RECEIPTS");
+    std::env::remove_var("HARMONY_EU_AI_ACT_PROVENANCE");
+}
+
+#[test]
+fn a2a_grpc_url_precedence_and_print_config() {
+    let _env = EnvGuard::acquire();
+    std::env::remove_var("HARMONY_A2A_GRPC_URL");
+
+    let defaults: Config = parse(&["serve"]).unwrap().into();
+    assert_eq!(defaults.a2a_grpc_url, None);
+    let printed_default = super::print_config::format_effective_config(&defaults);
+    assert!(printed_default.contains("a2a_grpc_url:          (none)"));
+
+    let dir = std::env::temp_dir().join(format!("harmony-cli-grpc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let toml_path = dir.join("worker.toml");
+    std::fs::write(&toml_path, "a2a_grpc_url = \"https://toml.local:9090\"\n").unwrap();
+    let table = super::worker_toml::parse_worker_toml(
+        &std::fs::read_to_string(&toml_path).unwrap(),
+        &toml_path,
+    )
+    .unwrap();
+    let args_bare = parse(&["serve"]).unwrap();
+    let mut cfg_toml: Config = args_bare.clone().into();
+    super::worker_toml::apply_worker_toml_table(&mut cfg_toml, &args_bare, &table).unwrap();
+    assert_eq!(
+        cfg_toml.a2a_grpc_url.as_deref(),
+        Some("https://toml.local:9090")
+    );
+
+    std::env::set_var("HARMONY_A2A_GRPC_URL", "https://env.local:9090");
+    let mut cfg_env: Config = args_bare.clone().into();
+    super::worker_toml::apply_worker_toml_table(&mut cfg_env, &args_bare, &table).unwrap();
+    assert_eq!(
+        cfg_env.a2a_grpc_url.as_deref(),
+        Some("https://env.local:9090")
+    );
+
+    let cli_cfg: Config = parse(&["--a2a-grpc-url", "https://cli.local:9090", "serve"])
+        .unwrap()
+        .into();
+    assert_eq!(
+        cli_cfg.a2a_grpc_url.as_deref(),
+        Some("https://cli.local:9090")
+    );
+    let printed_on = super::print_config::format_effective_config(&cli_cfg);
+    assert!(printed_on.contains("a2a_grpc_url:          https://cli.local:9090"));
+
+    std::env::remove_var("HARMONY_A2A_GRPC_URL");
+    let _ = std::fs::remove_dir_all(&dir);
+}

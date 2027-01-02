@@ -197,6 +197,77 @@
     });
   }
 
+  // src/shared/theme.ts
+  var THEME_STORAGE_KEY = "harmony.theme";
+  function getStoredThemePreference() {
+    try {
+      const raw = localStorage.getItem(THEME_STORAGE_KEY);
+      if (raw === "dark" || raw === "light" || raw === "system") {
+        return raw;
+      }
+    } catch {
+    }
+    return "dark";
+  }
+  function resolveTheme(pref) {
+    if (pref === "light" || pref === "dark") return pref;
+    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+      return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+    }
+    return "dark";
+  }
+  function applyThemePreference(pref) {
+    const resolved = resolveTheme(pref);
+    if (typeof document !== "undefined") {
+      document.documentElement.setAttribute("data-theme", resolved);
+      document.documentElement.setAttribute("data-theme-pref", pref);
+    }
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, pref);
+    } catch {
+    }
+    return resolved;
+  }
+  function initThemeSwitcher(container = document, onThemeChange) {
+    const syncButtons = (pref) => {
+      const btns2 = Array.from(container.querySelectorAll("[data-theme-option]"));
+      for (const btn of btns2) {
+        const opt = btn.dataset.themeOption;
+        const active = opt === pref;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+      }
+    };
+    const initialPref = getStoredThemePreference();
+    const initialResolved = applyThemePreference(initialPref);
+    syncButtons(initialPref);
+    onThemeChange?.(initialResolved, initialPref);
+    const btns = Array.from(container.querySelectorAll("[data-theme-option]"));
+    for (const btn of btns) {
+      btn.addEventListener("click", () => {
+        const next = btn.dataset.themeOption;
+        if (next !== "dark" && next !== "light" && next !== "system") return;
+        const resolved = applyThemePreference(next);
+        syncButtons(next);
+        onThemeChange?.(resolved, next);
+      });
+    }
+    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+      const mql = window.matchMedia("(prefers-color-scheme: light)");
+      const handleMediaChange = () => {
+        const currentPref = getStoredThemePreference();
+        if (currentPref === "system") {
+          const resolved = applyThemePreference("system");
+          syncButtons("system");
+          onThemeChange?.(resolved, "system");
+        }
+      };
+      if (typeof mql.addEventListener === "function") {
+        mql.addEventListener("change", handleMediaChange);
+      }
+    }
+  }
+
   // src/chat/auth-banner.ts
   var CHAT_INVALID_TOKEN_MESSAGE = "Authentication failed: token does not match the gateway's active API token printed in your terminal.";
   var ChatAuthBannerController = class {
@@ -798,27 +869,63 @@ ${prevSummary}` },
   }
   function renderTelemetryStrip(stripEl, tele, statusCache2) {
     if (!tele) return;
-    const pills = [];
-    if (typeof tele.rag_chunks_label === "string") pills.push(tele.rag_chunks_label);
-    if (typeof tele.ttft_ms === "number") pills.push(`TTFT ${tele.ttft_ms.toFixed(1)} ms`);
-    if (typeof tele.tokens_per_second === "number") pills.push(`${tele.tokens_per_second.toFixed(1)} tok/s`);
-    if (typeof tele.acceptance_rate === "number") pills.push(`Accept ${(tele.acceptance_rate * 100).toFixed(0)}%`);
+    const parts = [];
+    if (typeof tele.rag_chunks_label === "string") parts.push(tele.rag_chunks_label);
+    if (typeof tele.ttft_ms === "number") parts.push(`TTFT ${tele.ttft_ms.toFixed(0)} ms`);
+    if (typeof tele.tokens_per_second === "number") parts.push(`${tele.tokens_per_second.toFixed(1)} tok/s`);
+    if (typeof tele.stage_hops === "number") {
+      parts.push(`${tele.stage_hops} ${tele.stage_hops === 1 ? "hop" : "hops"}`);
+    }
     const kvMode = tele.kv_quant_mode || statusCache2.kv_quant_mode || "auto";
     const kvRatio = typeof tele.kv_compression_ratio === "number" ? tele.kv_compression_ratio : Number(statusCache2.kv_compression_ratio || 1);
     const kvLabel = kvMode === "fp16" ? "FP16" : `TurboQuant 3.5-bit${kvRatio > 1.05 ? ` (${kvRatio.toFixed(2)}x)` : ""}`;
-    pills.push(`KV: ${kvLabel}`);
-    if (typeof tele.stage_hops === "number") pills.push(`Hops: ${tele.stage_hops}`);
+    parts.push(kvLabel);
     const cacheHit = tele.cacheHit ?? tele.cache_hit;
-    if (typeof cacheHit === "string") pills.push(`Cache: ${cacheHit}`);
+    if (typeof cacheHit === "string") {
+      parts.push(cacheHit === "none" ? "Cache miss" : `Cache ${cacheHit}`);
+    }
+    const breakdownRows = [];
+    if (typeof tele.ttft_ms === "number") {
+      breakdownRows.push(["TTFT (time to first token)", `${tele.ttft_ms.toFixed(1)} ms`]);
+    }
+    if (typeof tele.tokens_per_second === "number") {
+      breakdownRows.push(["Generation speed", `${tele.tokens_per_second.toFixed(1)} tok/s`]);
+    }
+    if (typeof tele.acceptance_rate === "number") {
+      breakdownRows.push(["Accept % (speculative drafts)", `${(tele.acceptance_rate * 100).toFixed(0)}%`]);
+    }
+    if (typeof tele.stage_hops === "number") {
+      breakdownRows.push(["Hops (pipeline stages)", String(tele.stage_hops)]);
+    }
+    breakdownRows.push(["KV (cache precision)", kvLabel]);
     const earlyExitLayer = tele.earlyExitLayer ?? tele.early_exit_layer;
-    if (typeof earlyExitLayer === "number") pills.push(`EarlyExit: L${earlyExitLayer}`);
+    if (typeof earlyExitLayer === "number") {
+      breakdownRows.push(["Early exit layer", `Layer ${earlyExitLayer}`]);
+    }
     const activeAdapter = tele.activeAdapter ?? tele.active_adapter;
-    if (typeof activeAdapter === "string" && activeAdapter) pills.push(`LoRA: ${activeAdapter}`);
+    if (typeof activeAdapter === "string" && activeAdapter) {
+      breakdownRows.push(["LoRA adapter", activeAdapter]);
+    }
     const ragRoutePeers = tele.ragRoutePeers ?? tele.rag_route_peers;
-    if (Array.isArray(ragRoutePeers) && ragRoutePeers.length > 0) pills.push(`RAGRoute: ${ragRoutePeers.length}`);
+    if (Array.isArray(ragRoutePeers) && ragRoutePeers.length > 0) {
+      breakdownRows.push(["RAGRoute (peers queried)", String(ragRoutePeers.length)]);
+    }
     const queueTier = tele.queueTier ?? tele.queue_tier;
-    if (typeof queueTier === "string") pills.push(`Tier: ${queueTier}`);
-    stripEl.innerHTML = pills.map((p) => `<span class="tele-pill">${escapeHtml(p)}</span>`).join("");
+    if (typeof queueTier === "string") {
+      breakdownRows.push(["Tier (scheduling priority)", queueTier]);
+    }
+    const rowsHtml = breakdownRows.map(
+      ([k, v]) => `<div class="telemetry-breakdown-row"><span class="telemetry-breakdown-label">${escapeHtml(k)}</span><span class="tabular-nums">${escapeHtml(v)}</span></div>`
+    ).join("");
+    stripEl.innerHTML = `
+    <button type="button" class="telemetry-summary-btn" aria-expanded="false" title="Click for metric breakdown">${escapeHtml(parts.join(" \xB7 "))}</button>
+    <div class="telemetry-breakdown" role="region" aria-label="Response telemetry breakdown">${rowsHtml}</div>
+  `;
+    const summaryBtn = stripEl.querySelector(".telemetry-summary-btn");
+    summaryBtn?.addEventListener("click", () => {
+      const isOpen = stripEl.classList.toggle("open");
+      summaryBtn.setAttribute("aria-expanded", String(isOpen));
+    });
   }
 
   // src/chat/context-drawer.ts
@@ -1145,7 +1252,7 @@ ${excerpts.join("\n\n")}
     if (!listEl) return;
     const li = document.createElement("li");
     if (ev.type === "progress") {
-      li.textContent = ev.message || `${emptyLabel} \u2014 running parametric synthesis`;
+      li.textContent = ev.message || `${emptyLabel}: running parametric synthesis`;
     } else if (ev.type === "iteration_start") {
       const count = ev.sub_queries_planned;
       const noun = count === 1 ? "sub-query" : "sub-queries";
@@ -2556,14 +2663,17 @@ ${excerpts.join("\n\n")}
       if (Array.isArray(models.data) && models.data.length > 0 && models.data[0]?.id) {
         model = models.data[0].id;
       }
-      modelEl.textContent = `model: ${model}`;
+      modelEl.textContent = model;
       statusCache = status;
-      peersEl.textContent = `peers: ${status.known_peers ?? "-"}`;
-      layersEl.textContent = `layers: ${status.total_layers ?? "unknown"}`;
+      const nodeCount = Number(status.known_peers ?? 0);
+      peersEl.textContent = `${nodeCount} ${nodeCount === 1 ? "node" : "nodes"}`;
+      const covered = status.layer_coverage?.covered_layers ?? 0;
+      const total = status.total_layers ?? "--";
+      layersEl.textContent = `${covered}/${total} layers`;
       ragMaxContextTokens = Number(status.rag_max_context_tokens) || 1500;
       const ratio = Number(status.kv_compression_ratio || 1);
       const qMode = status.kv_quant_mode || "auto";
-      kvBadgeEl.textContent = `KV: ${qMode === "fp16" ? "FP16" : "TurboQuant"} (${ratio.toFixed(2)}x)`;
+      kvBadgeEl.textContent = `${qMode === "fp16" ? "FP16" : "TurboQuant"} ${ratio.toFixed(2)}x`;
       if (status.api_auth_enabled && !getAuthToken()) {
         chatAuth.handleUnauthorized("Bearer token required", true);
       } else if (!status.api_auth_enabled) {
@@ -2819,6 +2929,7 @@ Error: ${ev.error.message ?? "stream error"}`);
       }
     })();
   });
+  initThemeSwitcher(document);
   chatAuth.initOnBoot();
   restoreState();
   void sessionStore.hydrate().then((hydrated) => {

@@ -11,7 +11,7 @@ use control_plane::{
 };
 use protocol::{
     DraftId, ForwardRequest, GrammarConstraint, LayerRange, Message, PipelineHop, RpcErrorCode,
-    SequenceOffset, SessionId, TensorPayload, WireDType,
+    SequenceOffset, SessionId, TensorPayload, TerminalSampleParams, WireDType,
 };
 use std::sync::Arc;
 use tracing::{debug, warn};
@@ -34,6 +34,7 @@ pub(crate) struct StageForwardParams {
     pub grammar: Option<GrammarConstraint>,
     pub prompt_token_len: u32,
     pub wire_dtype: Option<WireDType>,
+    pub terminal_sample: Option<TerminalSampleParams>,
 }
 
 /// Direct Stage `i -> i+1` transport helper used by [`crate::handler::NodeHandler`].
@@ -103,6 +104,7 @@ impl StageChainTransport {
             grammar: params.grammar,
             prompt_token_len: params.prompt_token_len,
             wire_dtype: params.wire_dtype,
+            terminal_sample: params.terminal_sample,
         });
 
         let timeout = net.transport().request_timeout() * (rest.len() as u32 + 1);

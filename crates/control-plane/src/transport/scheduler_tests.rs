@@ -48,6 +48,8 @@ fn stream_class_priorities_and_message_mapping() {
             specialization: protocol::ComputeSpecialization::Balanced,
             advertised_adapters: vec![],
             activation_wire_version: 1,
+            build_sha: None,
+            compiled_backends: Vec::new(),
         },
         load: protocol::LoadMetrics {
             cpu_load_pct: 0.0,
@@ -63,9 +65,12 @@ fn stream_class_priorities_and_message_mapping() {
             kv_quant_mode: protocol::KvQuantMode::TurboQuant,
             kv_compression_ratio: 1.0,
             kv_saved_bytes: 0,
+            ..protocol::LoadMetrics::default()
         },
         kv_prefix_bloom: vec![],
         kv_block_tokens: 16,
+        hardware: None,
+        link_rtt_ms: None,
     });
     assert_eq!(StreamClass::for_message(&hb), StreamClass::Control);
 
@@ -86,6 +91,7 @@ fn stream_class_priorities_and_message_mapping() {
         grammar: None,
         prompt_token_len: 1,
         wire_dtype: None,
+        terminal_sample: None,
     });
     assert_eq!(StreamClass::for_message(&fwd), StreamClass::Activation);
 

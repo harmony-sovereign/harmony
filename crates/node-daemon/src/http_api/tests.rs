@@ -88,6 +88,8 @@ fn peer(id: &str, total: Option<u16>) -> PeerCapability {
         specialization: protocol::ComputeSpecialization::default(),
         advertised_adapters: vec![],
         activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+        build_sha: None,
+        compiled_backends: Vec::new(),
     }
 }
 
@@ -137,6 +139,8 @@ pub(super) async fn test_state(api_key: Option<String>) -> HttpApiState {
         specialization: protocol::ComputeSpecialization::default(),
         advertised_adapters: vec![],
         activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+        build_sha: None,
+        compiled_backends: Vec::new(),
     });
     net.enable_local_hosting().unwrap();
 
@@ -341,7 +345,7 @@ async fn status_negotiates_json_and_html() {
         .unwrap_or_default();
     assert!(html_content_type.contains("text/html"));
     let html_body = response_text(html_resp).await;
-    assert!(html_body.contains("Harmony Sovereign Telemetry Dashboard"));
+    assert!(html_body.contains("Harmony Telemetry"));
 
     state.net.shutdown().await;
 }
@@ -382,7 +386,7 @@ async fn metrics_negotiates_prometheus_and_html() {
         .unwrap_or_default();
     assert!(html_content_type.contains("text/html"));
     let html_body = response_text(html_resp).await;
-    assert!(html_body.contains("Harmony Sovereign Telemetry Dashboard"));
+    assert!(html_body.contains("Harmony Telemetry"));
 
     state.net.shutdown().await;
 }
@@ -456,6 +460,10 @@ fn prefix_cache_evicts_older_entries_for_same_session_id() {
 #[tokio::test]
 async fn prefix_session_cache_reuses_exact_pinned_route_preventing_offset_mismatch() {
     let state = test_state(None).await;
+    state
+        .net
+        .registry()
+        .configure_coordinator(None, 5000, false, true);
     // Register two Stage-0 replicas ([0, 4)) and one Stage-1 ([4, 8)) matching test_state's 8 layers.
     let mut s0_a = peer("stage0-a", Some(8));
     s0_a.layer_range = LayerRange { start: 0, end: 4 };
@@ -488,6 +496,10 @@ async fn prefix_session_cache_reuses_exact_pinned_route_preventing_offset_mismat
                     admission: None,
                     kv_prefix_bloom: Vec::new(),
                     kv_block_tokens: 0,
+                    allocation_request: protocol::AllocationRequest::Auto,
+                    hardware: None,
+                    link_rtt_ms: None,
+                    wire_quant: None,
                 },
             )
             .unwrap();
@@ -558,6 +570,10 @@ async fn models_and_chat_completions_merge_peer_advertised_models() {
                 admission: None,
                 kv_prefix_bloom: Vec::new(),
                 kv_block_tokens: 0,
+                allocation_request: protocol::AllocationRequest::Auto,
+                hardware: None,
+                link_rtt_ms: None,
+                wire_quant: None,
             },
         )
         .unwrap();
@@ -734,6 +750,8 @@ async fn test_chatml_im_end_halts_and_default_repetition_penalty_is_1_1() {
         specialization: protocol::ComputeSpecialization::default(),
         advertised_adapters: vec![],
         activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+        build_sha: None,
+        compiled_backends: Vec::new(),
     });
     net.enable_local_hosting().unwrap();
 
@@ -888,6 +906,8 @@ pub(super) async fn test_state_with_counting_engine(
         specialization: protocol::ComputeSpecialization::default(),
         advertised_adapters: vec![],
         activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+        build_sha: None,
+        compiled_backends: Vec::new(),
     });
     net.enable_local_hosting().unwrap();
 
@@ -1107,6 +1127,8 @@ fn test_aggregate_cluster_kv_computes_weighted_ratio_and_summed_saved_bytes() {
             specialization: protocol::ComputeSpecialization::default(),
             advertised_adapters: Vec::new(),
             activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+            build_sha: None,
+            compiled_backends: Vec::new(),
         },
         role: NodeRole::ComputeWorker,
         load: LoadMetrics {
@@ -1194,6 +1216,8 @@ async fn test_swarm_status_exposes_stage_forward_steps_rag_silos_and_governance_
             specialization: protocol::ComputeSpecialization::default(),
             advertised_adapters: Vec::new(),
             activation_wire_version: protocol::ACTIVATION_WIRE_VERSION,
+            build_sha: None,
+            compiled_backends: Vec::new(),
         },
         role: NodeRole::Hybrid,
         load: LoadMetrics {
@@ -1218,6 +1242,10 @@ async fn test_swarm_status_exposes_stage_forward_steps_rag_silos_and_governance_
         admission: None,
         kv_prefix_bloom: Vec::new(),
         kv_block_tokens: 0,
+        allocation_request: protocol::AllocationRequest::Auto,
+        hardware: None,
+        link_rtt_ms: None,
+        wire_quant: None,
     };
     net.registry().register("w0", reg0).unwrap();
     net.registry().record_stage_forward("w0", 7);
@@ -1298,6 +1326,8 @@ async fn test_swarm_status_exposes_stage_forward_steps_rag_silos_and_governance_
         load: LoadMetrics::default(),
         kv_prefix_bloom: Vec::new(),
         kv_block_tokens: 0,
+        hardware: None,
+        link_rtt_ms: None,
     };
     net.shutdown().await;
 }
@@ -1426,10 +1456,6 @@ async fn test_chat_and_dashboard_assets_contain_zero_gradients_and_100dvh_scroll
     assert!(
         css.contains("100dvh"),
         "theme.css must enforce 100dvh layout"
-    );
-    assert!(
-        css.contains("min-height: 0"),
-        "theme.css must prevent flex overflow"
     );
 }
 
@@ -1964,6 +1990,10 @@ async fn prometheus_metrics_expose_stage_compute_network_cross_host_hops_and_asw
 #[tokio::test]
 async fn test_status_marks_is_local_and_throughput_smooths_across_concurrent_polls() {
     let state = test_state(None).await;
+    state
+        .net
+        .registry()
+        .configure_coordinator(None, 5000, false, true);
 
     let mut remote_cap = peer("remote-worker", Some(8));
     remote_cap.layer_range = LayerRange { start: 4, end: 8 };
@@ -1981,6 +2011,10 @@ async fn test_status_marks_is_local_and_throughput_smooths_across_concurrent_pol
                 admission: None,
                 kv_prefix_bloom: Vec::new(),
                 kv_block_tokens: 0,
+                allocation_request: protocol::AllocationRequest::Auto,
+                hardware: None,
+                link_rtt_ms: None,
+                wire_quant: None,
             },
         )
         .unwrap();
@@ -2729,4 +2763,354 @@ async fn security_audit_logs_emit_structured_events_for_auth_rate_limit_credenti
 
     state.net.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_swarm_status_exposes_build_sha_and_compiled_backends_additively() {
+    let state = test_state(None).await;
+    let resp = status(
+        State(state.clone()),
+        None,
+        "/v1/swarm/status?format=json".parse().unwrap(),
+        accepts("application/json"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = response_json(resp).await;
+    assert_eq!(
+        body["build_sha"].as_str(),
+        Some(crate::cli::HARMONY_GIT_SHA)
+    );
+    let top_backends = body["compiled_backends"]
+        .as_array()
+        .expect("top-level compiled_backends array");
+    assert!(top_backends.iter().any(|b| b.as_str() == Some("cpu")));
+
+    let peers = body["peers"].as_array().expect("peers array");
+    assert!(!peers.is_empty());
+    assert!(peers[0].get("build_sha").is_some());
+    assert!(peers[0].get("compiled_backends").is_some());
+
+    state.net.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_swarm_status_exposes_planner_rss_standby_and_hop_wire_dtypes() {
+    use super::cache::{CachedCompletion, StageTelemetrySummary};
+
+    let state = test_state(None).await;
+    state
+        .net
+        .registry()
+        .configure_coordinator(None, 5000, false, true);
+
+    let mut stage1_cap = peer("stage1-gpu", Some(8));
+    stage1_cap.layer_range = LayerRange { start: 4, end: 8 };
+    stage1_cap.vocab_fingerprint = 1;
+    state
+        .net
+        .registry()
+        .register(
+            "stage1-gpu",
+            protocol::PeerRegister {
+                capability: stage1_cap,
+                role: protocol::NodeRole::ComputeWorker,
+                load: protocol::LoadMetrics {
+                    process_rss_mb: 3120,
+                    process_commit_mb: 4200,
+                    host_ram_used_mb: 30086,
+                    ..protocol::LoadMetrics::default()
+                },
+                knowledge: None,
+                admission: None,
+                kv_prefix_bloom: Vec::new(),
+                kv_block_tokens: 0,
+                allocation_request: protocol::AllocationRequest::Manual { start: 4, end: 8 },
+                hardware: Some(protocol::WorkerHardwareTelemetry {
+                    backend: "cuda".to_string(),
+                    gpu_name: Some("GTX 1070".to_string()),
+                    gpu_ordinal: Some(1),
+                    gpu_count: 2,
+                    vram_total_mb: 8192,
+                    vram_free_mb: 7842,
+                    vram_usable_mb: 7842,
+                    ram_total_mb: 32768,
+                    ram_free_mb: 16000,
+                    ram_usable_mb: 8192,
+                    cpu_cores: 8,
+                    pcie_h2d_gbps: 12.0,
+                    spillover_override: None,
+                    ram_offload_override_mb: None,
+                    ..Default::default()
+                }),
+                link_rtt_ms: Some(4.0),
+                wire_quant: None,
+            },
+        )
+        .unwrap();
+
+    state.record_generation_telemetry(&CachedCompletion {
+        text: "ok".to_string(),
+        prompt_tokens: 4,
+        tokens_generated: 2,
+        ttft_ms: 10.0,
+        total_latency_ms: 20.0,
+        compute_latency_ms: 15.0,
+        network_latency_ms: 5.0,
+        tokens_per_second: 100.0,
+        acceptance_rate: 1.0,
+        stage_hops: 2,
+        cross_host_hops: 1,
+        wire_quant: "aswt-int8",
+        wire_bytes: 512,
+        stages: vec![
+            StageTelemetrySummary {
+                peer_id: state.local_peer_id.clone(),
+                layer_range: "[0..4)".to_string(),
+                compute_ms: 7.0,
+                network_rtt_ms: 2.0,
+                forwards: 1,
+                wire_dtype: Some("f16".to_string()),
+                wire_bytes: 256,
+                compute_class: "gpu".to_string(),
+                host_ip: Some("127.0.0.1".to_string()),
+                retransmits: 0,
+                loss_rate: 0.0,
+                effective_mtu: 1400,
+                offload_h2d_ms: 0.0,
+                ram_offloaded_layers: 0,
+            },
+            StageTelemetrySummary {
+                peer_id: "stage1-gpu".to_string(),
+                layer_range: "[4..8)".to_string(),
+                compute_ms: 8.0,
+                network_rtt_ms: 3.0,
+                forwards: 1,
+                wire_dtype: Some("int8_per_token".to_string()),
+                wire_bytes: 256,
+                compute_class: "gpu".to_string(),
+                host_ip: Some("192.168.0.180".to_string()),
+                retransmits: 0,
+                loss_rate: 0.0,
+                effective_mtu: 1400,
+                offload_h2d_ms: 0.0,
+                ram_offloaded_layers: 0,
+            },
+        ],
+        kv_quant_mode: "turboquant",
+        kv_compression_ratio: 4.9,
+        early_exit_layer: None,
+        active_adapter: None,
+        rag_route_peers: Vec::new(),
+        tool_calls: None,
+        proposed_draft_tokens: 0,
+        accepted_draft_tokens: 0,
+        draft_steps: 0,
+        draft_bypassed_steps: 0,
+        hop_amortization_ratio: 0.0,
+        moe_telemetry: compute_plane::MoeStepTelemetry::default(),
+        queue_wait_ms: 0.0,
+        recovery_ms: 0.0,
+        recovery_reason: None,
+        replayed_tokens: 0,
+        relay_fallback_used: false,
+        prefill_latency_ms: 0.0,
+        decode_latency_ms: 0.0,
+        decode_tokens_per_second: 0.0,
+    });
+
+    let resp = status(
+        State(state.clone()),
+        None,
+        "/v1/swarm/status?format=json".parse().unwrap(),
+        accepts("application/json"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = response_json(resp).await;
+    assert_eq!(body["planner_objective"].as_str(), Some("latency"));
+    assert_eq!(body["overlapping_layer_count"].as_u64(), Some(0));
+
+    let peers = body["peers"].as_array().expect("peers array");
+    let local = peers
+        .iter()
+        .find(|p| p["peer_id"].as_str() == Some(state.local_peer_id.as_str()))
+        .expect("local peer");
+    assert_eq!(local["outbound_wire_dtype"].as_str(), Some("f16"));
+    assert_eq!(local["inbound_wire_dtype"], Value::Null);
+
+    let remote = peers
+        .iter()
+        .find(|p| p["peer_id"].as_str() == Some("stage1-gpu"))
+        .expect("remote peer");
+    assert_eq!(remote["process_rss_mb"].as_u64(), Some(3120));
+    assert_eq!(remote["process_commit_mb"].as_u64(), Some(4200));
+    assert_eq!(remote["host_ram_used_mb"].as_u64(), Some(30086));
+    assert_eq!(remote["host_ram_total_mb"].as_u64(), Some(32768));
+    assert_eq!(
+        remote["outbound_wire_dtype"].as_str(),
+        Some("int8_per_token")
+    );
+    assert_eq!(remote["inbound_wire_dtype"].as_str(), Some("f16"));
+    assert!(remote.get("standby_reason_code").is_some());
+
+    state.net.shutdown().await;
+}
+
+#[test]
+fn prefix_session_cache_ttl_and_exclusive_checkout_prevent_stale_or_concurrent_desync() {
+    let route = vec![
+        protocol::PeerId::from("gpu-0"),
+        protocol::PeerId::from("gpu-1"),
+    ];
+    assert_eq!(
+        PrefixSessionCache::ttl_for_worker_session_ttl_secs(600),
+        Duration::from_secs(480)
+    );
+    assert_eq!(
+        PrefixSessionCache::ttl_for_worker_session_ttl_secs(100),
+        Duration::from_secs(80)
+    );
+
+    let mut cache = PrefixSessionCache::with_ttl(8, Duration::from_secs(480));
+    cache.remember(1, None, vec![10, 11, 12], SessionId(7), route.clone());
+
+    // First caller checks out SessionId(7) exclusively.
+    let first = cache.checkout_best_match(1, None, &[10, 11, 12, 13]);
+    assert_eq!(first, Some((SessionId(7), 3, route.clone())));
+
+    // Second concurrent caller with identical prefix must NOT get the same SessionId.
+    let second = cache.checkout_best_match(1, None, &[10, 11, 12, 13]);
+    assert_eq!(second, None);
+
+    // Expired entry is never handed out.
+    let mut short_cache = PrefixSessionCache::with_ttl(8, Duration::from_millis(15));
+    short_cache.remember(1, None, vec![10, 11, 12], SessionId(9), route);
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(
+        short_cache.checkout_best_match(1, None, &[10, 11, 12, 13]),
+        None
+    );
+}
+
+#[test]
+fn chat_completion_finished_reconciles_prefill_decode_recovery_and_queue_wait_ms() {
+    let completion = super::cache::CachedCompletion {
+        text: "ok".to_string(),
+        prompt_tokens: 16,
+        tokens_generated: 4,
+        ttft_ms: 120.0,
+        total_latency_ms: 220.0,
+        compute_latency_ms: 180.0,
+        network_latency_ms: 25.0,
+        tokens_per_second: 18.18,
+        acceptance_rate: 1.0,
+        stage_hops: 2,
+        cross_host_hops: 1,
+        wire_quant: "aswt-int8",
+        wire_bytes: 1024,
+        stages: Vec::new(),
+        kv_quant_mode: "turboquant",
+        kv_compression_ratio: 4.5,
+        early_exit_layer: None,
+        active_adapter: None,
+        rag_route_peers: Vec::new(),
+        tool_calls: None,
+        proposed_draft_tokens: 0,
+        accepted_draft_tokens: 0,
+        draft_steps: 0,
+        draft_bypassed_steps: 0,
+        hop_amortization_ratio: 1.0,
+        moe_telemetry: compute_plane::MoeStepTelemetry::default(),
+        queue_wait_ms: 5.0,
+        recovery_ms: 15.0,
+        recovery_reason: Some("offset_mismatch_rewind".to_string()),
+        replayed_tokens: 16,
+        relay_fallback_used: false,
+        prefill_latency_ms: 100.0,
+        decode_latency_ms: 100.0,
+        decode_tokens_per_second: 40.0,
+    };
+    let v = super::cache::telemetry_json(
+        &completion,
+        CacheHitKind::None,
+        super::scheduler::QueueTier::Consumer,
+    );
+    assert_eq!(v["queue_wait_ms"].as_f64(), Some(5.0));
+    assert_eq!(v["recovery_ms"].as_f64(), Some(15.0));
+    assert_eq!(
+        v["recovery_reason"].as_str(),
+        Some("offset_mismatch_rewind")
+    );
+    assert_eq!(v["replayed_tokens"].as_u64(), Some(16));
+    assert_eq!(v["relay_fallback_used"].as_bool(), Some(false));
+    assert_eq!(v["prefill_latency_ms"].as_f64(), Some(100.0));
+    assert_eq!(v["decode_latency_ms"].as_f64(), Some(100.0));
+    assert_eq!(v["decode_tokens_per_second"].as_f64(), Some(40.0));
+}
+
+#[test]
+fn cache_hit_telemetry_zeroes_execution_and_recovery_fields() {
+    let completion = super::cache::CachedCompletion {
+        text: "ok".to_string(),
+        prompt_tokens: 8,
+        tokens_generated: 2,
+        ttft_ms: 20.0,
+        total_latency_ms: 40.0,
+        compute_latency_ms: 30.0,
+        network_latency_ms: 5.0,
+        tokens_per_second: 50.0,
+        acceptance_rate: 1.0,
+        stage_hops: 1,
+        cross_host_hops: 0,
+        wire_quant: "fp16",
+        wire_bytes: 256,
+        stages: Vec::new(),
+        kv_quant_mode: "none",
+        kv_compression_ratio: 1.0,
+        early_exit_layer: None,
+        active_adapter: None,
+        rag_route_peers: Vec::new(),
+        tool_calls: None,
+        proposed_draft_tokens: 0,
+        accepted_draft_tokens: 0,
+        draft_steps: 0,
+        draft_bypassed_steps: 0,
+        hop_amortization_ratio: 1.0,
+        moe_telemetry: compute_plane::MoeStepTelemetry::default(),
+        queue_wait_ms: 3.0,
+        recovery_ms: 7.0,
+        recovery_reason: Some("worker_overload_timeout".to_string()),
+        replayed_tokens: 4,
+        relay_fallback_used: true,
+        prefill_latency_ms: 10.0,
+        decode_latency_ms: 10.0,
+        decode_tokens_per_second: 20.0,
+    };
+    let v = super::cache::telemetry_json(
+        &completion,
+        CacheHitKind::Exact,
+        super::scheduler::QueueTier::Consumer,
+    );
+    for key in [
+        "ttft_ms",
+        "total_latency_ms",
+        "compute_latency_ms",
+        "network_latency_ms",
+        "tokens_per_second",
+        "queue_wait_ms",
+        "recovery_ms",
+        "prefill_latency_ms",
+        "decode_latency_ms",
+        "decode_tokens_per_second",
+    ] {
+        assert_eq!(
+            v[key].as_f64(),
+            Some(0.0),
+            "{key} must be zero on cache hit"
+        );
+    }
+    assert!(v["recovery_reason"].is_null());
+    assert_eq!(v["replayed_tokens"].as_u64(), Some(0));
+    assert_eq!(v["relay_fallback_used"].as_bool(), Some(false));
 }

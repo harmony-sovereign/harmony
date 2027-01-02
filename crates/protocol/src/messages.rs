@@ -5,9 +5,11 @@
 //! tag, so the payload structs below are encoded on their own.
 
 use crate::{
-    AdapterDescriptor, DataType, DraftId, EarlyExitDecision, ExecutionMode, GrammarConstraint,
-    KvSessionSnapshot, LayerRange, NodeRole, PeerCapability, PeerId, SequenceOffset, SessionId,
-    SpeculativeBatch, TensorPayload, TurboQuantVector, VerificationResult, WireDType,
+    AdapterDescriptor, AllocationObjective, AllocationRequest, ClusterModelSpec, DataType, DraftId,
+    EarlyExitDecision, ExecutionMode, GrammarConstraint, KvSessionSnapshot, LayerOverlap,
+    LayerRange, NodeRole, PeerCapability, PeerId, PeerLayerAssignment, PlannerState,
+    SequenceOffset, SessionId, SpeculativeBatch, TensorPayload, TerminalSampleParams, TokenLogprob,
+    TurboQuantVector, VerificationResult, WireDType, WorkerHardwareTelemetry,
 };
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +47,15 @@ pub struct LoadMetrics {
     /// Latest reported KV-cache RAM bytes saved relative to FP16.
     #[serde(default)]
     pub kv_saved_bytes: u64,
+    /// Resident set size (RSS) of this worker process in MiB.
+    #[serde(default)]
+    pub process_rss_mb: u64,
+    /// Private commit / virtual working-set bytes of this worker process in MiB.
+    #[serde(default)]
+    pub process_commit_mb: u64,
+    /// Host-wide used RAM in MiB (reported separately from per-process RSS).
+    #[serde(default)]
+    pub host_ram_used_mb: u64,
 }
 
 /// A peer's self-description: what gossip and registration carry.
@@ -73,6 +84,18 @@ pub struct PeerRegister {
     /// Tokens per PrefixKV block on this worker (e.g., `16`; `0` = no prefix cache advertised).
     #[serde(default)]
     pub kv_block_tokens: u16,
+    /// Layer allocation mode requested by this worker (`Auto` vs `Manual`).
+    #[serde(default)]
+    pub allocation_request: AllocationRequest,
+    /// Optional hardware & override telemetry advertised on join.
+    #[serde(default)]
+    pub hardware: Option<WorkerHardwareTelemetry>,
+    /// Measured QUIC RTT to the gateway in ms.
+    #[serde(default)]
+    pub link_rtt_ms: Option<f32>,
+    /// Cluster wire quantization policy advertised by this peer (`None` for legacy peers).
+    #[serde(default)]
+    pub wire_quant: Option<crate::WireQuantMode>,
 }
 
 /// Keyed admission tag proving the sender knows the shared cluster secret.
@@ -94,6 +117,9 @@ pub struct RegisterAck {
     pub self_record: Option<PeerRecord>,
     /// Peers currently known to the responder (gossip; dial hints only).
     pub peers: Vec<PeerRecord>,
+    /// Cluster wire quantization policy enforced by the responder (`None` for legacy peers).
+    #[serde(default)]
+    pub wire_quant: Option<crate::WireQuantMode>,
 }
 
 /// Directory gossip: the reply to a heartbeat.
@@ -112,6 +138,12 @@ pub struct PeerHeartbeat {
     /// Tokens per PrefixKV block on this worker (e.g., `16`; `0` = no prefix cache advertised).
     #[serde(default)]
     pub kv_block_tokens: u16,
+    /// Optional hardware & override telemetry updated on heartbeat.
+    #[serde(default)]
+    pub hardware: Option<WorkerHardwareTelemetry>,
+    /// Measured QUIC RTT to the gateway in ms.
+    #[serde(default)]
+    pub link_rtt_ms: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,6 +260,11 @@ pub struct ForwardRequest {
     /// Preferred wire activation dtype for non-terminal hops along this forward pipeline.
     #[serde(default)]
     pub wire_dtype: Option<WireDType>,
+    /// Optional terminal-stage sampling parameters; when set (and `verify_draft_tokens` is `None`),
+    /// the terminal stage samples locally and returns the token in `ForwardResponse::verification`
+    /// with an empty `0`-byte `activations` tensor instead of full-vocab `Fp32` logits.
+    #[serde(default)]
+    pub terminal_sample: Option<TerminalSampleParams>,
 }
 
 /// One downstream stage of a chained forward. `listen_addr` is only a dial
@@ -290,6 +327,12 @@ pub struct ForwardResponse {
     /// Per-stage compute, network transit, and wire quantization attribution along this forward.
     #[serde(default)]
     pub stage_telemetry: Vec<StageHopTelemetry>,
+    /// Aggregated Hybrid MoE runtime telemetry across traversed stages (if MoE is active).
+    #[serde(default)]
+    pub moe_telemetry: Option<crate::moe::MoeTelemetrySnapshot>,
+    /// Optional top-k logprobs returned when `ForwardRequest::terminal_sample.top_logprobs` was set.
+    #[serde(default)]
+    pub terminal_logprobs: Vec<TokenLogprob>,
 }
 
 impl ForwardResponse {
@@ -312,6 +355,8 @@ impl ForwardResponse {
             stage_kv_stored_bytes: 0,
             stage_kv_fp16_bytes: 0,
             stage_telemetry: Vec::new(),
+            moe_telemetry: None,
+            terminal_logprobs: Vec::new(),
         }
     }
 }
@@ -614,6 +659,8 @@ pub enum MessageType {
     ForwardRequestBin = 51,
     ForwardResponseBin = 52,
     VerifyBatchRequestBin = 53,
+    GetClusterAssignmentRequest = 54,
+    ClusterAssignmentResponse = 55,
     Error = 255,
 }
 
@@ -665,6 +712,8 @@ impl MessageType {
             51 => Self::ForwardRequestBin,
             52 => Self::ForwardResponseBin,
             53 => Self::VerifyBatchRequestBin,
+            54 => Self::GetClusterAssignmentRequest,
+            55 => Self::ClusterAssignmentResponse,
             255 => Self::Error,
             _ => return None,
         })
@@ -738,6 +787,47 @@ pub struct RagDocDeleteResponse {
     pub total_documents: u32,
 }
 
+/// Worker request to join/poll the coordinator's global cluster plan (`MessageType = 54`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetClusterAssignmentRequest {
+    pub peer_id: PeerId,
+    pub allocation_request: AllocationRequest,
+    pub hardware: WorkerHardwareTelemetry,
+    pub link_rtt_ms: Option<f32>,
+    pub total_layers_hint: Option<u16>,
+    pub model_hash: Option<String>,
+    pub currently_loaded_range: Option<LayerRange>,
+    #[serde(default)]
+    pub model_spec_hint: Option<ClusterModelSpec>,
+}
+
+/// Coordinator reply carrying the global assignment for this peer (`MessageType = 55`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterAssignmentResponse {
+    pub gateway_boot_id: String,
+    pub plan_epoch: u64,
+    pub planner_state: PlannerState,
+    pub total_layers: u16,
+    pub model_hash: String,
+    pub assignment: Option<PeerLayerAssignment>,
+    pub reason: String,
+    pub retry_after_ms: u64,
+    #[serde(default)]
+    pub layer_overlaps: Vec<LayerOverlap>,
+    #[serde(default)]
+    pub overlapping_layer_count: u16,
+    #[serde(default)]
+    pub objective: AllocationObjective,
+    /// Cluster wire quantization policy enforced by the coordinator (`None` for legacy peers).
+    #[serde(default)]
+    pub wire_quant: Option<crate::WireQuantMode>,
+    /// Coordinator-published BLAKE3 root pins for every weight shard a joiner may
+    /// fetch over P2P. Empty = unpinned (local/dev swarms); non-empty = fail-closed
+    /// allowlist. Mirrors `ClusterModelSpec::expected_shard_roots`.
+    #[serde(default)]
+    pub expected_shard_roots: Vec<crate::ShardRootPin>,
+}
+
 /// Every message that can appear on the wire.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Message {
@@ -783,6 +873,8 @@ pub enum Message {
     RagDocDeleteResponse(RagDocDeleteResponse),
     SplitSliceRequest(SplitSliceRequest),
     SplitSliceResponse(SplitSliceResponse),
+    GetClusterAssignmentRequest(GetClusterAssignmentRequest),
+    ClusterAssignmentResponse(ClusterAssignmentResponse),
     Error(RpcError),
 }
 
@@ -831,6 +923,8 @@ impl Message {
             Message::RagDocDeleteResponse(_) => MessageType::RagDocDeleteResponse,
             Message::SplitSliceRequest(_) => MessageType::SplitSliceRequest,
             Message::SplitSliceResponse(_) => MessageType::SplitSliceResponse,
+            Message::GetClusterAssignmentRequest(_) => MessageType::GetClusterAssignmentRequest,
+            Message::ClusterAssignmentResponse(_) => MessageType::ClusterAssignmentResponse,
             Message::Error(_) => MessageType::Error,
         }
     }

@@ -9,8 +9,12 @@ pub mod activation_map;
 pub mod coordinator;
 pub mod cpu_kernel;
 pub mod geometry;
+pub mod oom_recovery;
+pub mod placement_policy;
 pub mod plan;
+pub mod q4k_repack;
 pub mod splitter;
+pub mod vram_cache;
 
 #[cfg(test)]
 mod activation_map_tests;
@@ -21,7 +25,15 @@ mod cpu_kernel_tests;
 #[cfg(test)]
 mod geometry_plan_tests;
 #[cfg(test)]
+mod oom_recovery_tests;
+#[cfg(test)]
+mod placement_policy_tests;
+#[cfg(test)]
+mod q4k_repack_tests;
+#[cfg(test)]
 mod splitter_tests;
+#[cfg(test)]
+mod vram_cache_tests;
 
 pub use activation_map::{ExpertActivationMap, DEFAULT_ACTIVATION_DECAY, MAX_ACTIVATION_MAP_CELLS};
 pub use coordinator::{

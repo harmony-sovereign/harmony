@@ -3627,11 +3627,15 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bincode",
+ "blake3",
  "bytemuck",
  "bytes",
  "ed25519-dalek",
  "half",
  "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
  "thiserror 1.0.69",
 ]
 

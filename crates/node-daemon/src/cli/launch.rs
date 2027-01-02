@@ -12,7 +12,7 @@ use crate::orchestrator::scanner::{
     mark_credentials_revealed, mask_secret_last4, write_profile_bytes_restricted,
 };
 use anyhow::{Context, Result};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -105,6 +105,111 @@ pub fn build_dashboard_url(http_listen_addr: &str) -> String {
     build_dashboard_url_with_tls(http_listen_addr, false)
 }
 
+/// Resolved dashboard URLs for startup banner display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DashboardUrls {
+    pub lan_url: Option<String>,
+    pub loopback_url: String,
+    pub ssh_forward_hint: bool,
+    pub plaintext_lan_warning: Option<String>,
+}
+
+fn format_host_port(ip: IpAddr, port: u16) -> String {
+    match ip {
+        IpAddr::V4(v4) => format!("{v4}:{port}"),
+        IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+    }
+}
+
+/// Resolve LAN and loopback dashboard URLs from `http_listen_addr` and an
+/// optional advertised LAN IP (typically `detect_primary_lan_ip()`).
+pub fn resolve_dashboard_urls(
+    http_listen_addr: &str,
+    advertised_ip: Option<IpAddr>,
+    tls_enabled: bool,
+) -> DashboardUrls {
+    let scheme = if tls_enabled { "https" } else { "http" };
+    let trimmed = http_listen_addr.trim();
+    let parsed = trimmed.parse::<SocketAddr>().ok();
+    let port = parsed
+        .map(|s| s.port())
+        .or_else(|| {
+            trimmed
+                .rsplit_once(':')
+                .and_then(|(_, p)| p.parse::<u16>().ok())
+        })
+        .unwrap_or(8787);
+    let is_unspecified = parsed.is_some_and(|s| s.ip().is_unspecified())
+        || trimmed.starts_with("0.0.0.0:")
+        || trimmed.starts_with("[::]:");
+    let is_loopback = parsed.is_some_and(|s| s.ip().is_loopback())
+        || trimmed
+            .split_once(':')
+            .is_some_and(|(h, _)| h.eq_ignore_ascii_case("localhost"));
+
+    let loopback_url = format!("{scheme}://127.0.0.1:{port}/dashboard");
+    let warning = (!tls_enabled).then(|| {
+        "Note: HTTP is unencrypted on the LAN and Bearer tokens travel in plaintext; use an SSH tunnel or --http-tls-cert/--http-tls-key outside trusted LANs.".to_string()
+    });
+
+    if is_unspecified {
+        let lan_ip = advertised_ip.filter(|ip| !ip.is_unspecified() && !ip.is_loopback());
+        if let Some(ip) = lan_ip {
+            let lan_url = format!("{scheme}://{}/dashboard", format_host_port(ip, port));
+            return DashboardUrls {
+                lan_url: Some(lan_url),
+                loopback_url,
+                ssh_forward_hint: true,
+                plaintext_lan_warning: warning,
+            };
+        }
+        return DashboardUrls {
+            lan_url: None,
+            loopback_url,
+            ssh_forward_hint: false,
+            plaintext_lan_warning: None,
+        };
+    }
+
+    if is_loopback {
+        return DashboardUrls {
+            lan_url: None,
+            loopback_url,
+            ssh_forward_hint: false,
+            plaintext_lan_warning: None,
+        };
+    }
+
+    DashboardUrls {
+        lan_url: Some(build_dashboard_url_with_tls(http_listen_addr, tls_enabled)),
+        loopback_url,
+        ssh_forward_hint: false,
+        plaintext_lan_warning: warning,
+    }
+}
+
+/// Format the dashboard URL section of the startup banner.
+pub fn format_dashboard_banner_lines(urls: &DashboardUrls) -> String {
+    let mut out = String::new();
+    if let Some(lan) = &urls.lan_url {
+        if urls.ssh_forward_hint {
+            out.push_str(&format!("Dashboard (LAN):  {lan}\n"));
+            out.push_str(&format!(
+                "Dashboard (SSH):  {} (if forwarding via ssh -L)\n",
+                urls.loopback_url
+            ));
+        } else {
+            out.push_str(&format!("Dashboard:        {lan}\n"));
+        }
+        if let Some(warn) = &urls.plaintext_lan_warning {
+            out.push_str(&format!("{warn}\n"));
+        }
+    } else {
+        out.push_str(&format!("Dashboard: {}\n", urls.loopback_url));
+    }
+    out
+}
+
 /// Build the local HTTP `/healthz` readiness probe URL.
 pub fn build_healthz_url(http_listen_addr: &str) -> String {
     format!(
@@ -186,6 +291,20 @@ pub fn export_credentials_file(
     write_profile_bytes_restricted(path, &payload)
 }
 
+/// Format the copyable post-startup banner using resolved [`DashboardUrls`],
+/// credentials, QUIC bind address, and optional `swarm://` join URI.
+pub fn format_ready_banner_with_urls(
+    urls: &DashboardUrls,
+    creds: BannerCredentials<'_>,
+    listen_addr: &str,
+) -> String {
+    let mut out = String::new();
+    out.push_str("\n=== Harmony Sovereign Ready ===\n");
+    out.push_str(&format_dashboard_banner_lines(urls));
+    append_ready_banner_credentials(&mut out, creds, listen_addr);
+    out
+}
+
 /// Format the copyable post-startup banner showing the dashboard URL, credentials
 /// (revealed once on creation/rotation or redacted on subsequent launches),
 /// QUIC bind address, and optional `swarm://` join URI.
@@ -197,6 +316,15 @@ pub fn format_ready_banner_with_credentials(
     let mut out = String::new();
     out.push_str("\n=== Harmony Sovereign Ready ===\n");
     out.push_str(&format!("Dashboard: {dashboard_url}\n"));
+    append_ready_banner_credentials(&mut out, creds, listen_addr);
+    out
+}
+
+fn append_ready_banner_credentials(
+    out: &mut String,
+    creds: BannerCredentials<'_>,
+    listen_addr: &str,
+) {
     let mut revealed_any = false;
     if let Some(token) = creds.api_token.map(str::trim).filter(|t| !t.is_empty()) {
         if creds.reveal_secrets {
@@ -246,7 +374,6 @@ pub fn format_ready_banner_with_credentials(
     if revealed_any {
         out.push_str(&format!("{ONE_TIME_REVEAL_NOTICE}\n"));
     }
-    out
 }
 
 /// Format the copyable post-startup banner showing the dashboard URL, optional
@@ -391,9 +518,10 @@ pub fn spawn_dashboard_ready_watcher_with_tls(
         if !ready {
             return;
         }
-        let dashboard_url = build_dashboard_url_with_tls(&http_listen_addr, tls_enabled);
-        let banner = format_ready_banner_with_credentials(
-            &dashboard_url,
+        let advertised_ip = Some(super::swarm_config::detect_primary_lan_ip());
+        let urls = resolve_dashboard_urls(&http_listen_addr, advertised_ip, tls_enabled);
+        let banner = format_ready_banner_with_urls(
+            &urls,
             BannerCredentials {
                 api_token: api_token.as_deref(),
                 cluster_secret: cluster_secret.as_deref(),
@@ -409,7 +537,7 @@ pub fn spawn_dashboard_ready_watcher_with_tls(
             }
         }
         if auto_open {
-            open_browser_best_effort(&dashboard_url);
+            open_browser_best_effort(&urls.loopback_url);
         }
     })
 }

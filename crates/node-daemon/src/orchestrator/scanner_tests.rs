@@ -262,6 +262,7 @@ fn test_node_profile_atomic_save_and_load_round_trip() {
         rag_max_context_tokens: 3072,
         max_knowledge_gb: 10.0,
         trusted_providers: vec!["huggingface".to_string()],
+        advanced_tuning: None,
         api_token: None,
         cluster_secret: None,
         credentials_revealed: None,
@@ -913,6 +914,7 @@ fn test_api_token_csprng_persistence_and_rotation() {
         rag_max_context_tokens: 1500,
         max_knowledge_gb: 5.0,
         trusted_providers: vec!["huggingface".to_string()],
+        advanced_tuning: None,
         api_token: None,
         cluster_secret: None,
         credentials_revealed: None,
@@ -1017,6 +1019,157 @@ fn test_cluster_secret_csprng_persistence_rotation_and_constant_time_eq() {
     assert_ne!(rotated, state.token);
     assert_eq!(rotated.len(), 64);
     assert!(!load_credentials_revealed(&dir).unwrap());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_node_profile_validation_backward_compat_and_corrupt_json() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(1);
+    let dir = std::env::temp_dir().join(format!(
+        "harmony_profile_val_{}_{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    // Backward-compatible deserialization without `advanced_tuning` field
+    let legacy_json = r#"{
+      "schema_version": 1,
+      "updated_at_unix_ms": 1700000000000,
+      "workload": "coding",
+      "preset": "balanced",
+      "selected_model_id": "qwen2.5-coder-7b",
+      "provider_id": "huggingface",
+      "repo_id": "Qwen/Qwen2.5-Coder-7B-Instruct",
+      "contribute_ram_gb": 8.0,
+      "contribute_vram_gb": 0.0,
+      "rayon_num_threads": 4,
+      "layers": "auto",
+      "rag_max_context_tokens": 2560,
+      "max_knowledge_gb": 5.0,
+      "trusted_providers": ["huggingface"]
+    }"#;
+    std::fs::write(dir.join(NODE_PROFILE_FILENAME), legacy_json).unwrap();
+    let mut loaded = load_node_profile(&dir).unwrap().unwrap();
+    assert!(loaded.advanced_tuning.is_none());
+
+    // Round-trip with `advanced_tuning`
+    loaded.advanced_tuning = Some(AdvancedTuning {
+        moe: Some("auto".into()),
+        kv_quant: Some("turbo".into()),
+        performance_policy: Some("gpu-preferred".into()),
+    });
+    save_node_profile(&dir, &loaded).unwrap();
+    let reloaded = load_node_profile(&dir).unwrap().unwrap();
+    assert_eq!(reloaded.advanced_tuning, loaded.advanced_tuning);
+
+    // Invalid profile must fail validation WITHOUT overwriting the existing valid file
+    let mut bad = reloaded.clone();
+    bad.schema_version = 0;
+    assert!(save_node_profile(&dir, &bad).is_err());
+    bad.schema_version = 1;
+    bad.selected_model_id = "  ".into();
+    assert!(save_node_profile(&dir, &bad).is_err());
+    bad.selected_model_id = "qwen2.5-coder-7b".into();
+    bad.provider_id = "".into();
+    assert!(save_node_profile(&dir, &bad).is_err());
+    bad.provider_id = "huggingface".into();
+    bad.contribute_ram_gb = 0.1;
+    assert!(save_node_profile(&dir, &bad).is_err());
+    bad.contribute_ram_gb = 8.0;
+    bad.contribute_vram_gb = -1.0;
+    assert!(save_node_profile(&dir, &bad).is_err());
+    bad.contribute_vram_gb = 0.0;
+    bad.rayon_num_threads = 0;
+    assert!(save_node_profile(&dir, &bad).is_err());
+    bad.rayon_num_threads = 4;
+    bad.layers = Some("not-a-layer-spec".into());
+    assert!(save_node_profile(&dir, &bad).is_err());
+
+    // Existing valid file must still be intact
+    let still_valid = load_node_profile(&dir).unwrap().unwrap();
+    assert_eq!(still_valid.selected_model_id, "qwen2.5-coder-7b");
+
+    // Corrupt JSON produces a clear error
+    std::fs::write(dir.join(NODE_PROFILE_FILENAME), b"{not valid json").unwrap();
+    assert!(load_node_profile(&dir).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_scanner_live_probe_and_helper_utilities() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(1);
+    let dir = std::env::temp_dir().join(format!(
+        "harmony_scan_probe_{}_{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let scan = SwarmScanner::scan_environment(&ScanOptions {
+        data_dir: dir.clone(),
+        lan_discovery_timeout: Duration::ZERO,
+        lan_discovery_port: 7778,
+        bootstrap_peers: Vec::new(),
+        cluster_secret: None,
+        http_listen_addr: "127.0.0.1:8787".into(),
+        quic_listen_addr: "0.0.0.0:7777".into(),
+        probe_hardware: true,
+    })
+    .await;
+    assert!(scan.local_host.logical_cores >= 1);
+    assert!(scan.local_host.physical_cores >= 1);
+    assert!(scan.local_host.total_ram_mb >= 1);
+
+    assert_eq!(resolve_data_dir(Some(&dir)), dir);
+    assert!(is_public_default_cluster_secret(
+        "harmony-dev-cluster-secret"
+    ));
+    assert!(!is_public_default_cluster_secret("custom-secret"));
+    assert_eq!(sanitize_secret_option(None), (None, false));
+    assert_eq!(sanitize_secret_option(Some("   ".into())), (None, false));
+    assert_eq!(
+        sanitize_secret_option(Some("replace_me".into())),
+        (None, true)
+    );
+    assert_eq!(
+        sanitize_secret_option(Some(" real-secret ".into())),
+        (Some("real-secret".into()), false)
+    );
+    assert_eq!(mask_secret_last4("ab"), ("••••••••ab".into(), "ab".into()));
+    assert_eq!(
+        mask_secret_last4("0123456789abcdef"),
+        ("••••••••cdef".into(), "cdef".into())
+    );
+
+    // Test scan_environment with cluster_secret
+    let secret_scan = SwarmScanner::scan_environment(&ScanOptions {
+        data_dir: dir.clone(),
+        lan_discovery_timeout: Duration::ZERO,
+        lan_discovery_port: 7778,
+        bootstrap_peers: Vec::new(),
+        cluster_secret: Some("test-cluster-secret".into()),
+        http_listen_addr: "127.0.0.1:8787".into(),
+        quic_listen_addr: "0.0.0.0:7777".into(),
+        probe_hardware: false,
+    })
+    .await;
+    assert!(secret_scan.mesh.peers.is_empty());
+
+    // Vendor names & non-primary GPU
+    assert_eq!(gpu_vendor_name(GpuVendor::Nvidia), "NVIDIA");
+    assert_eq!(gpu_vendor_name(GpuVendor::Amd), "AMD");
+    assert_eq!(gpu_vendor_name(GpuVendor::Apple), "Apple");
+
+    let secondary = build_scanned_gpu("AMD", "RX 7900", 24_000, 20_000, false, false);
+    assert_eq!(secondary.display_reserve_mb, 0);
+    assert_eq!(secondary.usable_vram_mb, 20_000);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

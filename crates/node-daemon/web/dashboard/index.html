@@ -3,163 +3,290 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Harmony Sovereign Telemetry</title>
+  <title>Harmony Telemetry</title>
+  <script src="/assets/shared/theme-boot.js"></script>
   <link rel="stylesheet" href="/assets/shared/theme.css" />
   <link rel="stylesheet" href="/assets/dashboard/dashboard.css" />
 </head>
 <body class="dashboard-page dashboard-body">
-  <div class="dashboard-shell dash-shell">
-    <header class="panel dash-header">
-      <div class="title-row">
-        <h1 class="title">Harmony Sovereign Telemetry Dashboard</h1>
-        <span class="dash-badge ok" id="connection-badge">Live</span>
+  <header class="app-header" id="app-header">
+    <div class="app-header-inner">
+      <div class="app-brand-group">
+        <h1 class="app-brand">Harmony</h1>
+        <nav class="app-nav-tabs" aria-label="Primary views">
+          <a class="app-nav-tab" href="/">Chat</a>
+          <button type="button" class="app-nav-tab active" id="nav-tab-telemetry" data-dash-view="telemetry" aria-pressed="true">Telemetry</button>
+          <button type="button" class="app-nav-tab" id="nav-tab-raw" data-dash-view="raw" aria-pressed="false">Raw Data</button>
+        </nav>
       </div>
-      <div class="quick-links">
-        <a class="chip" href="/">Chat UI</a>
-        <a class="chip" href="/dashboard">Telemetry</a>
-        <a class="chip" href="/v1/swarm/status?format=json" target="_blank" rel="noreferrer">Raw Status JSON</a>
-        <a class="chip" href="/metrics?format=prom" target="_blank" rel="noreferrer">Raw Metrics</a>
-      </div>
-      <div class="controls">
-        <label class="mono" for="refresh-rate">Refresh</label>
-        <select class="select" id="refresh-rate">
-          <option value="1000">1s</option>
-          <option value="1500" selected>1.5s</option>
-          <option value="3000">3s</option>
-          <option value="5000">5s</option>
-        </select>
-        <button class="btn" id="toggle-refresh" type="button">Pause</button>
-        <button class="btn" id="set-token" type="button">Set API Token</button>
-        <button class="btn" id="open-credentials" type="button">Credentials &amp; Keys</button>
-        <button class="btn" id="open-setup-wizard" type="button">Setup &amp; Models</button>
-        <button class="btn" id="clear-token" type="button">Clear Token</button>
-        <span class="mono" id="last-refresh">Last refresh: --</span>
-      </div>
-    </header>
-
-    <section class="panel kpi-grid" id="kpis"></section>
-
-    <section class="panel credentials-panel" id="credentials-drawer">
-      <div class="credentials-header">
-        <div>
-          <h2 class="chart-title">Credentials &amp; Keys</h2>
-          <div class="mono" id="cred-status-line">Bearer auth status: waiting for telemetry...</div>
+      <div class="app-header-utils">
+        <span class="header-status-text" id="connection-status-wrap">
+          <span class="status-dot" id="connection-dot" aria-hidden="true"></span>
+          <span id="connection-badge">Connecting</span>
+          <span id="last-refresh" class="tabular-nums"></span>
+        </span>
+        <div class="seg-control" role="group" aria-label="Theme">
+          <button type="button" class="seg-btn active" data-theme-option="dark" aria-pressed="true">Dark</button>
+          <button type="button" class="seg-btn" data-theme-option="light" aria-pressed="false">Light</button>
+          <button type="button" class="seg-btn" data-theme-option="system" aria-pressed="false">System</button>
         </div>
-        <div class="credentials-actions">
-          <button class="btn" id="cred-regenerate-btn" type="button">Regenerate Keys</button>
+        <button class="btn" id="open-setup-wizard" type="button">Setup</button>
+        <button class="btn" id="open-credentials" type="button">Access</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="dashboard-shell dash-shell">
+    <div id="view-telemetry" class="dash-view">
+      <div class="telemetry-toolbar">
+        <div class="telemetry-toolbar-left">
+          <span class="section-subtitle" id="cluster-summary-line">Waiting for cluster telemetry...</span>
+        </div>
+        <div class="telemetry-toolbar-right">
+          <label class="toolbar-label" for="refresh-rate">Polling</label>
+          <select class="select tabular-nums" id="refresh-rate">
+            <option value="1500" selected>1.5s</option>
+            <option value="5000">5s</option>
+            <option value="15000">15s</option>
+            <option value="0">Manual</option>
+          </select>
+          <button class="btn" id="toggle-refresh" type="button">Pause</button>
         </div>
       </div>
+
+      <section class="primary-strip" id="kpis" aria-label="Primary cluster metrics"></section>
+      <section class="capabilities-strip" id="capabilities-row" aria-label="System capabilities"></section>
+
+      <section class="main-grid">
+        <article class="workspace-section stages">
+          <div class="section-head">
+            <div class="section-title-row">
+              <h2>Pipeline topology</h2>
+              <div class="info-popover-wrap">
+                <button type="button" class="info-trigger" aria-label="About pipeline topology" aria-expanded="false">?</button>
+                <div class="info-popover" role="tooltip">
+                  <strong>What it is</strong>
+                  <p>Ordered transformer layer slices [start, end) across connected nodes, from Gateway input to output verification.</p>
+                  <strong>Healthy target</strong>
+                  <p>100% layer coverage with zero gaps and zero overlapping slices.</p>
+                  <div class="info-metric-name">harmony_stage_forward_steps_total</div>
+                </div>
+              </div>
+            </div>
+            <span id="pipeline-meta" class="mono tabular-nums">Waiting for telemetry...</span>
+          </div>
+          <div class="coverage-bar" id="pipeline-coverage"></div>
+          <div id="pipeline-gaps"></div>
+          <svg class="topology-svg" id="pipeline-svg" viewBox="0 0 800 170" preserveAspectRatio="xMidYMid meet"></svg>
+          <div id="pipeline-machines" class="machine-grid"></div>
+          <details class="raw-node-disclosure" id="raw-node-disclosure">
+            <summary>Raw node details</summary>
+            <div id="node-inspector" class="node-inspector">Select a stage or node row to inspect hardware, KV, and audit telemetry.</div>
+          </details>
+        </article>
+
+        <article class="workspace-section chart-grid">
+          <div class="chart">
+            <div class="section-head">
+              <div class="section-title-row">
+                <h2>Per-peer QUIC RTT (ms)</h2>
+                <div class="info-popover-wrap align-right">
+                  <button type="button" class="info-trigger" aria-label="About QUIC RTT" aria-expanded="false">?</button>
+                  <div class="info-popover" role="tooltip">
+                    <strong>What it is</strong>
+                    <p>Round-trip transport latency over QUIC between the gateway and each remote worker.</p>
+                    <strong>Healthy target</strong>
+                    <p>Under 10 ms on wired LAN. Spikes usually indicate Wi-Fi jitter, CPU stalls, or firewall hairpinning.</p>
+                    <div class="info-metric-name">harmony_peer_rtt_ms</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="chart-svg-wrap">
+              <svg id="rtt-chart" viewBox="0 0 800 190" preserveAspectRatio="none"></svg>
+              <div class="chart-tooltip" id="rtt-tooltip" hidden></div>
+            </div>
+            <div class="legend" id="rtt-legend"></div>
+          </div>
+
+          <div class="chart">
+            <div class="section-head">
+              <div class="section-title-row">
+                <h2>Throughput &amp; KV sessions</h2>
+                <div class="info-popover-wrap align-right">
+                  <button type="button" class="info-trigger" aria-label="About throughput and KV sessions" aria-expanded="false">?</button>
+                  <div class="info-popover" role="tooltip">
+                    <strong>What it is</strong>
+                    <p>Rolling verified token generation rate (tok/s) alongside active KV cache sessions.</p>
+                    <strong>Healthy target</strong>
+                    <p>Steady decode speed matching hardware tier; 0 tok/s when idle.</p>
+                    <div class="info-metric-name">harmony_verified_tokens_total · harmony_active_kv_sessions</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="chart-svg-wrap">
+              <svg id="throughput-chart" viewBox="0 0 800 190" preserveAspectRatio="none"></svg>
+              <div class="chart-tooltip" id="throughput-tooltip" hidden></div>
+            </div>
+            <div class="legend" id="throughput-legend"></div>
+          </div>
+        </article>
+      </section>
+
+      <section class="workspace-section">
+        <div class="section-head">
+          <div class="section-title-row">
+            <h2>Knowledge corpus (Federated RAG)</h2>
+            <div class="info-popover-wrap">
+              <button type="button" class="info-trigger" aria-label="About Federated RAG" aria-expanded="false">?</button>
+              <div class="info-popover" role="tooltip">
+                <strong>What it is</strong>
+                <p>Documents are chunked, hashed with BLAKE3, and distributed across peer silos so queries route only to relevant nodes.</p>
+                <strong>Healthy target</strong>
+                <p>Vector index status Ready for semantic + lexical hybrid retrieval.</p>
+                <div class="info-metric-name">harmony_rag_indexed_documents · harmony_rag_indexed_chunks</div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Document</th>
+                <th>Hash (BLAKE3)</th>
+                <th>Chunks</th>
+                <th>Size</th>
+                <th>Owner node</th>
+                <th>Vector index</th>
+                <th>Tags</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="corpus-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="workspace-section">
+        <div class="section-head">
+          <div class="section-title-row">
+            <h2>Metrics explorer</h2>
+            <div class="info-popover-wrap">
+              <button type="button" class="info-trigger" aria-label="About Metrics Explorer" aria-expanded="false">?</button>
+              <div class="info-popover" role="tooltip">
+                <strong>What it is</strong>
+                <p>Live Prometheus exposition metrics decoded from /metrics?format=prom.</p>
+                <strong>Why it matters</strong>
+                <p>Filter by subsystem to inspect per-peer RTT, KV compression, or governance audit counters.</p>
+                <div class="info-metric-name">/metrics?format=prom</div>
+              </div>
+            </div>
+          </div>
+          <div class="metrics-filters">
+            <input type="search" id="metrics-search" class="metrics-search-input" placeholder="Filter metrics..." aria-label="Filter Prometheus metrics" />
+            <select id="metrics-category" class="select" aria-label="Metric category">
+              <option value="all">All</option>
+              <option value="peers">Peers &amp; RTT</option>
+              <option value="tokens">Tokens &amp; KV</option>
+              <option value="governance">Governance</option>
+            </select>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Metric</th>
+                <th>Labels</th>
+                <th>Value</th>
+                <th>Type</th>
+                <th>Help</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="metrics-body"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <section id="view-raw" class="dash-view raw-view" hidden aria-label="Raw telemetry data">
+      <div class="raw-toolbar">
+        <div class="raw-toolbar-left">
+          <div class="seg-control" role="group" aria-label="Data source">
+            <button type="button" class="seg-btn active" id="raw-source-json" data-raw-source="json" aria-pressed="true">Status JSON</button>
+            <button type="button" class="seg-btn" id="raw-source-prom" data-raw-source="prom" aria-pressed="false">Prometheus Metrics</button>
+          </div>
+          <div class="seg-control" role="group" aria-label="Format">
+            <button type="button" class="seg-btn active" id="raw-format-pretty" data-raw-format="pretty" aria-pressed="true">Pretty</button>
+            <button type="button" class="seg-btn" id="raw-format-raw" data-raw-format="raw" aria-pressed="false">Raw</button>
+          </div>
+        </div>
+        <div class="raw-toolbar-right">
+          <button type="button" class="btn" id="raw-refresh-btn">Refresh</button>
+          <button type="button" class="btn" id="raw-copy-btn">Copy</button>
+          <button type="button" class="btn" id="raw-download-btn">Download</button>
+        </div>
+      </div>
+      <div id="raw-auth-prompt" class="raw-auth-prompt" hidden>
+        <p>Authentication is required to fetch raw status and metrics from this gateway.</p>
+        <button type="button" class="btn-primary" id="raw-open-access-btn">Open Access</button>
+      </div>
+      <pre id="raw-output" class="raw-output mono"></pre>
+    </section>
+  </main>
+
+  <div class="drawer-backdrop" id="access-drawer-backdrop" aria-hidden="true">
+    <aside class="slide-drawer credentials-panel" id="credentials-drawer" role="dialog" aria-modal="true" aria-labelledby="access-drawer-title">
+      <div class="slide-drawer-header">
+        <h2 id="access-drawer-title">Access &amp; Credentials</h2>
+        <button type="button" class="btn" id="access-drawer-close" aria-label="Close Access drawer">Close</button>
+      </div>
+      <div class="mono" id="cred-status-line">Bearer auth status: waiting for telemetry...</div>
       <div class="credentials-meta-grid">
         <div class="cred-meta-item">
-          <span class="mono">Active API Token</span>
+          <span class="cred-meta-label">API Token</span>
           <strong class="mono" id="cred-masked-token">--</strong>
         </div>
         <div class="cred-meta-item">
-          <span class="mono">Peer ID</span>
+          <span class="cred-meta-label">Peer ID</span>
           <strong class="mono" id="cred-peer-id">--</strong>
         </div>
         <div class="cred-meta-item">
-          <span class="mono">Join Host</span>
+          <span class="cred-meta-label">Join Host</span>
           <strong class="mono" id="cred-join-host">--</strong>
         </div>
       </div>
+      <div class="access-actions">
+        <button class="btn" id="set-token" type="button">Set API Token</button>
+        <button class="btn" id="clear-token" type="button">Clear Token</button>
+        <button class="btn" id="cred-regenerate-btn" type="button">Regenerate Keys</button>
+      </div>
       <div class="cred-rotate-confirm" id="cred-rotate-confirm" hidden>
-        <p class="mono">Regenerating keys immediately invalidates the current API token. Any MCP clients, SDKs, or workers using the old token will need the new one.</p>
+        <p class="mono">Regenerating keys immediately invalidates the current API token. Clients using the old token will need the new one.</p>
         <div class="credentials-actions">
           <button class="btn" id="cred-rotate-cancel" type="button">Cancel</button>
           <button class="btn-primary" id="cred-rotate-confirm-btn" type="button">Confirm Regeneration</button>
         </div>
       </div>
-    </section>
-
-    <section class="main-grid">
-      <article class="panel stages">
-        <h2 class="chart-title">Cluster Topology, Machines &amp; Pipeline Stages</h2>
-        <div id="pipeline-meta" class="mono">Waiting for telemetry...</div>
-        <div class="coverage-bar" id="pipeline-coverage"></div>
-        <div id="pipeline-gaps"></div>
-        <svg class="topology-svg" id="pipeline-svg" viewBox="0 0 800 170" preserveAspectRatio="xMidYMid meet"></svg>
-        <div id="pipeline-machines" class="machine-grid"></div>
-        <div id="node-inspector" class="node-inspector">Select a stage or node card to inspect hardware, KV, and audit telemetry.</div>
-      </article>
-
-      <article class="panel chart-grid">
-        <div class="chart">
-          <h2 class="chart-title">Per-Peer QUIC RTT (ms)</h2>
-          <svg id="rtt-chart" viewBox="0 0 800 190" preserveAspectRatio="none"></svg>
-          <div class="legend" id="rtt-legend"></div>
-        </div>
-        <div class="chart">
-          <h2 class="chart-title">Throughput And KV Sessions</h2>
-          <svg id="throughput-chart" viewBox="0 0 800 190" preserveAspectRatio="none"></svg>
-          <div class="legend" id="throughput-legend"></div>
-        </div>
-      </article>
-    </section>
-
-    <section class="panel">
-      <h2 class="chart-title">Indexed Federated RAG Corpus</h2>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Filename</th>
-              <th>BLAKE3 / ID</th>
-              <th>Chunks</th>
-              <th>Compressed Bytes</th>
-              <th>Owner Peer</th>
-              <th>Vectors Ready</th>
-              <th>Tags</th>
-              <th>Action</th>
-            </tr>
-          </thead>
-          <tbody id="corpus-body"></tbody>
-        </table>
-      </div>
-    </section>
-
-    <section class="panel">
-      <h2 class="chart-title">Decoded Prometheus Metrics</h2>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Metric</th>
-              <th>Labels</th>
-              <th>Value</th>
-              <th>Type</th>
-              <th>Help</th>
-              <th>Status</th>
-            </tr>
-          </thead>
-          <tbody id="metrics-body"></tbody>
-        </table>
-      </div>
-    </section>
+    </aside>
   </div>
 
   <div class="overlay" id="auth-overlay" aria-hidden="true">
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
       <h2 id="auth-modal-title">API Token Required</h2>
-      <p class="mono">This gateway requested a bearer token for telemetry and chat APIs (stored in localStorage for this port).</p>
+      <p class="mono">This gateway requires a bearer token for telemetry and chat APIs (stored in localStorage for this port).</p>
       <div class="token-input-row">
-        <input
-          id="token-input"
-          type="password"
-          autocomplete="one-time-code"
-          spellcheck="false"
-          data-1p-ignore
-          data-lpignore="true"
-          data-bwignore
-          placeholder="Paste Bearer token"
-        />
+        <input id="token-input" type="password" autocomplete="one-time-code" spellcheck="false" data-1p-ignore data-lpignore="true" data-bwignore placeholder="Paste Bearer token" />
         <button class="btn" id="token-toggle-vis" type="button" aria-label="Show token" aria-pressed="false">Show</button>
         <button class="btn" id="token-copy" type="button" aria-label="Copy token">Copy</button>
       </div>
       <div id="token-error" class="token-error mono" role="alert" hidden></div>
       <div class="modal-actions">
         <button class="btn" id="token-cancel" type="button" hidden disabled>Cancel</button>
-        <button class="btn" id="token-save" type="button">Save Token</button>
+        <button class="btn-primary" id="token-save" type="button">Save Token</button>
       </div>
     </div>
   </div>
@@ -167,60 +294,29 @@
   <div class="overlay" id="credentials-reveal-overlay" aria-hidden="true">
     <div class="modal-card reveal-card" role="dialog" aria-modal="true" aria-labelledby="reveal-modal-title">
       <h2 id="reveal-modal-title">Save Your Generated Credentials</h2>
-      <p class="reveal-warning mono">Save or download these keys now — they will not be displayed again unless rotated via --rotate-token or the Dashboard.</p>
-
+      <p class="reveal-warning mono">Save or download these keys now. They will not be displayed again unless rotated.</p>
       <label class="mono" for="reveal-api-token">Dashboard API Token (HARMONY_API_KEY)</label>
       <div class="token-input-row">
-        <input
-          id="reveal-api-token"
-          type="password"
-          readonly
-          autocomplete="one-time-code"
-          spellcheck="false"
-          data-1p-ignore
-          data-lpignore="true"
-          data-bwignore
-        />
+        <input id="reveal-api-token" type="password" readonly autocomplete="one-time-code" spellcheck="false" data-1p-ignore data-lpignore="true" data-bwignore />
         <button class="btn" id="reveal-api-token-toggle" type="button" aria-label="Show API token" aria-pressed="false">Show</button>
         <button class="btn" id="reveal-api-token-copy" type="button" aria-label="Copy API token">Copy</button>
       </div>
-
       <div id="reveal-cluster-secret-group" class="reveal-field-group" hidden>
         <label class="mono" for="reveal-cluster-secret">Cluster Secret (HARMONY_CLUSTER_SECRET)</label>
         <div class="token-input-row">
-          <input
-            id="reveal-cluster-secret"
-            type="password"
-            readonly
-            autocomplete="one-time-code"
-            spellcheck="false"
-            data-1p-ignore
-            data-lpignore="true"
-            data-bwignore
-          />
+          <input id="reveal-cluster-secret" type="password" readonly autocomplete="one-time-code" spellcheck="false" data-1p-ignore data-lpignore="true" data-bwignore />
           <button class="btn" id="reveal-cluster-secret-toggle" type="button" aria-label="Show Cluster Secret" aria-pressed="false">Show</button>
           <button class="btn" id="reveal-cluster-secret-copy" type="button" aria-label="Copy Cluster Secret">Copy</button>
         </div>
       </div>
-
       <div id="reveal-join-uri-group" class="reveal-field-group" hidden>
         <label class="mono" for="reveal-join-uri">Cluster Join URI (HARMONY_JOIN_URI)</label>
         <div class="token-input-row">
-          <input
-            id="reveal-join-uri"
-            type="password"
-            readonly
-            autocomplete="one-time-code"
-            spellcheck="false"
-            data-1p-ignore
-            data-lpignore="true"
-            data-bwignore
-          />
+          <input id="reveal-join-uri" type="password" readonly autocomplete="one-time-code" spellcheck="false" data-1p-ignore data-lpignore="true" data-bwignore />
           <button class="btn" id="reveal-join-uri-toggle" type="button" aria-label="Show Join URI" aria-pressed="false">Show</button>
           <button class="btn" id="reveal-join-uri-copy" type="button" aria-label="Copy Join URI">Copy</button>
         </div>
       </div>
-
       <div class="reveal-downloads">
         <button class="btn" id="reveal-download-env" type="button">Download .env</button>
         <button class="btn" id="reveal-download-json" type="button">Download .json</button>
@@ -236,7 +332,7 @@
     <div class="modal-card wizard-card" role="dialog" aria-modal="true" aria-labelledby="wizard-title">
       <div class="wizard-header">
         <div class="wizard-title-group">
-          <h2 id="wizard-title">Cluster Setup</h2>
+          <h2 id="wizard-title">Cluster setup</h2>
           <div class="wizard-live-status" id="wizard-status">Warming up</div>
         </div>
         <div class="wizard-header-actions">
@@ -251,7 +347,6 @@
           <button type="button" class="btn wizard-close-btn" id="wizard-close" aria-label="Close">&times;</button>
         </div>
       </div>
-
       <div class="wizard-body">
         <section class="wizard-section-block" aria-label="Workload Goal">
           <div class="workload-grid" role="radiogroup" aria-label="Workload Goal">
@@ -260,7 +355,7 @@
               <span>Code synthesis, refactoring, and tests</span>
             </button>
             <button type="button" class="workload-card" data-workload="security" role="radio" aria-checked="false">
-              <strong>Cyber Security</strong>
+              <strong>Cyber security</strong>
               <span>CVE triage, IOC, and log analysis</span>
             </button>
             <button type="button" class="workload-card" data-workload="general" role="radio" aria-checked="false">
@@ -268,39 +363,32 @@
               <span>RAG Q&amp;A, writing, and summarization</span>
             </button>
             <button type="button" class="workload-card active" data-workload="all-rounder" role="radio" aria-checked="true">
-              <strong>All-Rounder</strong>
+              <strong>All-rounder</strong>
               <span>Balanced coding, RAG, and tool use</span>
             </button>
           </div>
         </section>
-
         <section class="wizard-section-block" id="wizard-hero-section" aria-label="Recommended Cluster Plan">
           <div id="wizard-capacity-banner" class="capacity-hero">Loading hardware and mesh recommendation...</div>
           <div id="wizard-layer-map" class="layer-map-panel"></div>
         </section>
-
         <section id="wizard-simple-view" class="wizard-section">
           <div id="wizard-guided-summary" class="guided-summary"></div>
         </section>
-
         <section id="wizard-detailed-view" class="wizard-section" hidden>
           <div id="wizard-hardware-table" class="wizard-flat-group"></div>
-
           <div class="wizard-control-group">
             <div class="wizard-group-header">
-              <h3>Memory &amp; Layer Placement</h3>
+              <h3>Memory &amp; layer placement</h3>
               <span class="group-hint">Controls model selection, layer slicing, and GPU/RAM spillover.</span>
             </div>
-
             <div class="control-row">
               <div class="control-label-col">
                 <div class="control-title-line">
-                  <label>Resource Preset</label>
-                  <span class="status-badge live">Applies Live</span>
-                  <button type="button" class="info-tip-btn" data-tip-toggle="tip-preset" aria-expanded="false" aria-label="About Resource Preset">i</button>
+                  <label>Resource preset</label>
+                  <span class="status-badge live">Applies live</span>
                 </div>
                 <p class="control-desc">Sets default RAM and VRAM donation ratios for this host.</p>
-                <p class="control-tooltip" id="tip-preset" hidden>What this does: Scales default RAM/VRAM caps. When to change: Use Dedicated on headless GPU servers or Light on shared laptops.</p>
               </div>
               <div class="control-input-col">
                 <div class="preset-switch" role="group" aria-label="Resource Preset">
@@ -310,34 +398,28 @@
                 </div>
               </div>
             </div>
-
             <div class="control-row">
               <div class="control-label-col">
                 <div class="control-title-line">
-                  <label for="wizard-layers-input">Layer Assignment</label>
-                  <span class="status-badge live">Applies Live</span>
+                  <label for="wizard-layers-input">Layer assignment</label>
+                  <span class="status-badge restart">Restart required</span>
                   <span class="status-badge state-active" id="wizard-layers-state">Active</span>
-                  <button type="button" class="info-tip-btn" data-tip-toggle="tip-layers" aria-expanded="false" aria-label="About Layer Assignment">i</button>
                 </div>
                 <p class="control-desc">Half-open [start, end) slice or auto. Saved to profile; restart workers to reload.</p>
-                <p class="control-tooltip" id="tip-layers" hidden>What this does: Assigns [start, end) layers (0-13 covers 0..12). When to change: Pin exact slices on heterogeneous GPUs to prevent gaps.</p>
               </div>
               <div class="control-input-col">
                 <input id="wizard-layers-input" class="wizard-input" type="text" value="auto" spellcheck="false" />
                 <div id="wizard-layers-validation" class="inline-validation"></div>
               </div>
             </div>
-
             <div class="control-row">
               <div class="control-label-col">
                 <div class="control-title-line">
-                  <label for="wizard-spillover-policy">Spillover Policy</label>
-                  <span class="status-badge restart">Restart Required</span>
+                  <label for="wizard-spillover-policy">Spillover policy</label>
+                  <span class="status-badge restart">Restart required</span>
                   <span class="status-badge state-active" id="wizard-spillover-state">Active</span>
-                  <button type="button" class="info-tip-btn" data-tip-toggle="tip-spillover" aria-expanded="false" aria-label="About Spillover Policy">i</button>
                 </div>
                 <p class="control-desc">Controls whether CPU RAM or CPU-only peers can absorb VRAM overflow.</p>
-                <p class="control-tooltip" id="tip-spillover" hidden>What this does: Sets --spillover-policy. gpu-only strictly excludes CPU-only workers even if GPU VRAM is insufficient.</p>
               </div>
               <div class="control-input-col">
                 <select id="wizard-spillover-policy" class="wizard-select">
@@ -348,16 +430,13 @@
                 <div id="wizard-spillover-warning" class="inline-validation warn" hidden></div>
               </div>
             </div>
-
             <div class="control-row">
               <div class="control-label-col">
                 <div class="control-title-line">
-                  <label for="wizard-ram-slider">RAM &amp; VRAM Contribution</label>
-                  <span class="status-badge live">Applies Live</span>
-                  <button type="button" class="info-tip-btn" data-tip-toggle="tip-memory" aria-expanded="false" aria-label="About Memory Contribution">i</button>
+                  <label for="wizard-ram-slider">RAM &amp; VRAM contribution</label>
+                  <span class="status-badge restart">Restart required</span>
                 </div>
                 <p class="control-desc">Memory budgets pledged by this node for layers and KV cache.</p>
-                <p class="control-tooltip" id="tip-memory" hidden>What this does: Sets --contribute-ram-gb and --contribute-vram-gb in node-profile.json.</p>
               </div>
               <div class="control-input-col memory-sliders">
                 <div class="slider-row">
@@ -372,17 +451,14 @@
                 </div>
               </div>
             </div>
-
             <div class="control-row">
               <div class="control-label-col">
                 <div class="control-title-line">
-                  <label for="wizard-offload-mode">Offload Mode</label>
-                  <span class="status-badge restart">Restart Required</span>
+                  <label for="wizard-offload-mode">Offload mode</label>
+                  <span class="status-badge restart">Restart required</span>
                   <span class="status-badge state-active" id="wizard-offload-state">Active</span>
-                  <button type="button" class="info-tip-btn" data-tip-toggle="tip-offload" aria-expanded="false" aria-label="About Offload Mode">i</button>
                 </div>
                 <p class="control-desc">Schedules RAM-resident layers between CPU execution and PCIe GPU prefetch.</p>
-                <p class="control-tooltip" id="tip-offload" hidden>What this does: Sets --offload-mode. Prefetching saturates PCIe H2D bandwidth during large prefills; auto switches per phase.</p>
               </div>
               <div class="control-input-col">
                 <select id="wizard-offload-mode" class="wizard-select">
@@ -392,12 +468,11 @@
                 </select>
               </div>
             </div>
-
             <div class="control-row">
               <div class="control-label-col">
                 <div class="control-title-line">
-                  <label for="wizard-rag-tokens">RAG Max Context Tokens</label>
-                  <span class="status-badge live">Applies Live</span>
+                  <label for="wizard-rag-tokens">RAG max context tokens</label>
+                  <span class="status-badge live">Applies live</span>
                 </div>
                 <p class="control-desc">Maximum retrieved context token budget before RAG generation.</p>
               </div>
@@ -405,26 +480,20 @@
                 <input id="wizard-rag-tokens" class="wizard-input" type="number" min="128" max="32768" value="2048" />
               </div>
             </div>
-
             <div id="wizard-models-table" class="wizard-table-wrap"></div>
           </div>
-
           <div class="wizard-control-group">
             <div class="wizard-group-header">
-              <h3>Wire &amp; Network</h3>
+              <h3>Wire &amp; network</h3>
               <span class="group-hint">Activation compression, peer discovery, and checkpoint pinning.</span>
             </div>
-
             <div class="control-row">
               <div class="control-label-col">
                 <div class="control-title-line">
-                  <label for="wizard-wire-quant">Wire Activation Compression</label>
-                  <span class="status-badge restart">Restart Required</span>
-                  <span class="status-badge state-active">Active</span>
-                  <button type="button" class="info-tip-btn" data-tip-toggle="tip-wire" aria-expanded="false" aria-label="About Wire Compression">i</button>
+                  <label for="wizard-wire-quant">Wire activation compression</label>
+                  <span class="status-badge restart">Restart required</span>
                 </div>
                 <p class="control-desc">Quantizes inter-node hidden states (aswt-int8 halves LAN/Wi-Fi bandwidth vs fp16).</p>
-                <p class="control-tooltip" id="tip-wire" hidden>What this does: Sets --wire-quant. auto keeps loopback on fp16 and switches >= 1ms or non-loopback hops to aswt-int8.</p>
               </div>
               <div class="control-input-col">
                 <select id="wizard-wire-quant" class="wizard-select">
@@ -434,16 +503,13 @@
                 </select>
               </div>
             </div>
-
             <div class="control-row">
               <div class="control-label-col">
                 <div class="control-title-line">
-                  <label for="wizard-no-lan-discovery">Disable LAN Discovery</label>
-                  <span class="status-badge restart">Restart Required</span>
-                  <button type="button" class="info-tip-btn" data-tip-toggle="tip-lan" aria-expanded="false" aria-label="About LAN Discovery">i</button>
+                  <label for="wizard-no-lan-discovery">Disable LAN discovery</label>
+                  <span class="status-badge restart">Restart required</span>
                 </div>
                 <p class="control-desc">Suppresses UDP LAN beacons (--no-lan-discovery) when using explicit --join or --bootstrap-peers.</p>
-                <p class="control-tooltip" id="tip-lan" hidden>What this does: Passes --no-lan-discovery. Recommended on multi-GPU hosts or strict subnets.</p>
               </div>
               <div class="control-input-col">
                 <label class="toggle-switch">
@@ -452,16 +518,13 @@
                 </label>
               </div>
             </div>
-
             <div class="control-row">
               <div class="control-label-col">
                 <div class="control-title-line">
-                  <label for="wizard-hf-revision">Model Revision Pinning</label>
-                  <span class="status-badge restart">Restart Required</span>
-                  <button type="button" class="info-tip-btn" data-tip-toggle="tip-rev" aria-expanded="false" aria-label="About Revision Pinning">i</button>
+                  <label for="wizard-hf-revision">Model revision pinning</label>
+                  <span class="status-badge restart">Restart required</span>
                 </div>
                 <p class="control-desc">40-character Hugging Face commit SHA (--hf-revision) to prevent weight drift.</p>
-                <p class="control-tooltip" id="tip-rev" hidden>What this does: Pins --hf-revision across all nodes. Leaving blank uses main and risks tokenizer/weight mismatch.</p>
               </div>
               <div class="control-input-col">
                 <input id="wizard-hf-revision" class="wizard-input mono" type="text" placeholder="main (unpinned - paste 40-char SHA)" spellcheck="false" />
@@ -469,22 +532,20 @@
               </div>
             </div>
           </div>
-
           <details class="wizard-control-group wizard-moe-details" id="wizard-moe-details">
             <summary class="wizard-group-header moe-summary">
               <div class="control-title-line">
-                <h3>MoE Hybrid Engine (M7)</h3>
-                <span class="status-badge state-armed" id="wizard-moe-state">Armed (no-op for dense model)</span>
+                <h3>MoE hybrid engine (M7)</h3>
+                <span class="status-badge state-armed" id="wizard-moe-state">Armed (dense model)</span>
               </div>
               <span class="group-hint">Mixture-of-Experts tensor partitioning, CPU SIMD repacking, and hot-expert replication.</span>
             </summary>
-
             <div class="moe-controls-body">
               <div class="control-row">
                 <div class="control-label-col">
                   <div class="control-title-line">
-                    <label for="wizard-moe-split-mode">Expert Split Mode</label>
-                    <span class="status-badge restart">Restart Required</span>
+                    <label for="wizard-moe-split-mode">Expert split mode</label>
+                    <span class="status-badge restart">Restart required</span>
                   </div>
                   <p class="control-desc">Pins attention/router trunks in VRAM and spills cold experts to RAM (role-aware).</p>
                 </div>
@@ -496,12 +557,11 @@
                   </select>
                 </div>
               </div>
-
               <div class="control-row">
                 <div class="control-label-col">
                   <div class="control-title-line">
-                    <label for="wizard-moe-cpu-repack">CPU Tensor Repack</label>
-                    <span class="status-badge restart">Restart Required</span>
+                    <label for="wizard-moe-cpu-repack">CPU tensor repack</label>
+                    <span class="status-badge restart">Restart required</span>
                   </div>
                   <p class="control-desc">Repacks RAM-resident quantized experts into cache-line-aligned SIMD tiles.</p>
                 </div>
@@ -513,12 +573,11 @@
                   </select>
                 </div>
               </div>
-
               <div class="control-row">
                 <div class="control-label-col">
                   <div class="control-title-line">
-                    <label for="wizard-moe-expert-replicas">Expert Replicas</label>
-                    <span class="status-badge restart">Restart Required</span>
+                    <label for="wizard-moe-expert-replicas">Expert replicas</label>
+                    <span class="status-badge restart">Restart required</span>
                   </div>
                   <p class="control-desc">Maximum replica slots per hot expert across nodes (1 to 16, default 2).</p>
                 </div>
@@ -533,9 +592,7 @@
             </div>
           </details>
         </section>
-
         <div id="wizard-restart-diff" class="restart-diff-banner" hidden></div>
-
         <section id="wizard-commands-drawer" class="wizard-commands-drawer" hidden aria-label="Launch Commands">
           <div id="wizard-cmd-tabs" class="cmd-tabs"></div>
           <div id="wizard-secret-hint" class="secret-hint" hidden></div>
@@ -545,20 +602,18 @@
           </div>
           <div id="wizard-commands-output" class="wizard-output" hidden></div>
         </section>
-
         <details class="wizard-endpoints-disclosure">
-          <summary>API &amp; MCP Endpoints</summary>
+          <summary>API &amp; MCP endpoints</summary>
           <div id="wizard-endpoints-list" class="endpoint-pills"></div>
         </details>
       </div>
-
       <div class="wizard-footer">
         <div class="wizard-footer-left">
-          <button type="button" class="btn" id="wizard-toggle-commands">View Launch Commands</button>
+          <button type="button" class="btn" id="wizard-toggle-commands">View launch commands</button>
         </div>
         <div class="wizard-footer-right">
-          <button type="button" class="btn" id="wizard-download-launcher">Download Launcher</button>
-          <button type="button" class="btn-primary" id="wizard-apply-setup">Apply Live Settings</button>
+          <button type="button" class="btn" id="wizard-download-launcher">Download launcher</button>
+          <button type="button" class="btn-primary" id="wizard-apply-setup">Apply settings</button>
         </div>
       </div>
     </div>

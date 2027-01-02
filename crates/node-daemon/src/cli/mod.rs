@@ -5,8 +5,46 @@ pub(crate) mod config;
 pub mod launch;
 mod launch_anim;
 pub mod moe_args;
+pub mod print_config;
+pub mod runtime_schema;
 pub mod swarm_config;
+pub mod verify_cmd;
 pub mod wizard;
+pub mod worker_toml;
+
+/// Short Git SHA embedded at compile time (`HARMONY_GIT_SHA`).
+pub const HARMONY_GIT_SHA: &str = env!("HARMONY_GIT_SHA");
+/// Full 40-character Git SHA embedded at compile time (`HARMONY_GIT_SHA_FULL`).
+pub const HARMONY_GIT_SHA_FULL: &str = env!("HARMONY_GIT_SHA_FULL");
+/// Comma-separated compiled compute backends (`HARMONY_BACKENDS`).
+pub const HARMONY_BACKENDS: &str = env!("HARMONY_BACKENDS");
+/// Cargo build profile (`HARMONY_BUILD_PROFILE`).
+pub const HARMONY_BUILD_PROFILE: &str = env!("HARMONY_BUILD_PROFILE");
+/// Rust target triple (`HARMONY_TARGET`).
+pub const HARMONY_TARGET: &str = env!("HARMONY_TARGET");
+/// Formatted version banner printed by `harmony --version`.
+pub const HARMONY_VERSION_BANNER: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("HARMONY_GIT_SHA"),
+    " | backends: ",
+    env!("HARMONY_BACKENDS"),
+    " | ",
+    env!("HARMONY_TARGET"),
+    " ",
+    env!("HARMONY_BUILD_PROFILE"),
+    ")"
+);
+
+/// Return the compiled compute backends as a `Vec<String>`.
+pub fn compiled_backends_list() -> Vec<String> {
+    HARMONY_BACKENDS
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
 
 pub use config::Config;
 pub use moe_args::MoeCliConfig;
@@ -143,6 +181,10 @@ pub enum CliCommand {
         #[arg(long, value_name = "PORT")]
         port: Option<u16>,
     },
+    /// Verify a signed inference receipt offline against output bytes or a JSON response.
+    VerifyReceipt(verify_cmd::VerifyReceiptArgs),
+    /// Verify a signed A2A v1.0 AgentCard JSON file offline.
+    VerifyCard(verify_cmd::VerifyCardArgs),
 }
 
 /// Parsed value for `--layers`: either `"auto"` or a half-open `"START-END"` slice.
@@ -277,7 +319,7 @@ pub(super) fn listen_addr_is_local_or_private(addr: &str) -> bool {
 }
 
 #[derive(Parser, Debug, Clone)]
-#[command(name = "harmony", version)]
+#[command(name = "harmony", version = HARMONY_VERSION_BANNER, long_version = HARMONY_VERSION_BANNER)]
 #[command(about = "Decentralized Peer-to-Peer Generative AI & Federated Knowledge Network")]
 pub struct CliArgs {
     #[command(subcommand)]
@@ -698,10 +740,30 @@ pub struct CliArgs {
     #[arg(long, action = ArgAction::SetTrue, global = true)]
     pub allow_remote_credential_reveal: bool,
 
-    /// Require Bearer authentication + rate limiting on `GET /.well-known/agent.json`
+    /// Require Bearer authentication + rate limiting on `GET /.well-known/agent-card.json` and `/.well-known/agent.json`
     /// (also enforced automatically under `--air-gapped` or `HARMONY_REQUIRE_AUTH_AGENT_CARD=1`).
     #[arg(long, action = ArgAction::SetTrue, global = true)]
     pub require_auth_agent_card: bool,
+
+    /// Optional gRPC endpoint URL advertised as a `GRPC` interface in A2A `AgentCard.supportedInterfaces[]`.
+    #[arg(long, global = true, value_name = "URL")]
+    pub a2a_grpc_url: Option<String>,
+
+    /// Allow absent or `0.3` `A2A-Version` on A2A v1.0 routes (backward-compatibility mode).
+    #[arg(long, action = ArgAction::SetTrue, global = true)]
+    pub a2a_compat_v03: bool,
+
+    /// Enable opt-in outbound A2A push-notification webhooks (hard-blocked under `--air-gapped`).
+    #[arg(long, action = ArgAction::SetTrue, global = true)]
+    pub a2a_webhooks: bool,
+
+    /// Attach cryptographically signed `InferenceReceipt` (`H-03`) to HTTP completion, RAG, and research responses.
+    #[arg(long, action = ArgAction::SetTrue, global = true)]
+    pub inference_receipts: bool,
+
+    /// Attach EU AI Act Article 50 provenance metadata to generated `InferenceReceipt` payloads.
+    #[arg(long, action = ArgAction::SetTrue, global = true)]
+    pub eu_ai_act_provenance: bool,
 
     /// Print the active Dashboard API token from `<data-dir>/node-profile.json` (generating one if absent) and exit.
     #[arg(long, action = ArgAction::SetTrue, global = true)]
@@ -846,8 +908,32 @@ pub struct CliArgs {
     pub p2p_weights: bool,
 
     /// Dynamically split the most-loaded worker's layer slice when a `--layers auto` worker joins a 100%-covered cluster.
-    #[arg(long, default_value_t = true, action = ArgAction::Set, value_name = "BOOL", global = true)]
+    #[arg(long, default_value_t = false, action = ArgAction::Set, value_name = "BOOL", global = true)]
     pub rebalance_on_join: bool,
+
+    /// Path to a `worker.toml` configuration file (also `HARMONY_CONFIG`).
+    #[arg(long = "config", value_name = "PATH", global = true)]
+    pub config: Option<PathBuf>,
+
+    /// Expected compute worker count on the coordinator to finalize planning immediately without waiting for debounce.
+    #[arg(long, value_name = "N", global = true)]
+    pub expected_peers: Option<usize>,
+
+    /// Coordinator join debounce window in milliseconds (default `5000`; also `HARMONY_PLAN_DEBOUNCE_MS`).
+    #[arg(long, value_name = "MS", global = true)]
+    pub plan_debounce_ms: Option<u64>,
+
+    /// Maximum seconds an `auto` worker waits for coordinator layer assignment (default `30`; also `HARMONY_PLAN_WAIT_TIMEOUT_SECS`).
+    #[arg(long, value_name = "SECS", global = true)]
+    pub plan_wait_timeout_secs: Option<u64>,
+
+    /// Opt-in to allow overlapping manual layer ranges instead of failing closed (`Conflict`).
+    #[arg(long, default_value_t = false, action = ArgAction::SetTrue, global = true)]
+    pub allow_layer_overlap: bool,
+
+    /// Global cluster planner optimization objective (`latency`, `throughput`, or `capacity`; also `HARMONY_PLANNER_OBJECTIVE`, default: `latency`).
+    #[arg(long, value_name = "OBJECTIVE", global = true)]
+    pub planner_objective: Option<protocol::AllocationObjective>,
 
     /// Directory for persistent node state (`node-profile.json`) and disk capacity checks.
     #[arg(long, value_name = "PATH", global = true)]
@@ -942,9 +1028,37 @@ pub struct CliArgs {
     #[arg(long, value_parser = moe_args::parse_moe_max_migration_mb, value_name = "MB", global = true)]
     pub moe_max_migration_mb: Option<u64>,
 
+    /// Host-RAM budget in MiB for the CPU MoE expert LRU cache (default: auto-sized from available host RAM; also `HARMONY_MOE_CPU_CACHE_MB`).
+    #[arg(long, value_parser = moe_args::parse_moe_max_migration_mb, value_name = "MB", global = true)]
+    pub moe_cpu_cache_mb: Option<u64>,
+
+    /// MoE VRAM expert caching policy: `adaptive` (default) or `legacy` (also `HARMONY_MOE_VRAM_POLICY`).
+    #[arg(long, value_parser = runtime_schema::parse_moe_vram_policy, value_name = "POLICY", global = true)]
+    pub moe_vram_policy: Option<compute_plane::moe::placement_policy::MoeVramPolicyKind>,
+
+    /// Explicit prefill chunk size in tokens (`>= 1`, default: auto; also `HARMONY_PREFILL_CHUNK_SIZE`).
+    #[arg(long, value_parser = runtime_schema::parse_prefill_chunk_size, value_name = "TOKENS", global = true)]
+    pub prefill_chunk_size: Option<usize>,
+
+    /// Opt-in GPU keepalive pulse mode: `off` (default), `auto`, or `on` (also `HARMONY_GPU_KEEPALIVE`).
+    #[arg(long, value_parser = runtime_schema::parse_gpu_keepalive, value_name = "MODE", global = true)]
+    pub gpu_keepalive: Option<crate::gpu_power::GpuKeepaliveMode>,
+
+    /// Enable or disable bounded startup hardware micro-calibration (`true`/`false`, default: `true`; also `HARMONY_CALIBRATE_STARTUP`).
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", value_parser = runtime_schema::parse_bool_flag, value_name = "BOOL", global = true)]
+    pub calibrate_startup: Option<bool>,
+
+    /// Override OS mmap page-cache reserve in MiB when `no_mmap` is false (default: auto; also `HARMONY_RAM_PAGE_CACHE_RESERVE_MB`).
+    #[arg(long, value_name = "MB", global = true)]
+    pub ram_page_cache_reserve_mb: Option<u64>,
+
     /// Internal guard flag set by the multi-GPU supervisor when spawning per-GPU child workers.
     #[arg(long, hide = true, action = ArgAction::SetTrue, global = true)]
     pub supervisor_child: bool,
+
+    /// Print the redacted effective configuration and exit 0 without binding sockets or downloading models.
+    #[arg(long, action = ArgAction::SetTrue, global = true)]
+    pub print_config: bool,
 }
 
 impl CliArgs {
@@ -992,6 +1106,7 @@ impl CliArgs {
             && !self.rotate_token
             && !self.rotate_all_secrets
             && self.export_credentials.is_none()
+            && !self.print_config
     }
 }
 

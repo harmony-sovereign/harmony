@@ -7,6 +7,7 @@ use crate::moe::{ExpertSplitDecision, DEFAULT_ACTIVATION_DECAY};
 use crate::offload::{InferencePhase, OffloadTelemetry};
 use crate::path_safety::GgufStorageMode;
 use protocol::moe::{CpuRepackMode, MoeLayerGeometry};
+use protocol::LayerRange;
 
 fn tiny_dense_config() -> CandleConfig {
     CandleConfig::from_hf_json(
@@ -22,6 +23,10 @@ fn dense_model_bypasses_moe_extension_with_zero_overhead() {
     let ext = MoeCandleExtension::try_new(
         &cfg,
         &profile,
+        LayerRange {
+            start: 0,
+            end: cfg.n_layers,
+        },
         CpuRepackMode::Auto,
         GgufStorageMode::PureSafeReader,
         1024 * 1024,
@@ -66,6 +71,10 @@ fn moe_model_initializes_extension_and_records_telemetry() {
     let mut ext = MoeCandleExtension::try_new(
         &cfg,
         &profile,
+        LayerRange {
+            start: 0,
+            end: cfg.n_layers,
+        },
         CpuRepackMode::Auto,
         GgufStorageMode::PureSafeReader,
         1024 * 1024,
@@ -114,6 +123,10 @@ fn moe_model_initializes_extension_and_records_telemetry() {
     let prof_ext = MoeCandleExtension::try_new(
         &dense_cfg,
         &profile,
+        LayerRange {
+            start: 0,
+            end: dense_cfg.n_layers,
+        },
         CpuRepackMode::Off,
         GgufStorageMode::PureSafeReader,
         1024 * 1024,
@@ -122,4 +135,66 @@ fn moe_model_initializes_extension_and_records_telemetry() {
     .unwrap()
     .expect("profile-driven MoE extension must initialize");
     assert!(prof_ext.telemetry().moe_is_active);
+}
+
+#[test]
+fn moe_dense_pinned_bytes_uses_assigned_slice_range() {
+    let mut cfg = tiny_dense_config();
+    cfg.num_experts = 8;
+    cfg.num_experts_per_tok = 2;
+    cfg.n_layers = 4;
+    let profile = ModelMemoryProfile {
+        moe_layers: vec![
+            MoeLayerGeometry {
+                layer_idx: 0,
+                num_experts: 8,
+                top_k: 2,
+                hot_trunk_bytes: 100,
+                routed_experts_total_bytes: 1000,
+                single_expert_bytes: 100,
+                ..Default::default()
+            },
+            MoeLayerGeometry {
+                layer_idx: 1,
+                num_experts: 8,
+                top_k: 2,
+                hot_trunk_bytes: 200,
+                routed_experts_total_bytes: 1000,
+                single_expert_bytes: 100,
+                ..Default::default()
+            },
+            MoeLayerGeometry {
+                layer_idx: 2,
+                num_experts: 8,
+                top_k: 2,
+                hot_trunk_bytes: 300,
+                routed_experts_total_bytes: 1000,
+                single_expert_bytes: 100,
+                ..Default::default()
+            },
+            MoeLayerGeometry {
+                layer_idx: 3,
+                num_experts: 8,
+                top_k: 2,
+                hot_trunk_bytes: 400,
+                routed_experts_total_bytes: 1000,
+                single_expert_bytes: 100,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let ext = MoeCandleExtension::try_new(
+        &cfg,
+        &profile,
+        LayerRange { start: 1, end: 3 },
+        CpuRepackMode::Auto,
+        GgufStorageMode::PureSafeReader,
+        1024 * 1024,
+        DEFAULT_ACTIVATION_DECAY,
+    )
+    .unwrap()
+    .expect("MoE extension must initialize");
+    assert_eq!(ext.telemetry().moe_dense_pinned_bytes, 500);
 }

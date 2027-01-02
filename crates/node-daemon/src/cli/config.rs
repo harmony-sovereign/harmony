@@ -116,6 +116,8 @@ pub struct Config {
     pub invite_sig: Option<zeroize::Zeroizing<String>>,
     pub allow_unauthenticated_cluster: bool,
     pub join_uri_parse_error: Option<String>,
+    /// Redacted `--join` URI (with `?token=` masked) for display in `--print-config` / banners.
+    pub join_uri_redacted: Option<String>,
     pub allowed_peers: Vec<String>,
     pub allowed_peers_file: Option<PathBuf>,
     pub dns_seed: Vec<String>,
@@ -167,8 +169,18 @@ pub struct Config {
     pub http_tls_key: Option<PathBuf>,
     /// Explicitly allow `/v1/swarm/credentials/reveal` and `/v1/swarm/token/rotate` over cleartext non-loopback HTTP.
     pub allow_remote_credential_reveal: bool,
-    /// Require Bearer auth + rate limiting on `GET /.well-known/agent.json`.
+    /// Require Bearer auth + rate limiting on `GET /.well-known/agent-card.json` and `/.well-known/agent.json`.
     pub require_auth_agent_card: bool,
+    /// Optional gRPC endpoint URL advertised in A2A `AgentCard.supportedInterfaces[]`.
+    pub a2a_grpc_url: Option<String>,
+    /// Allow absent or `0.3` `A2A-Version` on A2A v1.0 routes.
+    pub a2a_compat_v03: bool,
+    /// Enable opt-in outbound A2A push-notification webhooks (hard-blocked when `air_gapped`).
+    pub a2a_webhooks: bool,
+    /// Opt-in cryptographic `InferenceReceipt` (`H-03`) attachment on HTTP endpoints.
+    pub inference_receipts: bool,
+    /// Opt-in EU AI Act Article 50 provenance metadata inside `InferenceReceipt`.
+    pub eu_ai_act_provenance: bool,
     /// Auto-open the web dashboard in the default browser once `/healthz` is ready.
     pub open_dashboard: bool,
     /// Probe GPUs and localhost runtimes at startup. Always true from the
@@ -196,8 +208,32 @@ pub struct Config {
     pub pcie_h2d_gbps: Option<f64>,
     /// Validated Hybrid MoE engine configuration (`--moe-*` / `HARMONY_MOE_*`).
     pub moe: super::moe_args::MoeCliConfig,
+    /// MoE VRAM expert caching policy (`--moe-vram-policy`).
+    pub moe_vram_policy: compute_plane::moe::placement_policy::MoeVramPolicyKind,
+    /// Explicit prefill chunk size in tokens (`--prefill-chunk-size`; `None` = auto).
+    pub prefill_chunk_size: Option<usize>,
+    /// Opt-in GPU keepalive mode (`--gpu-keepalive`).
+    pub gpu_keepalive: crate::gpu_power::GpuKeepaliveMode,
+    /// Whether bounded startup hardware micro-calibration is enabled (`--calibrate-startup`).
+    pub calibrate_startup: bool,
+    /// Optional OS mmap page-cache reserve override in MiB (`--ram-page-cache-reserve-mb`).
+    pub ram_page_cache_reserve_mb: Option<u64>,
     /// Internal flag preventing recursive supervision in child worker processes (`--supervisor-child`).
     pub supervisor_child: bool,
+    /// Dry-run flag: print redacted effective config and exit 0.
+    pub print_config: bool,
+    /// Optional `worker.toml` path loaded via `--config` / `HARMONY_CONFIG`.
+    pub config_file: Option<PathBuf>,
+    /// Optional coordinator `--expected-peers` count for immediate plan finalization.
+    pub expected_peers: Option<usize>,
+    /// Coordinator join debounce window in milliseconds (default `5000`).
+    pub plan_debounce_ms: u64,
+    /// Maximum seconds an `auto` worker waits for coordinator assignment (default `30`).
+    pub plan_wait_timeout_secs: u64,
+    /// Allow overlapping manual layer ranges instead of failing closed.
+    pub allow_layer_overlap: bool,
+    /// Global cluster planner optimization objective (`latency`, `throughput`, or `capacity`).
+    pub planner_objective: protocol::AllocationObjective,
 }
 
 pub(crate) fn env_optional_bool(name: &str) -> Option<bool> {
@@ -378,6 +414,7 @@ impl Default for Config {
             invite_sig: None,
             allow_unauthenticated_cluster: false,
             join_uri_parse_error: None,
+            join_uri_redacted: None,
             allowed_peers: Vec::new(),
             allowed_peers_file: None,
             dns_seed: Vec::new(),
@@ -392,7 +429,7 @@ impl Default for Config {
             contributor_priority: true,
             max_concurrent_generations: 4,
             p2p_weights: false,
-            rebalance_on_join: true,
+            rebalance_on_join: false,
             data_dir: None,
             identity_file: None,
             trusted_providers: vec!["huggingface".to_string()],
@@ -406,6 +443,11 @@ impl Default for Config {
             http_tls_key: None,
             allow_remote_credential_reveal: false,
             require_auth_agent_card: false,
+            a2a_grpc_url: None,
+            a2a_compat_v03: false,
+            a2a_webhooks: false,
+            inference_receipts: false,
+            eu_ai_act_provenance: false,
             open_dashboard: false,
             probe_environment: true,
             gpu_index: None,
@@ -419,7 +461,19 @@ impl Default for Config {
             offload_max_staging_mb: None,
             pcie_h2d_gbps: None,
             moe: super::moe_args::MoeCliConfig::default(),
+            moe_vram_policy: compute_plane::moe::placement_policy::MoeVramPolicyKind::Adaptive,
+            prefill_chunk_size: None,
+            gpu_keepalive: crate::gpu_power::GpuKeepaliveMode::Off,
+            calibrate_startup: true,
+            ram_page_cache_reserve_mb: None,
             supervisor_child: false,
+            print_config: false,
+            config_file: None,
+            expected_peers: None,
+            plan_debounce_ms: 5000,
+            plan_wait_timeout_secs: 30,
+            allow_layer_overlap: false,
+            planner_objective: protocol::AllocationObjective::Latency,
         }
     }
 }
@@ -471,7 +525,11 @@ impl From<CliArgs> for Config {
                     bench_prompts = prompts;
                     bench_max_tokens = max_tokens;
                 }
-                CliCommand::Scan { .. } | CliCommand::Setup { .. } | CliCommand::Invite { .. } => {}
+                CliCommand::Scan { .. }
+                | CliCommand::Setup { .. }
+                | CliCommand::Invite { .. }
+                | CliCommand::VerifyReceipt(_)
+                | CliCommand::VerifyCard(_) => {}
             }
         }
         if !auto_assign_layers
@@ -685,9 +743,11 @@ impl From<CliArgs> for Config {
         }
         let mut bootstrap_peers = a.bootstrap_peers;
         let mut join_uri_parse_error = None;
+        let mut join_uri_redacted = None;
         let mut invite_exp_sec = None;
         let mut invite_sig = None;
         if let Some(raw_join) = a.join.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            join_uri_redacted = Some(super::print_config::redact_swarm_uri(raw_join));
             match super::swarm_config::parse_swarm_uri(raw_join) {
                 Ok(parsed) => {
                     let target = parsed.to_bootstrap_peer();
@@ -820,13 +880,28 @@ impl From<CliArgs> for Config {
                 }
                 pld
             },
-            contribute_ram_gb: a.contribute_ram_gb,
-            contribute_vram_gb: a.contribute_vram_gb,
+            contribute_ram_gb: a.contribute_ram_gb.or_else(|| {
+                std::env::var("HARMONY_CONTRIBUTE_RAM_GB")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+            }),
+            contribute_vram_gb: a.contribute_vram_gb.or_else(|| {
+                std::env::var("HARMONY_CONTRIBUTE_VRAM_GB")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+            }),
             local_runtime_url: a.local_runtime_url,
             model_path: a.model_path,
             candle_model: a.candle_model,
             candle_draft_model: a.candle_draft_model,
-            hf_model: a.hf_model,
+            hf_model: a.hf_model.or_else(|| {
+                std::env::var("HARMONY_HF_MODEL")
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            }),
             hf_revision: a.hf_revision.or_else(|| {
                 std::env::var("HARMONY_HF_REVISION")
                     .ok()
@@ -940,6 +1015,7 @@ impl From<CliArgs> for Config {
             invite_sig,
             allow_unauthenticated_cluster: a.allow_unauthenticated_cluster,
             join_uri_parse_error,
+            join_uri_redacted,
             allowed_peers: a.allowed_peers,
             allowed_peers_file: a.allowed_peers_file.or_else(|| {
                 std::env::var("HARMONY_ALLOWED_PEERS_FILE")
@@ -1000,6 +1076,22 @@ impl From<CliArgs> for Config {
             allow_remote_credential_reveal: a.allow_remote_credential_reveal,
             require_auth_agent_card: a.require_auth_agent_card
                 || env_flag_is_true("HARMONY_REQUIRE_AUTH_AGENT_CARD"),
+            a2a_grpc_url: a
+                .a2a_grpc_url
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .or_else(|| {
+                    std::env::var("HARMONY_A2A_GRPC_URL")
+                        .ok()
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                }),
+            a2a_compat_v03: a.a2a_compat_v03 || env_flag_is_true("HARMONY_A2A_COMPAT_V03"),
+            a2a_webhooks: a.a2a_webhooks || env_flag_is_true("HARMONY_A2A_WEBHOOKS"),
+            inference_receipts: a.inference_receipts
+                || env_flag_is_true("HARMONY_INFERENCE_RECEIPTS"),
+            eu_ai_act_provenance: a.eu_ai_act_provenance
+                || env_flag_is_true("HARMONY_EU_AI_ACT_PROVENANCE"),
             open_dashboard: a.open,
             probe_environment: true,
             gpu_index: if !a.gpu_index.is_empty() {
@@ -1070,15 +1162,328 @@ impl From<CliArgs> for Config {
                         .and_then(|v| v.trim().parse::<f64>().ok())
                 })
                 .filter(|v| v.is_finite() && *v > 0.0),
-            moe: super::moe_args::resolve_moe_config(
-                a.moe_split_mode,
-                a.moe_cpu_repack,
-                a.moe_expert_replicas,
-                a.moe_activation_decay,
-                a.moe_max_migration_mb,
-            ),
+            moe: {
+                let mut m = super::moe_args::resolve_moe_config(
+                    a.moe_split_mode,
+                    a.moe_cpu_repack,
+                    a.moe_expert_replicas,
+                    a.moe_activation_decay,
+                    a.moe_max_migration_mb,
+                );
+                if a.moe_cpu_cache_mb.is_some() {
+                    m.cpu_cache_mb = a.moe_cpu_cache_mb;
+                }
+                m
+            },
+            moe_vram_policy: a
+                .moe_vram_policy
+                .or_else(|| {
+                    std::env::var("HARMONY_MOE_VRAM_POLICY")
+                        .ok()
+                        .and_then(|s| super::runtime_schema::parse_moe_vram_policy(&s).ok())
+                })
+                .unwrap_or_default(),
+            prefill_chunk_size: a.prefill_chunk_size.or_else(|| {
+                std::env::var("HARMONY_PREFILL_CHUNK_SIZE")
+                    .ok()
+                    .and_then(|s| super::runtime_schema::parse_prefill_chunk_size(&s).ok())
+            }),
+            gpu_keepalive: a
+                .gpu_keepalive
+                .or_else(|| {
+                    std::env::var("HARMONY_GPU_KEEPALIVE")
+                        .ok()
+                        .and_then(|s| super::runtime_schema::parse_gpu_keepalive(&s).ok())
+                })
+                .unwrap_or_default(),
+            calibrate_startup: a
+                .calibrate_startup
+                .or_else(|| env_optional_bool("HARMONY_CALIBRATE_STARTUP"))
+                .unwrap_or(true),
+            ram_page_cache_reserve_mb: a.ram_page_cache_reserve_mb.or_else(|| {
+                std::env::var("HARMONY_RAM_PAGE_CACHE_RESERVE_MB")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+            }),
             supervisor_child: a.supervisor_child,
+            print_config: a.print_config,
+            config_file: a.config.clone().or_else(|| {
+                std::env::var("HARMONY_CONFIG")
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            }),
+            expected_peers: a.expected_peers.or_else(|| {
+                std::env::var("HARMONY_EXPECTED_PEERS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+            }),
+            plan_debounce_ms: a
+                .plan_debounce_ms
+                .or_else(|| {
+                    std::env::var("HARMONY_PLAN_DEBOUNCE_MS")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                })
+                .unwrap_or(5000),
+            plan_wait_timeout_secs: a
+                .plan_wait_timeout_secs
+                .or_else(|| {
+                    std::env::var("HARMONY_PLAN_WAIT_TIMEOUT_SECS")
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                })
+                .unwrap_or(30),
+            allow_layer_overlap: a.allow_layer_overlap
+                || env_flag_is_true("HARMONY_ALLOW_LAYER_OVERLAP"),
+            planner_objective: a
+                .planner_objective
+                .or_else(|| {
+                    std::env::var("HARMONY_PLANNER_OBJECTIVE")
+                        .ok()
+                        .and_then(|v| {
+                            let trimmed = v.trim();
+                            if trimmed.is_empty() {
+                                return None;
+                            }
+                            match trimmed.parse::<protocol::AllocationObjective>() {
+                                Ok(obj) => Some(obj),
+                                Err(err) => {
+                                    warn!(
+                                        error = %err,
+                                        "ignoring invalid HARMONY_PLANNER_OBJECTIVE; falling back to latency"
+                                    );
+                                    None
+                                }
+                            }
+                        })
+                })
+                .unwrap_or_default(),
         }
+    }
+}
+
+fn apply_saved_swarm_config(
+    cfg: &mut Config,
+    args: &CliArgs,
+    saved: &super::swarm_config::SavedSwarmConfig,
+    toml_table: Option<&toml::map::Map<String, toml::Value>>,
+) -> anyhow::Result<()> {
+    use super::swarm_config::{ModelSourceConfig, SwarmRole};
+    let worker_has = |key: &str| toml_table.is_some_and(|table| table.contains_key(key));
+    let env_set = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+    };
+
+    if args.command.is_none() {
+        match saved.role {
+            SwarmRole::GatewayWorker => {
+                cfg.mode = super::NodeMode::Hybrid;
+                if !worker_has("serve_http") && !env_set("HARMONY_SERVE_HTTP") {
+                    cfg.serve_http = true;
+                }
+                if !worker_has("http_listen_addr") && !env_set("HARMONY_HTTP_LISTEN_ADDR") {
+                    cfg.http_listen_addr = saved.http_listen_addr.clone();
+                }
+            }
+            SwarmRole::WorkerOnly => {
+                cfg.mode = super::NodeMode::SwarmNode;
+                if !worker_has("serve_http") && !env_set("HARMONY_SERVE_HTTP") {
+                    cfg.serve_http = false;
+                }
+            }
+            SwarmRole::GatewayOnly => {
+                cfg.mode = super::NodeMode::Client;
+                if !worker_has("serve_http") && !env_set("HARMONY_SERVE_HTTP") {
+                    cfg.serve_http = true;
+                }
+                if !worker_has("http_listen_addr") && !env_set("HARMONY_HTTP_LISTEN_ADDR") {
+                    cfg.http_listen_addr = saved.http_listen_addr.clone();
+                }
+            }
+        }
+    }
+    if args.listen_addr == "0.0.0.0:7777"
+        && !env_set("HARMONY_LISTEN_ADDR")
+        && !worker_has("listen_addr")
+    {
+        cfg.listen_addr = saved.listen_addr.clone();
+        if saved
+            .listen_addr
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|sock| sock.port() == 7778)
+        {
+            cfg.lan_discovery = false;
+        }
+    }
+    if cfg.identity_file.is_none() {
+        cfg.identity_file = Some(saved.identity_file.clone());
+    }
+    if cfg.cluster_secret_file.is_none() && !worker_has("cluster_secret_file") {
+        cfg.cluster_secret_file = Some(saved.cluster_secret_file.clone());
+    }
+    if cfg.bootstrap_peers.is_empty() && !worker_has("join") {
+        cfg.bootstrap_peers = saved.bootstrap_peers.clone();
+    }
+    if cfg.contribute_ram_gb.is_none() && !worker_has("contribute_ram_gb") {
+        cfg.contribute_ram_gb = Some(saved.contribute_ram_gb);
+    }
+    if cfg.contribute_vram_gb.is_none() && !worker_has("contribute_vram_gb") {
+        cfg.contribute_vram_gb = Some(saved.contribute_vram_gb);
+    }
+    if cfg.hf_model.is_none()
+        && cfg.candle_model.is_none()
+        && cfg.model_path.is_none()
+        && cfg.local_runtime_url.is_none()
+    {
+        match &saved.model_source {
+            ModelSourceConfig::Local {
+                candle_model,
+                tokenizer_path,
+            } => {
+                cfg.candle_model = Some(candle_model.clone());
+                cfg.tokenizer_path = Some(tokenizer_path.clone());
+            }
+            ModelSourceConfig::HuggingFace { repo_id } => {
+                cfg.hf_model = Some(repo_id.clone());
+            }
+        }
+    }
+    if saved.role != SwarmRole::GatewayOnly
+        && cfg.layers.is_none()
+        && !cfg.auto_assign_layers
+        && !worker_has("layers")
+    {
+        match super::parse_layer_spec(&saved.layers).map_err(anyhow::Error::msg)? {
+            super::LayerSpec::Auto => {
+                cfg.layers = None;
+                cfg.auto_assign_layers = true;
+            }
+            super::LayerSpec::Range(start, end) => {
+                cfg.layers = Some((start, end));
+                cfg.auto_assign_layers = false;
+            }
+        }
+    }
+    if saved.air_gapped && !cfg.air_gapped && !worker_has("air_gapped") {
+        cfg.air_gapped = true;
+        cfg.lan_discovery = false;
+        cfg.trusted_providers = sanitize_air_gapped_providers(&cfg.trusted_providers);
+        if !cfg.rag_private_explicit {
+            cfg.rag_private = true;
+        }
+    }
+    if cfg.serve_http && cfg.knowledge_dir.is_none() && !cfg.rag_private_explicit {
+        cfg.rag_private = true;
+    }
+    if !cfg.wire_quant_explicit
+        && !cfg.wire_dtype_explicit
+        && cfg.enable_quantization
+        && !worker_has("wire_quant")
+    {
+        if let Some(wq) = saved.wire_quant {
+            cfg.wire_quant_mode = wq;
+            cfg.wire_quant_explicit = true;
+            cfg.wire_dtype = cfg.effective_wire_dtype();
+        }
+    }
+    if args.kv_quant == protocol::KvQuantMode::Auto
+        && !env_set("HARMONY_KV_QUANT")
+        && !worker_has("kv_quant")
+    {
+        if let Some(kq) = saved.kv_quant {
+            cfg.kv_quant = kq;
+        }
+    }
+    if !cfg.spillover_policy_explicit && !worker_has("spillover_policy") {
+        if let Some(sp) = saved.spillover_policy {
+            cfg.spillover_policy = sp;
+            cfg.spillover_policy_explicit = true;
+        }
+    }
+    if args.mtu_upper_bound.is_none() && !env_set("HARMONY_MTU_UPPER_BOUND") {
+        if let Some(mtu) = saved.mtu_upper_bound {
+            if mtu != 0 && !(1200..=65527).contains(&mtu) {
+                anyhow::bail!(
+                    "saved config.toml mtu_upper_bound must be 0 or 1200..=65527, got {mtu}"
+                );
+            }
+            cfg.mtu_upper_bound = mtu;
+        }
+    }
+    Ok(())
+}
+
+impl Config {
+    /// Construct [`Config`] from [`CliArgs`], loading `--config` / `HARMONY_CONFIG`
+    /// (`worker.toml`) when set while preserving `CLI > env > worker.toml > defaults`.
+    pub fn from_cli_with_worker_toml(args: CliArgs) -> anyhow::Result<Self> {
+        Self::resolve_unified(args, None, None)
+    }
+
+    /// Unified configuration resolver enforcing
+    /// `CLI > env > worker.toml > config.toml > node-profile.json > defaults`.
+    pub fn resolve_unified(
+        args: CliArgs,
+        saved_swarm: Option<&super::swarm_config::SavedSwarmConfig>,
+        legacy_profile: Option<&crate::orchestrator::scanner::NodeProfile>,
+    ) -> anyhow::Result<Self> {
+        let mut cfg = Config::from(args.clone());
+        let toml_table = if let Some(path) = cfg.config_file.clone() {
+            Some(super::worker_toml::load_worker_toml_into_config(
+                &mut cfg, &args, &path,
+            )?)
+        } else {
+            None
+        };
+        if let Some(saved) = saved_swarm {
+            apply_saved_swarm_config(&mut cfg, &args, saved, toml_table.as_ref())?;
+        }
+        if let Some(profile) = legacy_profile {
+            crate::onboarding::apply_saved_profile_to_config(&mut cfg, profile);
+        }
+        let overrides = super::runtime_schema::RuntimeTuningOverrides {
+            vram_budget_mb: args.vram_budget_mb,
+            moe_cpu_repack: args.moe_cpu_repack,
+            moe_vram_policy: args.moe_vram_policy,
+            prefill_chunk_size: args.prefill_chunk_size,
+            gpu_keepalive: args.gpu_keepalive,
+            calibrate_startup: args.calibrate_startup,
+            ram_page_cache_reserve_mb: args.ram_page_cache_reserve_mb,
+        };
+        let config_toml_tuning =
+            saved_swarm.map(|saved| super::runtime_schema::RuntimeTuningOverrides {
+                vram_budget_mb: saved.vram_budget_mb,
+                moe_cpu_repack: saved.moe_cpu_repack,
+                moe_vram_policy: None,
+                prefill_chunk_size: None,
+                gpu_keepalive: saved.gpu_keepalive,
+                calibrate_startup: None,
+                ram_page_cache_reserve_mb: None,
+            });
+        let ctx = super::runtime_schema::ValidationContext {
+            vram_headroom_mb: cfg.vram_headroom_mb,
+            contribute_ram_gb: cfg.contribute_ram_gb,
+            no_mmap: cfg.no_mmap,
+        };
+        let (resolved, _) = super::runtime_schema::RuntimeTuningSchema::resolve_with_config_toml(
+            &overrides,
+            &super::runtime_schema::ProcessEnvLookup,
+            toml_table.as_ref(),
+            config_toml_tuning.as_ref(),
+            &ctx,
+        )?;
+        cfg.vram_budget_mb = resolved.vram_budget_mb;
+        cfg.moe.cpu_repack = resolved.moe_cpu_repack;
+        cfg.moe_vram_policy = resolved.moe_vram_policy;
+        cfg.prefill_chunk_size = resolved.prefill_chunk_size;
+        cfg.gpu_keepalive = resolved.gpu_keepalive;
+        cfg.calibrate_startup = resolved.calibrate_startup;
+        cfg.ram_page_cache_reserve_mb = resolved.ram_page_cache_reserve_mb;
+        Ok(cfg)
     }
 }
 

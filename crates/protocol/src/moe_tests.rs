@@ -41,6 +41,8 @@ fn cpu_repack_mode_parse_and_display_roundtrip() {
         "FORCE".parse::<CpuRepackMode>().unwrap(),
         CpuRepackMode::Force
     );
+    assert_eq!("on".parse::<CpuRepackMode>().unwrap(), CpuRepackMode::Force);
+    assert_eq!("ON".parse::<CpuRepackMode>().unwrap(), CpuRepackMode::Force);
     assert_eq!(CpuRepackMode::default(), CpuRepackMode::Auto);
 
     let err = "nope".parse::<CpuRepackMode>().unwrap_err();
@@ -216,4 +218,72 @@ fn moe_layer_geometry_overflow_guards() {
         overflow_active_add.active_bytes_per_token().unwrap_err(),
         MoeConfigError::GeometryOverflow { layer_idx: 5 }
     );
+}
+
+#[test]
+fn moe_telemetry_snapshot_merge_stage_and_bincode_roundtrip() {
+    let mut base = MoeTelemetrySnapshot::default();
+    let inactive = MoeTelemetrySnapshot {
+        moe_is_active: false,
+        kv_attn_ms: 99.0,
+        ..Default::default()
+    };
+    base.merge_stage(&inactive);
+    assert!(!base.moe_is_active);
+    assert_eq!(base.kv_attn_ms, 0.0);
+
+    let stage1 = MoeTelemetrySnapshot {
+        moe_is_active: true,
+        moe_dense_pinned_bytes: 1000,
+        moe_cpu_branch_experts: 2,
+        moe_gpu_branch_experts: 6,
+        moe_remote_expert_hops: 1,
+        moe_replicated_hits: 3,
+        moe_branch_imbalance_ms: 2.5,
+        moe_migration_bytes: 512,
+        moe_thrash_fallbacks: 1,
+        kv_attn_ms: 3.0,
+        moe_router_gate_ms: 0.4,
+        moe_cpu_compute_exclusive_ms: 1.5,
+        moe_gpu_compute_exclusive_ms: 2.0,
+        gguf_load_ms: 4.0,
+        h2d_ms: 0.5,
+        d2h_ms: 0.1,
+        head_lm_ms: 0.0,
+        kv_commit_ms: 0.2,
+        wire_out_ms: 0.3,
+        unaccounted_ms: 0.1,
+        gpu_cache_hits: 5,
+        gpu_cache_misses: 3,
+        gpu_cache_evictions: 1,
+        gpu_cache_bytes: 2048,
+        oom_recoveries: 0,
+    };
+    let stage2 = MoeTelemetrySnapshot {
+        moe_is_active: true,
+        moe_dense_pinned_bytes: 2000,
+        moe_branch_imbalance_ms: 1.0,
+        kv_attn_ms: 4.0,
+        head_lm_ms: 1.9,
+        gpu_cache_hits: 8,
+        gpu_cache_bytes: 4096,
+        oom_recoveries: 1,
+        ..Default::default()
+    };
+
+    base.merge_stage(&stage1);
+    base.merge_stage(&stage2);
+    assert!(base.moe_is_active);
+    assert_eq!(base.moe_dense_pinned_bytes, 3000);
+    assert_eq!(base.moe_branch_imbalance_ms, 2.5);
+    assert!((base.kv_attn_ms - 7.0).abs() < 1e-9);
+    assert!((base.head_lm_ms - 1.9).abs() < 1e-9);
+    assert_eq!(base.gpu_cache_hits, 13);
+    assert_eq!(base.gpu_cache_bytes, 6144);
+    assert_eq!(base.oom_recoveries, 1);
+
+    let encoded = bincode::serialize(&base).expect("bincode serialize");
+    let decoded: MoeTelemetrySnapshot =
+        bincode::deserialize(&encoded).expect("bincode deserialize");
+    assert_eq!(decoded, base);
 }

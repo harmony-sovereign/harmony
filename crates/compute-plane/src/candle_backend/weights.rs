@@ -35,6 +35,8 @@ pub(super) enum Part {
     Q,
     K,
     V,
+    QNorm,
+    KNorm,
     QBias,
     KBias,
     VBias,
@@ -43,6 +45,27 @@ pub(super) enum Part {
     Gate,
     Up,
     Down,
+    MoeGate,
+    MoeGateBias,
+    ExpertGate(usize),
+    ExpertUp(usize),
+    ExpertDown(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpertProj {
+    Gate,
+    Up,
+    Down,
+}
+
+/// Raw quantized bytes + shape for a single routed MoE expert matrix `[rows, cols]`.
+#[derive(Debug, Clone)]
+pub struct RawQuantizedExpert {
+    pub ggml_dtype: candle_core::quantized::GgmlDType,
+    pub rows: usize,
+    pub cols: usize,
+    pub bytes: Vec<u8>,
 }
 
 impl Layout {
@@ -67,6 +90,20 @@ impl Layout {
         }
     }
 
+    pub(super) fn layer_stacked_expert(self, i: usize, proj: ExpertProj) -> Option<String> {
+        match self {
+            Layout::Hf => None,
+            Layout::Gguf => {
+                let tail = match proj {
+                    ExpertProj::Gate => "ffn_gate_exps.weight",
+                    ExpertProj::Up => "ffn_up_exps.weight",
+                    ExpertProj::Down => "ffn_down_exps.weight",
+                };
+                Some(format!("blk.{i}.{tail}"))
+            }
+        }
+    }
+
     pub(super) fn layer(self, i: usize, part: Part) -> String {
         match self {
             Layout::Hf => {
@@ -75,6 +112,8 @@ impl Layout {
                     Part::Q => "self_attn.q_proj.weight",
                     Part::K => "self_attn.k_proj.weight",
                     Part::V => "self_attn.v_proj.weight",
+                    Part::QNorm => "self_attn.q_norm.weight",
+                    Part::KNorm => "self_attn.k_norm.weight",
                     Part::QBias => "self_attn.q_proj.bias",
                     Part::KBias => "self_attn.k_proj.bias",
                     Part::VBias => "self_attn.v_proj.bias",
@@ -83,6 +122,17 @@ impl Layout {
                     Part::Gate => "mlp.gate_proj.weight",
                     Part::Up => "mlp.up_proj.weight",
                     Part::Down => "mlp.down_proj.weight",
+                    Part::MoeGate => "mlp.gate.weight",
+                    Part::MoeGateBias => "mlp.gate.bias",
+                    Part::ExpertGate(e) => {
+                        return format!("model.layers.{i}.mlp.experts.{e}.gate_proj.weight");
+                    }
+                    Part::ExpertUp(e) => {
+                        return format!("model.layers.{i}.mlp.experts.{e}.up_proj.weight");
+                    }
+                    Part::ExpertDown(e) => {
+                        return format!("model.layers.{i}.mlp.experts.{e}.down_proj.weight");
+                    }
                 };
                 format!("model.layers.{i}.{tail}")
             }
@@ -92,6 +142,8 @@ impl Layout {
                     Part::Q => "attn_q.weight",
                     Part::K => "attn_k.weight",
                     Part::V => "attn_v.weight",
+                    Part::QNorm => "attn_q_norm.weight",
+                    Part::KNorm => "attn_k_norm.weight",
                     Part::QBias => "attn_q.bias",
                     Part::KBias => "attn_k.bias",
                     Part::VBias => "attn_v.bias",
@@ -100,6 +152,11 @@ impl Layout {
                     Part::Gate => "ffn_gate.weight",
                     Part::Up => "ffn_up.weight",
                     Part::Down => "ffn_down.weight",
+                    Part::MoeGate => "ffn_gate_inp.weight",
+                    Part::MoeGateBias => "ffn_gate_inp.bias",
+                    Part::ExpertGate(e) => return format!("blk.{i}.ffn_gate.{e}.weight"),
+                    Part::ExpertUp(e) => return format!("blk.{i}.ffn_up.{e}.weight"),
+                    Part::ExpertDown(e) => return format!("blk.{i}.ffn_down.{e}.weight"),
                 };
                 format!("blk.{i}.{tail}")
             }
@@ -134,6 +191,38 @@ pub trait WeightSource: Send + Sync {
             },
         )
     }
+
+    /// Underlying GGUF storage mode (`AuditedMmap` vs `PureSafeReader`) when applicable.
+    fn gguf_storage_mode(&self) -> Option<crate::path_safety::GgufStorageMode> {
+        None
+    }
+
+    /// Load a single routed expert matrix as quantized `QMatMul` (slicing 3D stacked GGUF tensors
+    /// or loading 2D split tensors without dequantizing the whole expert bank).
+    fn load_expert_qmatmul(
+        &self,
+        _stacked_name: &str,
+        split_name: &str,
+        _expert_idx: usize,
+        _num_experts: usize,
+        device: &Device,
+    ) -> CResult<Option<QMatMul>> {
+        if self.contains(split_name) {
+            return self.load_qmatmul(split_name, device);
+        }
+        Ok(None)
+    }
+
+    /// Load raw quantized bytes for a single routed expert matrix `[rows, cols]`.
+    fn load_expert_raw(
+        &self,
+        _stacked_name: &str,
+        _split_name: &str,
+        _expert_idx: usize,
+        _num_experts: usize,
+    ) -> CResult<Option<RawQuantizedExpert>> {
+        Ok(None)
+    }
 }
 fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -164,6 +253,8 @@ impl TinyWeights {
         let fan = |n: usize, gain: f32| gain / (n as f32).sqrt();
         let tail = name.rsplit('.').nth(1).unwrap_or("");
         let is_bias = name.ends_with(".bias");
+        let is_expert = name.contains(".mlp.experts.");
+        let expert_inter = c.moe_intermediate_size.unwrap_or(i);
         Some(match (tail, is_bias) {
             ("embed_tokens", _) => (vec![c.vocab_size, h], 1.0),
             ("lm_head", _) => (vec![c.vocab_size, h], fan(h, 3.0)),
@@ -174,14 +265,26 @@ impl TinyWeights {
             ("k_proj", true) => (vec![kv], 0.1),
             ("v_proj", true) => (vec![kv], 0.1),
             ("o_proj", _) => (vec![h, q], fan(q, 0.5)),
-            ("gate_proj", _) | ("up_proj", _) => (vec![i, h], fan(h, 1.0)),
-            ("down_proj", _) => (vec![h, i], fan(i, 0.5)),
+            ("gate", false) if c.is_moe() && name.contains(".mlp.gate.") => {
+                (vec![c.num_experts as usize, h], fan(h, 0.5))
+            }
+            ("gate_proj", _) | ("up_proj", _) => {
+                let rows = if is_expert { expert_inter } else { i };
+                (vec![rows, h], fan(h, 1.0))
+            }
+            ("down_proj", _) => {
+                let cols = if is_expert { expert_inter } else { i };
+                (vec![h, cols], fan(cols, 0.5))
+            }
             _ => return None,
         })
     }
 
     fn is_norm(name: &str) -> bool {
-        name.ends_with("layernorm.weight") || name == "model.norm.weight"
+        name.ends_with("layernorm.weight")
+            || name == "model.norm.weight"
+            || name.ends_with("q_norm.weight")
+            || name.ends_with("k_norm.weight")
     }
 
     fn values(&self, name: &str, len: usize, std: f32, mean: f32) -> Vec<f32> {
@@ -201,6 +304,9 @@ impl WeightSource for TinyWeights {
     }
 
     fn contains(&self, name: &str) -> bool {
+        if name.ends_with("q_norm.weight") || name.ends_with("k_norm.weight") {
+            return self.cfg.is_moe();
+        }
         Self::is_norm(name)
             || self.describe(name).is_some_and(|_| {
                 // Only Qwen2-style models have projection biases.
@@ -213,10 +319,14 @@ impl WeightSource for TinyWeights {
             return Err(CandleError::Weights(format!("no tensor named {name}")));
         }
         if Self::is_norm(name) {
-            let h = self.cfg.hidden_size;
+            let dim = if name.ends_with("q_norm.weight") || name.ends_with("k_norm.weight") {
+                self.cfg.head_dim
+            } else {
+                self.cfg.hidden_size
+            };
             return Ok(Tensor::from_vec(
-                self.values(name, h, 0.05, 1.0),
-                h,
+                self.values(name, dim, 0.05, 1.0),
+                dim,
                 device,
             )?);
         }
@@ -701,5 +811,32 @@ impl WeightSource for GgufWeights {
 
     fn memory_profile(&self, cfg: &CandleConfig) -> crate::loader::ModelMemoryProfile {
         self.0.memory_profile(cfg)
+    }
+
+    fn gguf_storage_mode(&self) -> Option<crate::path_safety::GgufStorageMode> {
+        self.0.gguf_storage_mode()
+    }
+
+    fn load_expert_qmatmul(
+        &self,
+        stacked_name: &str,
+        split_name: &str,
+        expert_idx: usize,
+        num_experts: usize,
+        device: &Device,
+    ) -> CResult<Option<QMatMul>> {
+        self.0
+            .load_expert_qmatmul(stacked_name, split_name, expert_idx, num_experts, device)
+    }
+
+    fn load_expert_raw(
+        &self,
+        stacked_name: &str,
+        split_name: &str,
+        expert_idx: usize,
+        num_experts: usize,
+    ) -> CResult<Option<RawQuantizedExpert>> {
+        self.0
+            .load_expert_raw(stacked_name, split_name, expert_idx, num_experts)
     }
 }

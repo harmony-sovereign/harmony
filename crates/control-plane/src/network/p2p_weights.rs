@@ -167,6 +167,27 @@ impl LocalShardCatalog {
         lock(&self.shards).contains_key(&(model_id.to_string(), shard_name.to_string()))
     }
 
+    /// Export this node's locally hosted shards for `model_id` as coordinator-published
+    /// content pins (sorted by `shard_name` for deterministic plan/response hashing).
+    ///
+    /// The catalog is indexed for both Hugging Face cache paths (`.harmony-sha256.lock`
+    /// anchored) and local `--candle-model` directories, so the coordinator can pin
+    /// every shard it can actually serve over P2P.
+    pub fn shard_roots(&self, model_id: &str) -> Vec<protocol::ShardRootPin> {
+        let guard = lock(&self.shards);
+        let mut pins: Vec<protocol::ShardRootPin> = guard
+            .iter()
+            .filter(|((id, _), _)| id == model_id)
+            .map(|((_, shard_name), entry)| protocol::ShardRootPin {
+                shard_name: shard_name.clone(),
+                total_bytes: entry.total_bytes,
+                root_blake3: entry.root_blake3,
+            })
+            .collect();
+        pins.sort_by(|a, b| a.shard_name.cmp(&b.shard_name));
+        pins
+    }
+
     /// Build a [`ShardManifestResponse`] for an incoming [`ShardManifestRequest`].
     pub fn handle_manifest_request(&self, req: &ShardManifestRequest) -> ShardManifestResponse {
         if !is_valid_shard_name(&req.shard_name) {
@@ -341,17 +362,37 @@ impl ControlPlaneNetwork {
     /// Stream `(model_id, shard_name)` from connected mesh peers over QUIC, verifying
     /// per-chunk BLAKE3 digests and full-file `root_blake3` before atomic rename to `dest_path`.
     /// Returns `Ok(true)` if fetched and verified, or `Ok(false)` on miss.
+    ///
+    /// `expected_roots` is the coordinator-published pin set
+    /// (`ClusterModelSpec::expected_shard_roots`). When it is **non-empty** the transfer is
+    /// fail-closed: a `shard_name` that is missing from the set is rejected outright, and
+    /// only donor manifests whose `root_blake3` *and* `total_bytes` match the pin are
+    /// considered — the joiner never falls back to an unpinned transfer. An empty set keeps
+    /// the unpinned behaviour used by local/dev swarms.
     pub async fn fetch_shard_p2p(
         &self,
         model_id: &str,
         shard_name: &str,
         dest_path: &Path,
+        expected_roots: &[protocol::ShardRootPin],
     ) -> DiscoveryResult<bool> {
         if !is_valid_shard_name(shard_name) {
             return Err(DiscoveryError::Rejected(format!(
                 "invalid shard name '{shard_name}'"
             )));
         }
+        let pin = match expected_roots.iter().find(|p| p.shard_name == shard_name) {
+            Some(pin) => Some(pin),
+            None if expected_roots.is_empty() => None,
+            None => {
+                warn!(
+                    shard = %shard_name,
+                    pinned_shards = expected_roots.len(),
+                    "refusing P2P shard that is absent from the coordinator's non-empty pin set"
+                );
+                return Ok(false);
+            }
+        };
 
         let mut candidates = Vec::new();
         let mut seen = HashSet::new();
@@ -402,6 +443,25 @@ impl ControlPlaneNetwork {
 
         let mut groups: Vec<(ShardManifestResponse, Vec<String>)> =
             manifests_by_root.into_values().collect();
+        if let Some(pin) = pin {
+            // Fail-closed: only a manifest that agrees with the coordinator's root and
+            // length may serve this transfer, regardless of how many peers advertise it.
+            let before = groups.len();
+            groups.retain(|(manifest, _)| {
+                manifest.root_blake3 == pin.root_blake3 && manifest.total_bytes == pin.total_bytes
+            });
+            if groups.len() < before {
+                warn!(
+                    shard = %shard_name,
+                    rejected_groups = before - groups.len(),
+                    accepted_groups = groups.len(),
+                    "rejecting P2P donor manifests whose root/length disagrees with the coordinator pin"
+                );
+            }
+            if groups.is_empty() {
+                return Ok(false);
+            }
+        }
         groups.sort_by_key(|a| std::cmp::Reverse(a.1.len()));
 
         self.download_verified_shard_from_groups(model_id, shard_name, dest_path, groups)

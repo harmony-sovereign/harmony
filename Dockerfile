@@ -4,7 +4,9 @@
 FROM rust:1.100-bookworm AS builder
 
 ARG FEATURES=""
+ARG HARMONY_GIT_SHA=unknown
 ARG TARGETARCH
+ENV HARMONY_GIT_SHA=${HARMONY_GIT_SHA}
 WORKDIR /src
 
 # Pre-copy manifests to maximize Docker layer caching for dependency builds.
@@ -17,16 +19,15 @@ COPY crates/latency-engine/Cargo.toml crates/latency-engine/Cargo.toml
 COPY crates/node-daemon/Cargo.toml crates/node-daemon/Cargo.toml
 COPY crates/harmony-node/Cargo.toml crates/harmony-node/Cargo.toml
 COPY vendor ./vendor
-COPY vendor-crates ./vendor-crates
 
-# Copy full source and build release binary 100% offline from vendored sources.
+# Copy full source and build release binary with locked dependencies.
 COPY . .
 RUN --mount=type=cache,id=cargo-target-${TARGETARCH},target=/src/target \
     set -eux; \
     if [ -n "$FEATURES" ]; then \
-      cargo --config .cargo/config.offline.toml build --release --locked --offline --bin harmony --features "$FEATURES"; \
+      cargo build --release --locked --bin harmony --features "$FEATURES"; \
     else \
-      cargo --config .cargo/config.offline.toml build --release --locked --offline --bin harmony; \
+      cargo build --release --locked --bin harmony; \
     fi; \
     cp /src/target/release/harmony /usr/local/bin/harmony
 

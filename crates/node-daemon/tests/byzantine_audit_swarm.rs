@@ -88,6 +88,11 @@ fn node_config(mode: NodeMode, layers: Option<(u16, u16)>) -> Config {
         layer_mem_mb: 16,
         total_layers: Some(32),
         generate_tokens: 0,
+        // Three intentional replicas of stage `8..16` are required so that the
+        // client can audit a primary against two shadows. Overlapping manual
+        // `--layers` is an explicit opt-in (`--allow-layer-overlap`); without it
+        // the coordinator fails closed on the collision by design.
+        allow_layer_overlap: true,
         ..Config::default()
     }
 }

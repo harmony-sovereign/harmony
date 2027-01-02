@@ -129,6 +129,41 @@ impl RequestHandler for ControlHandler {
                     observed_ip,
                 ))
             }
+            Message::GetClusterAssignmentRequest(mut req) => {
+                if let Some(net) = self.network() {
+                    if !net.registry.is_allowed_peer(from) {
+                        let reason = if net.is_peer_revoked(from) {
+                            RejectionReason::PeerRevoked
+                        } else {
+                            RejectionReason::PeerNotInAllowlist
+                        };
+                        net.revoke_peer_admission(from);
+                        Self::disconnect_soon(&net, from);
+                        net.rejection_limiter.emit_rejection_warn(
+                            Some(from),
+                            net.transport.remote_addr(from),
+                            RejectionStage::RpcAllowlist,
+                            reason,
+                        );
+                        return Message::error(
+                            RpcErrorCode::Rejected,
+                            "peer is not in the allowlist",
+                        );
+                    }
+                }
+                if let Some(err) = self.reject_if_unadmitted(from) {
+                    return err;
+                }
+                req.peer_id = from.clone();
+                let host_ip = self
+                    .network()
+                    .and_then(|n| n.transport.remote_addr(from))
+                    .map(|addr| addr.ip().to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                Message::ClusterAssignmentResponse(
+                    self.registry.handle_cluster_assignment(req, host_ip),
+                )
+            }
             Message::PeerRegister(mut reg) => {
                 if reg.kv_prefix_bloom.len() > 64 {
                     return Message::error(
@@ -187,10 +222,38 @@ impl RequestHandler for ControlHandler {
                     );
                 }
                 let observed = net.as_ref().and_then(|n| n.transport.remote_addr(from));
+                // The wire-quant policy binds activation transfer between
+                // *layer-hosting* stages. A gateway/client advertises an empty layer
+                // range and negotiates its hop dtype per request (with automatic
+                // fp16 fallback), so enforcing the cluster policy on it would reject
+                // valid front-ends that deliberately differ from the stage hops.
+                let joiner_hosts_layers = reg.capability.execution_mode
+                    == protocol::ExecutionMode::WholeModelToken
+                    || reg.capability.layer_range.start < reg.capability.layer_range.end;
+                let cluster_wire_quant = net.as_ref().and_then(|n| n.cfg.wire_quant);
+                if joiner_hosts_layers {
+                    if let (Some(expected), Some(actual)) = (cluster_wire_quant, reg.wire_quant) {
+                        if expected != actual {
+                            return Message::error(
+                                RpcErrorCode::Rejected,
+                                format!(
+                                    "wire_quant policy mismatch: cluster uses '{}', but joining peer requested '{}'. Restart with `--wire-quant {}`.",
+                                    expected.canonical_wire_label(),
+                                    actual.canonical_wire_label(),
+                                    expected.canonical_wire_label(),
+                                ),
+                            );
+                        }
+                    }
+                }
                 reg.capability.listen_addr =
                     normalize_listen_addr(&reg.capability.listen_addr, observed);
                 match self.registry.register(from, reg) {
                     Ok(()) => {
+                        if let Some(addr) = observed {
+                            self.registry
+                                .sync_coordinator_host_ip(from, addr.ip().to_string());
+                        }
                         let ack_reason = if let Some(net) = &net {
                             net.mark_peer_admitted(from);
                             let reason = net.admission_ack_reason(
@@ -213,6 +276,7 @@ impl RequestHandler for ControlHandler {
                             reason: ack_reason,
                             self_record: net.as_ref().and_then(|n| n.local_record()),
                             peers: self.directory_for(from),
+                            wire_quant: cluster_wire_quant,
                         })
                     }
                     Err(reason) => Message::error(RpcErrorCode::Rejected, reason),

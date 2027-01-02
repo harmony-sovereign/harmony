@@ -6,8 +6,8 @@ use super::config::CandleConfig;
 use super::model::{Layer, Slice};
 use super::weights::WeightSource;
 use super::{
-    engine_err, invalid_activation, select_device, CResult, CandleDevicePreference, MAX_LOGIT_ROWS,
-    MAX_SESSIONS,
+    engine_err, invalid_activation, lock, select_device, CResult, CandleDevicePreference,
+    MAX_LOGIT_ROWS, MAX_SESSIONS,
 };
 use crate::cache::PrefixKvCache;
 use crate::early_exit::{EarlyExitGate, SoftmaxMarginEarlyExitGate};
@@ -32,6 +32,7 @@ use protocol::{
 };
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Instant;
 
 /// Reserved session for the drafter's scratch cache.
@@ -156,8 +157,49 @@ pub(super) struct Inner {
     pub(super) offload_max_staging_bytes: Option<usize>,
     pub(super) offload_cost_profile: OffloadCostProfile,
     pub(super) offload_scheduler: PhaseAwareOffloadScheduler,
+    pub(super) moe_split_mode: protocol::moe::MoeSplitMode,
+    pub(super) moe_cpu_repack: protocol::moe::CpuRepackMode,
+    pub(super) moe_expert_replicas: u16,
+    pub(super) moe_activation_decay: f64,
+    pub(super) moe_max_migration_bytes: u64,
+    pub(super) moe_cpu_cache_bytes: Option<u64>,
+    pub(super) moe_ext: Option<super::moe_ext::MoeCandleExtension>,
+    pub(super) moe_plan: Option<crate::moe::RoleAwareMoePlan>,
+    pub(super) moe_splitter: Option<crate::moe::RooflineExpertSplitter>,
+    pub(super) moe_geometries: Vec<protocol::moe::MoeLayerGeometry>,
+    pub(super) moe_vram_policy_kind: crate::moe::placement_policy::MoeVramPolicyKind,
+    pub(super) moe_vram_reserve_bytes: u64,
+    pub(super) moe_prewarm_bytes: u64,
+    pub(super) gpu_expert_pool: Option<
+        Arc<
+            Mutex<
+                crate::moe::vram_cache::BoundedGpuExpertPool<
+                    Arc<super::model::CachedExpertWeights>,
+                >,
+            >,
+        >,
+    >,
+    pub(super) moe_placement_policy:
+        Option<Box<dyn crate::moe::placement_policy::ExpertPlacementPolicy>>,
+    pub(super) last_phase_metrics: Option<crate::telemetry::DecodePhaseMetrics>,
 }
 impl Inner {
+    pub(super) fn gpu_expert_pool_stats(
+        &self,
+    ) -> Option<crate::moe::vram_cache::GpuExpertCacheStats> {
+        use crate::moe::vram_cache::ExpertCacheStore;
+        self.gpu_expert_pool.as_ref().map(|p| lock(p).stats())
+    }
+    #[cfg(test)]
+    pub(super) fn expert_cache_stats(&self) -> (u64, u64, u64) {
+        self.slice.as_ref().map_or((0, 0, 0), |s| {
+            s.layers.iter().fold((0u64, 0u64, 0u64), |acc, l| {
+                let (h, m, e) = l.expert_cache_stats();
+                (acc.0 + h, acc.1 + m, acc.2 + e)
+            })
+        })
+    }
+
     pub(super) fn new(
         cfg: CandleConfig,
         source: Arc<dyn WeightSource>,
@@ -212,6 +254,22 @@ impl Inner {
                 OffloadCostProfile::default(),
                 OffloadMode::Auto,
             ),
+            moe_split_mode: protocol::moe::MoeSplitMode::Auto,
+            moe_cpu_repack: protocol::moe::CpuRepackMode::Auto,
+            moe_expert_replicas: 2,
+            moe_activation_decay: crate::moe::DEFAULT_ACTIVATION_DECAY,
+            moe_max_migration_bytes: 512 * 1024 * 1024,
+            moe_cpu_cache_bytes: None,
+            moe_ext: None,
+            moe_plan: None,
+            moe_splitter: None,
+            moe_geometries: Vec::new(),
+            moe_vram_policy_kind: crate::moe::placement_policy::MoeVramPolicyKind::Adaptive,
+            moe_vram_reserve_bytes: 0,
+            moe_prewarm_bytes: 0,
+            gpu_expert_pool: None,
+            moe_placement_policy: None,
+            last_phase_metrics: None,
         }
     }
 
@@ -447,8 +505,46 @@ impl Inner {
                 }
             });
 
+        let has_moe_layer =
+            self.cfg.is_moe() && (start..end).any(|idx| self.cfg.is_moe_layer(idx as usize));
+
+        let precomputed_moe_plan = if has_moe_layer {
+            derived_usable_vram.and_then(|usable_vram| {
+                let effective_ram_cap = if self.max_ram_offload_bytes > 0 {
+                    self.max_ram_offload_bytes
+                } else {
+                    profile
+                        .cold_routed_experts_slice_bytes(start, end)
+                        .saturating_add(u64::from(self.cfg.n_layers).saturating_mul(1024 * 1024))
+                        .max(1)
+                };
+                crate::moe::compute_role_aware_moe_plan(
+                    &profile,
+                    range,
+                    self.moe_split_mode,
+                    usable_vram,
+                    effective_ram_cap,
+                    kv_window,
+                    self.safety_margin_bytes,
+                    self.offload_ring_slots,
+                    self.moe_expert_replicas,
+                )
+                .ok()
+            })
+        } else {
+            None
+        };
+
         let (gpu_cutoff, offload_plan, offload_pool, ram_staged_indices, device_req_mb) =
-            if let Some(usable_vram) = derived_usable_vram
+            if let Some(ref moe_p) = precomputed_moe_plan {
+                let gpu_req_bytes = moe_p
+                    .pinned_hot_trunk_vram_bytes
+                    .saturating_add(moe_p.resident_experts_vram_bytes);
+                let req_mb = u32::try_from(gpu_req_bytes.div_ceil(1024 * 1024)).unwrap_or(u32::MAX);
+                self.max_kv_ram_spill_bytes =
+                    moe_p.kv_ram_spill_bytes.min(self.max_ram_offload_bytes);
+                (end, None, None, Vec::new(), req_mb)
+            } else if let Some(usable_vram) = derived_usable_vram
                 .filter(|_| self.max_ram_offload_bytes > 0 || self.usable_vram_bytes.is_some())
             {
                 let plan = compute_layer_offload_plan_with_ring_slots(
@@ -493,15 +589,103 @@ impl Inner {
                 (end, None, None, Vec::new(), estimated_slice_mb)
             };
 
+        let cpu_expert_cache_cap = if has_moe_layer {
+            let env_budget_bytes = std::env::var("HARMONY_MOE_CPU_CACHE_MB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&mb| mb > 0)
+                .map(|mb| mb.saturating_mul(1024 * 1024));
+            let total_budget_bytes = env_budget_bytes
+                .or(self.moe_cpu_cache_bytes)
+                .unwrap_or(self.max_ram_offload_bytes);
+            if total_budget_bytes > 0 {
+                let owned_moe_layers = (range.start..range.end)
+                    .filter(|&l| self.cfg.is_moe_layer(l as usize))
+                    .count()
+                    .max(1) as u64;
+                let per_layer_budget = total_budget_bytes / owned_moe_layers;
+                let avg_single_expert_bytes = profile
+                    .moe_layers
+                    .iter()
+                    .filter(|g| g.layer_idx >= range.start && g.layer_idx < range.end)
+                    .map(|g| g.single_expert_bytes)
+                    .filter(|&b| b > 0)
+                    .max()
+                    .unwrap_or(1);
+                let max_experts =
+                    usize::from(self.cfg.num_experts).max(super::model::DEFAULT_EXPERT_CACHE_CAP);
+                usize::try_from(per_layer_budget / avg_single_expert_bytes)
+                    .unwrap_or(max_experts)
+                    .clamp(super::model::DEFAULT_EXPERT_CACHE_CAP, max_experts)
+            } else {
+                super::model::DEFAULT_EXPERT_CACHE_CAP
+            }
+        } else {
+            super::model::DEFAULT_EXPERT_CACHE_CAP
+        };
+
         self.device = select_device(self.device_preference, device_req_mb);
+        let gpu_expert_pool_budget = if has_moe_layer {
+            let usable = derived_usable_vram.unwrap_or(if self.device.is_cuda() {
+                4 * 1024 * 1024 * 1024
+            } else {
+                0
+            });
+            let pinned_trunk_bytes = precomputed_moe_plan
+                .as_ref()
+                .map_or(0, |p| p.pinned_hot_trunk_vram_bytes);
+            let plan_kv_budget = precomputed_moe_plan
+                .as_ref()
+                .map(|p| p.fallback_layer_plan.kv_vram_budget_bytes)
+                .unwrap_or(0);
+            let kv_reserve = precomputed_moe_plan
+                .as_ref()
+                .map(|p| p.fallback_layer_plan.kv_vram_budget_bytes)
+                .filter(|&b| b > 0)
+                .unwrap_or(self.max_kv_cache_bytes)
+                .min(usable / 2);
+            let workspace_reserve = self
+                .safety_margin_bytes
+                .saturating_add(self.moe_vram_reserve_bytes);
+            let expert_pool_budget = crate::moe::vram_cache::compute_expert_pool_budget(
+                usable,
+                pinned_trunk_bytes,
+                kv_reserve,
+                workspace_reserve,
+            );
+            tracing::info!(
+                target: "compute_plane::candle_backend::kv_state",
+                start,
+                end,
+                usable_mb = usable / (1024 * 1024),
+                pinned_trunk_mb = pinned_trunk_bytes / (1024 * 1024),
+                max_kv_mb = self.max_kv_cache_bytes / (1024 * 1024),
+                plan_kv_mb = plan_kv_budget / (1024 * 1024),
+                kv_reserve_mb = kv_reserve / (1024 * 1024),
+                safety_margin_mb = self.safety_margin_bytes / (1024 * 1024),
+                moe_vram_reserve_mb = self.moe_vram_reserve_bytes / (1024 * 1024),
+                gpu_expert_pool_mb = expert_pool_budget / (1024 * 1024),
+                "MoE GPU expert pool budget breakdown"
+            );
+            expert_pool_budget
+        } else {
+            0
+        };
+        let gpu_expert_pool = Arc::new(Mutex::new(
+            crate::moe::vram_cache::BoundedGpuExpertPool::new(gpu_expert_pool_budget),
+        ));
         let slice = Slice::load_with_gpu_cutoff(
             &self.cfg,
             self.source.as_ref(),
-            range,
-            gpu_cutoff,
             &self.device,
             &mut loaded,
-            self.early_exit_enabled,
+            super::model::SliceLoadOptions {
+                range,
+                gpu_cutoff,
+                load_exit_head: self.early_exit_enabled,
+                cpu_expert_cache_cap,
+                gpu_expert_pool: Arc::clone(&gpu_expert_pool),
+            },
         )?;
         self.exit_head_probed = slice.head.is_some() || self.early_exit_enabled;
         self.slice = Some(slice);
@@ -519,12 +703,14 @@ impl Inner {
         let cpu_rope = if !ram_staged_indices.is_empty() {
             let mut tmp_loaded = Vec::new();
             for &l_idx in &ram_staged_indices {
-                let cpu_layer = Slice::load_single_layer(
+                let cpu_layer = Slice::load_single_layer_with_cpu_cap(
                     &self.cfg,
                     self.source.as_ref(),
                     l_idx as usize,
                     &Device::Cpu,
                     &mut tmp_loaded,
+                    cpu_expert_cache_cap,
+                    Arc::clone(&gpu_expert_pool),
                 )?;
                 cpu_ram_layers.insert(l_idx, cpu_layer);
             }
@@ -539,6 +725,54 @@ impl Inner {
         self.offload_plan = offload_plan;
         self.offload_pool = offload_pool;
         self.ram_staged_indices = ram_staged_indices;
+
+        if has_moe_layer {
+            let storage_mode = self
+                .source
+                .gguf_storage_mode()
+                .unwrap_or(crate::path_safety::GgufStorageMode::PureSafeReader);
+            let host_ram_cap = if self.moe_cpu_repack == protocol::moe::CpuRepackMode::Off {
+                0
+            } else if self.max_ram_offload_bytes > 0 {
+                self.max_ram_offload_bytes
+            } else {
+                256 * 1024 * 1024
+            };
+            self.moe_ext = super::moe_ext::MoeCandleExtension::try_new(
+                &self.cfg,
+                &profile,
+                range,
+                self.moe_cpu_repack,
+                storage_mode,
+                host_ram_cap,
+                self.moe_activation_decay,
+            )
+            .map_err(|e| engine_err(e.to_string()))?;
+            self.moe_splitter = Some(crate::moe::RooflineExpertSplitter::new(
+                self.offload_cost_profile,
+                self.offload_mode,
+            ));
+            self.moe_geometries = profile.moe_layers.clone();
+            self.moe_plan = precomputed_moe_plan;
+            self.gpu_expert_pool = Some(gpu_expert_pool);
+            self.moe_placement_policy = Some(match self.moe_vram_policy_kind {
+                crate::moe::placement_policy::MoeVramPolicyKind::Adaptive => {
+                    Box::new(crate::moe::placement_policy::VramFirstAdaptivePolicy::new(
+                        crate::moe::placement_policy::VramFirstAdaptiveConfig::default(),
+                    ))
+                }
+                crate::moe::placement_policy::MoeVramPolicyKind::Legacy => {
+                    Box::new(crate::moe::placement_policy::LegacyStaticSplitPolicy)
+                }
+            });
+        } else {
+            self.moe_ext = None;
+            self.moe_plan = None;
+            self.moe_splitter = None;
+            self.gpu_expert_pool = None;
+            self.moe_placement_policy = None;
+            self.moe_geometries.clear();
+        }
         // The old slice's caches mean nothing for the new layers.
         self.sessions.clear();
         self.spilled_sessions.clear();
@@ -673,6 +907,24 @@ impl Inner {
         adapter_id: Option<&str>,
         target_wire_dtype: WireDType,
     ) -> CResult<TensorPayload> {
+        self.forward_with_options(
+            session,
+            payload,
+            adapter_id,
+            target_wire_dtype,
+            protocol::LogitsMode::FullChunkCapped,
+        )
+    }
+
+    /// Run the loaded slice over `payload` for `session` with explicit logits projection mode.
+    pub(super) fn forward_with_options(
+        &mut self,
+        session: u64,
+        payload: &TensorPayload,
+        adapter_id: Option<&str>,
+        target_wire_dtype: WireDType,
+        logits_mode: protocol::LogitsMode,
+    ) -> CResult<TensorPayload> {
         if let Some(aid) = adapter_id {
             if !self.lora_registry.has_adapter(aid) {
                 return Err(engine_err(format!("LoRA adapter '{aid}' is not loaded")));
@@ -739,6 +991,9 @@ impl Inner {
             && session != DRAFT_SESSION
             && adapter_id.is_none();
         let mut raw_token_ids: Option<Vec<u32>> = None;
+        let phase_clock = crate::telemetry::MonotonicClock::new();
+        let mut phase_timer = crate::telemetry::StageTimer::new(&phase_clock);
+        let embed_wire_in_t0 = crate::telemetry::Clock::now_nanos(&phase_clock);
 
         let mut x = match (slice.has_embed(), &payload.dtype) {
             (true, DataType::TokenIds) => {
@@ -842,6 +1097,7 @@ impl Inner {
                 )))
             }
         };
+        phase_timer.record_embed_wire_in(phase_timer.span_elapsed_ns(embed_wire_in_t0));
 
         let previous = self.sessions.get(&session);
         let mut new_layers = Vec::with_capacity(num_layers);
@@ -853,155 +1109,280 @@ impl Inner {
         let mut kv_pool = self.kv_pool.take();
         let mut scratch_k = std::mem::take(&mut self.scratch_k);
         let mut scratch_v = std::mem::take(&mut self.scratch_v);
+        let mut moe_ext = self.moe_ext.take();
+        let mut moe_splitter = self.moe_splitter.take();
+        let mut moe_placement_policy = self.moe_placement_policy.take();
+        let moe_plan = self.moe_plan.as_ref();
+        let moe_geometries = &self.moe_geometries;
+        let moe_phase = InferencePhase::classify(t, offset > 0 && t > 1);
+        let offload_tel_snap = self.offload_telemetry;
+        let source_ref = self.source.as_ref();
+        let mut req_profile = super::model::RequestPhaseProfile::default();
+        let embed_t0 = Instant::now();
 
-        let mut run_one_layer =
-            |local_idx: usize,
-             global_layer_idx: u16,
-             layer: &Layer,
-             layer_dev: &Device,
-             rope_t: &super::model::RopeTables,
-             x: &mut Tensor,
-             new_layers: &mut Vec<Option<SessionLayerKv>>,
-             full_tq_for_prefix: &mut Vec<(TurboQuantBatch, TurboQuantBatch)>|
-             -> CResult<()> {
-                let existing = previous
-                    .and_then(|c| c.layers.get(local_idx))
-                    .and_then(Option::as_ref);
-                let prev_dense = match existing {
-                    Some(SessionLayerKv::Dense(pk, pv)) => {
-                        Some((pk.to_device(layer_dev)?, pv.to_device(layer_dev)?))
-                    }
-                    Some(SessionLayerKv::PoolBacked) => {
-                        if let (Some(pool), true) = (kv_pool.as_ref(), offset > 0) {
-                            let elems = offset * cfg.n_kv_heads * cfg.head_dim;
-                            if scratch_k.len() < elems {
-                                scratch_k.resize(elems, 0.0);
-                            }
-                            if scratch_v.len() < elems {
-                                scratch_v.resize(elems, 0.0);
-                            }
-                            pool.read_kv_range(
-                                session,
-                                local_idx,
-                                0,
-                                offset,
-                                &mut scratch_k[..elems],
-                                &mut scratch_v[..elems],
-                            )
-                            .map_err(|e| engine_err(e.to_string()))?;
-                            let pk = Tensor::from_slice(
-                                &scratch_k[..elems],
-                                (1, cfg.n_kv_heads, offset, cfg.head_dim),
-                                layer_dev,
-                            )?;
-                            let pv = Tensor::from_slice(
-                                &scratch_v[..elems],
-                                (1, cfg.n_kv_heads, offset, cfg.head_dim),
-                                layer_dev,
-                            )?;
-                            Some((pk, pv))
-                        } else {
-                            None
+        let mut run_one_layer = |local_idx: usize,
+                                 global_layer_idx: u16,
+                                 layer: &Layer,
+                                 layer_dev: &Device,
+                                 rope_t: &super::model::RopeTables,
+                                 x: &mut Tensor,
+                                 new_layers: &mut Vec<Option<SessionLayerKv>>,
+                                 full_tq_for_prefix: &mut Vec<(
+            TurboQuantBatch,
+            TurboQuantBatch,
+        )>|
+         -> CResult<()> {
+            let existing = previous
+                .and_then(|c| c.layers.get(local_idx))
+                .and_then(Option::as_ref);
+            let prev_dense = match existing {
+                Some(SessionLayerKv::Dense(pk, pv)) => {
+                    Some((pk.to_device(layer_dev)?, pv.to_device(layer_dev)?))
+                }
+                Some(SessionLayerKv::PoolBacked) => {
+                    if let (Some(pool), true) = (kv_pool.as_ref(), offset > 0) {
+                        let elems = offset * cfg.n_kv_heads * cfg.head_dim;
+                        if scratch_k.len() < elems {
+                            scratch_k.resize(elems, 0.0);
                         }
-                    }
-                    Some(SessionLayerKv::TurboQuant(kv)) => {
-                        let (mut pk, mut pv) = tq_kv_to_tensors(
-                            &tq_codec,
-                            &kv.0,
-                            &kv.1,
-                            cfg.n_kv_heads,
-                            cfg.head_dim,
+                        if scratch_v.len() < elems {
+                            scratch_v.resize(elems, 0.0);
+                        }
+                        pool.read_kv_range(
+                            session,
+                            local_idx,
+                            0,
+                            offset,
+                            &mut scratch_k[..elems],
+                            &mut scratch_v[..elems],
+                        )
+                        .map_err(|e| engine_err(e.to_string()))?;
+                        let pk = Tensor::from_slice(
+                            &scratch_k[..elems],
+                            (1, cfg.n_kv_heads, offset, cfg.head_dim),
                             layer_dev,
                         )?;
-                        if let Some(kb) = layer.rotated_k_bias(cfg, rope_t, 0, offset)? {
-                            pk = pk.add(&kb)?;
-                        }
-                        if let Some(vb) = layer.expanded_v_bias(cfg, offset)? {
-                            pv = pv.add(&vb)?;
-                        }
+                        let pv = Tensor::from_slice(
+                            &scratch_v[..elems],
+                            (1, cfg.n_kv_heads, offset, cfg.head_dim),
+                            layer_dev,
+                        )?;
                         Some((pk, pv))
+                    } else {
+                        None
                     }
-                    None => None,
-                };
-                let lora_ctx = adapter_id.map(|aid| (&self.lora_registry, aid, global_layer_idx));
-                let (y, k_all, v_all, k_nobias_new, v_nobias_new) =
-                    layer.forward(cfg, rope_t, x, offset, prev_dense.as_ref(), lora_ctx)?;
-                *x = y;
-
-                if use_pool_kv {
-                    if let Some(pool) = kv_pool.as_mut() {
-                        let k_new = k_all
-                            .narrow(2, offset, t)?
-                            .transpose(1, 2)?
-                            .contiguous()?
-                            .flatten_all()?
-                            .to_vec1::<f32>()?;
-                        let v_new = v_all
-                            .narrow(2, offset, t)?
-                            .transpose(1, 2)?
-                            .contiguous()?
-                            .flatten_all()?
-                            .to_vec1::<f32>()?;
-                        let tok_elems = cfg.n_kv_heads * cfg.head_dim;
-                        for tok_off in 0..t {
-                            let s = tok_off * tok_elems;
-                            let e = s + tok_elems;
-                            pool.append_token_kv(
-                                session,
-                                local_idx,
-                                offset + tok_off,
-                                &k_new[s..e],
-                                &v_new[s..e],
-                            )
-                            .map_err(|err| engine_err(err.to_string()))?;
-                        }
-                    }
-                    new_layers.push(Some(SessionLayerKv::PoolBacked));
-                } else if use_tq {
-                    let (k_delta_tq, v_delta_tq) = tensor_kv_to_tq(
+                }
+                Some(SessionLayerKv::TurboQuant(kv)) => {
+                    let (mut pk, mut pv) = tq_kv_to_tensors(
                         &tq_codec,
-                        &k_nobias_new,
-                        &v_nobias_new,
+                        &kv.0,
+                        &kv.1,
                         cfg.n_kv_heads,
                         cfg.head_dim,
+                        layer_dev,
                     )?;
-                    let (mut k_merged, mut v_merged) = match existing {
-                        Some(SessionLayerKv::TurboQuant(kv)) => kv.as_ref().clone(),
-                        _ => (k_delta_tq.clone(), v_delta_tq.clone()),
-                    };
-                    if existing.is_some() {
-                        append_batch(&mut k_merged, &k_delta_tq);
-                        append_batch(&mut v_merged, &v_delta_tq);
+                    if let Some(kb) = layer.rotated_k_bias(cfg, rope_t, 0, offset)? {
+                        pk = pk.add(&kb)?;
                     }
-                    if store_prefix {
-                        full_tq_for_prefix.push((k_merged.clone(), v_merged.clone()));
+                    if let Some(vb) = layer.expanded_v_bias(cfg, offset)? {
+                        pv = pv.add(&vb)?;
                     }
-                    new_layers.push(Some(SessionLayerKv::TurboQuant(Box::new((
-                        k_merged, v_merged,
-                    )))));
-                } else {
-                    if store_prefix {
-                        let total_len = offset + t;
-                        let k_nb_all = match layer.rotated_k_bias(cfg, rope_t, 0, total_len)? {
-                            Some(kb) => k_all.sub(&kb)?,
-                            None => k_all.clone(),
-                        };
-                        let v_nb_all = match layer.expanded_v_bias(cfg, total_len)? {
-                            Some(vb) => v_all.sub(&vb)?,
-                            None => v_all.clone(),
-                        };
-                        full_tq_for_prefix.push(tensor_kv_to_tq(
-                            &tq_codec,
-                            &k_nb_all,
-                            &v_nb_all,
-                            cfg.n_kv_heads,
-                            cfg.head_dim,
-                        )?);
-                    }
-                    new_layers.push(Some(SessionLayerKv::Dense(k_all, v_all)));
+                    Some((pk, pv))
                 }
-                Ok(())
+                None => None,
             };
+            let lora_ctx = adapter_id.map(|aid| (&self.lora_registry, aid, global_layer_idx));
+            let (y, k_all, v_all, k_nobias_new, v_nobias_new) = if cfg
+                .is_moe_layer(global_layer_idx as usize)
+            {
+                let (Some(ext), Some(splitter)) = (moe_ext.as_mut(), moe_splitter.as_mut()) else {
+                    return Err(engine_err(format!(
+                        "MoE layer {global_layer_idx} missing MoeCandleExtension"
+                    )));
+                };
+                let geometry = moe_geometries
+                    .iter()
+                    .find(|g| g.layer_idx == global_layer_idx)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let expert_inter =
+                            cfg.moe_intermediate_size.unwrap_or(cfg.intermediate_size);
+                        let single_expert_bytes = (3usize
+                            .saturating_mul(cfg.hidden_size)
+                            .saturating_mul(expert_inter)
+                            .saturating_mul(4))
+                        .max(1) as u64;
+                        protocol::moe::MoeLayerGeometry {
+                            layer_idx: global_layer_idx,
+                            num_experts: cfg.num_experts,
+                            top_k: cfg.num_experts_per_tok,
+                            num_shared_experts: cfg.num_shared_experts,
+                            expert_intermediate_size: expert_inter,
+                            hot_trunk_bytes: 0,
+                            router_gate_bytes: 0,
+                            shared_expert_bytes: 0,
+                            single_expert_bytes,
+                            routed_experts_total_bytes: single_expert_bytes
+                                .saturating_mul(u64::from(cfg.num_experts)),
+                            packed_3d_experts: false,
+                        }
+                    });
+                let layer_split = if !layer_dev.is_cuda() {
+                    crate::moe::LayerExpertSplit {
+                        layer_idx: global_layer_idx,
+                        hot_trunk_on_gpu: false,
+                        gpu_resident_experts: 0..0,
+                        cpu_ram_experts: 0..cfg.num_experts,
+                        vram_bytes: 0,
+                        ram_bytes: geometry.routed_experts_total_bytes,
+                    }
+                } else {
+                    moe_plan
+                        .and_then(|p| {
+                            p.per_layer_splits
+                                .iter()
+                                .find(|s| s.layer_idx == global_layer_idx)
+                                .cloned()
+                        })
+                        .unwrap_or(crate::moe::LayerExpertSplit {
+                            layer_idx: global_layer_idx,
+                            hot_trunk_on_gpu: true,
+                            gpu_resident_experts: 0..cfg.num_experts,
+                            cpu_ram_experts: 0..0,
+                            vram_bytes: geometry.routed_experts_total_bytes,
+                            ram_bytes: 0,
+                        })
+                };
+                let mut moe_ctx = super::model::MoeForwardCtx {
+                    source: source_ref,
+                    ext,
+                    splitter,
+                    placement_policy: moe_placement_policy.as_mut(),
+                    geometry,
+                    layer_split,
+                    offload_tel: &offload_tel_snap,
+                    phase: moe_phase,
+                    profile: &mut req_profile,
+                };
+                layer
+                    .forward(
+                        super::model::ForwardStep {
+                            cfg,
+                            rope_t,
+                            x,
+                            offset,
+                            prev: prev_dense.as_ref(),
+                            lora: lora_ctx,
+                        },
+                        Some(&mut moe_ctx),
+                    )
+                    .map_err(|err| match err {
+                        super::CandleError::Tensor(t_err) => engine_err(format!(
+                            "layer={global_layer_idx} op=moe_layer_forward device={layer_dev:?} input_device={:?}: {t_err}",
+                            x.device()
+                        )),
+                        other => other,
+                    })?
+            } else {
+                let layer_t0 = Instant::now();
+                let out = layer
+                        .forward(
+                            super::model::ForwardStep {
+                                cfg,
+                                rope_t,
+                                x,
+                                offset,
+                                prev: prev_dense.as_ref(),
+                                lora: lora_ctx,
+                            },
+                            None,
+                        )
+                        .map_err(|err| match err {
+                            super::CandleError::Tensor(t_err) => engine_err(format!(
+                                "layer={global_layer_idx} op=dense_layer_forward device={layer_dev:?} input_device={:?}: {t_err}",
+                                x.device()
+                            )),
+                            other => other,
+                        })?;
+                req_profile.attn_norm_ms += layer_t0.elapsed().as_secs_f64() * 1000.0;
+                out
+            };
+            *x = y;
+
+            if use_pool_kv {
+                if let Some(pool) = kv_pool.as_mut() {
+                    let k_new = k_all
+                        .narrow(2, offset, t)?
+                        .transpose(1, 2)?
+                        .contiguous()?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?;
+                    let v_new = v_all
+                        .narrow(2, offset, t)?
+                        .transpose(1, 2)?
+                        .contiguous()?
+                        .flatten_all()?
+                        .to_vec1::<f32>()?;
+                    let tok_elems = cfg.n_kv_heads * cfg.head_dim;
+                    for tok_off in 0..t {
+                        let s = tok_off * tok_elems;
+                        let e = s + tok_elems;
+                        pool.append_token_kv(
+                            session,
+                            local_idx,
+                            offset + tok_off,
+                            &k_new[s..e],
+                            &v_new[s..e],
+                        )
+                        .map_err(|err| engine_err(err.to_string()))?;
+                    }
+                }
+                new_layers.push(Some(SessionLayerKv::PoolBacked));
+            } else if use_tq {
+                let (k_delta_tq, v_delta_tq) = tensor_kv_to_tq(
+                    &tq_codec,
+                    &k_nobias_new,
+                    &v_nobias_new,
+                    cfg.n_kv_heads,
+                    cfg.head_dim,
+                )?;
+                let (mut k_merged, mut v_merged) = match existing {
+                    Some(SessionLayerKv::TurboQuant(kv)) => kv.as_ref().clone(),
+                    _ => (k_delta_tq.clone(), v_delta_tq.clone()),
+                };
+                if existing.is_some() {
+                    append_batch(&mut k_merged, &k_delta_tq);
+                    append_batch(&mut v_merged, &v_delta_tq);
+                }
+                if store_prefix {
+                    full_tq_for_prefix.push((k_merged.clone(), v_merged.clone()));
+                }
+                new_layers.push(Some(SessionLayerKv::TurboQuant(Box::new((
+                    k_merged, v_merged,
+                )))));
+            } else {
+                if store_prefix {
+                    let total_len = offset + t;
+                    let k_nb_all = match layer.rotated_k_bias(cfg, rope_t, 0, total_len)? {
+                        Some(kb) => k_all.sub(&kb)?,
+                        None => k_all.clone(),
+                    };
+                    let v_nb_all = match layer.expanded_v_bias(cfg, total_len)? {
+                        Some(vb) => v_all.sub(&vb)?,
+                        None => v_all.clone(),
+                    };
+                    full_tq_for_prefix.push(tensor_kv_to_tq(
+                        &tq_codec,
+                        &k_nb_all,
+                        &v_nb_all,
+                        cfg.n_kv_heads,
+                        cfg.head_dim,
+                    )?);
+                }
+                new_layers.push(Some(SessionLayerKv::Dense(k_all, v_all)));
+            }
+            Ok(())
+        };
 
         let mut updated_h2d: Option<(f32, u64)> = None;
         let mut step_gpu_prefetch_layers: u64 = 0;
@@ -1139,19 +1520,44 @@ impl Inner {
         self.kv_pool = kv_pool;
         self.scratch_k = scratch_k;
         self.scratch_v = scratch_v;
+        self.moe_ext = moe_ext;
+        self.moe_splitter = moe_splitter;
+        self.moe_placement_policy = moe_placement_policy;
         loop_res?;
 
         let output = match &slice.head {
             Some(head) => {
-                let rows = t.min(MAX_LOGIT_ROWS);
-                let tail = x.narrow(1, t - rows, rows)?.contiguous()?;
-                let normed = rms_norm(&tail, &head.norm, cfg.rms_eps as f32)?;
-                let logits = head.lm_head.forward(&normed)?;
-                tensor_to_wire_payload(&logits, WireDType::F32, (offset + t - rows) as u32)?
-            }
-            None => tensor_to_wire_payload(&x, target_wire_dtype, offset as u32)?,
-        };
+                let head_t0_ns = crate::telemetry::Clock::now_nanos(&phase_clock);
+                match head.forward_with_mode(&x, cfg.rms_eps as f32, logits_mode, MAX_LOGIT_ROWS)? {
+                    Some((logits, rows)) => {
+                        let head_ns = phase_timer.span_elapsed_ns(head_t0_ns);
+                        phase_timer.record_head_lm(head_ns);
+                        req_profile.embed_head_ms += head_ns as f64 / 1_000_000.0;
 
+                        let wire_t0_ns = crate::telemetry::Clock::now_nanos(&phase_clock);
+                        let payload = tensor_to_wire_payload(
+                            &logits,
+                            WireDType::F32,
+                            (offset + t - rows) as u32,
+                        )?;
+                        phase_timer.record_wire_out(phase_timer.span_elapsed_ns(wire_t0_ns));
+                        payload
+                    }
+                    None => TensorPayload::new(
+                        vec![1, 0, 0],
+                        protocol::DataType::Fp32,
+                        bytes::Bytes::new(),
+                    ),
+                }
+            }
+            None => {
+                let wire_t0_ns = crate::telemetry::Clock::now_nanos(&phase_clock);
+                let payload = tensor_to_wire_payload(&x, target_wire_dtype, offset as u32)?;
+                phase_timer.record_wire_out(phase_timer.span_elapsed_ns(wire_t0_ns));
+                payload
+            }
+        };
+        let kv_commit_t0_ns = crate::telemetry::Clock::now_nanos(&phase_clock);
         if let Some(toks) = raw_token_ids {
             let block_sz = self.prefix_cache.block_tokens();
             let full_blocks = toks.len() / block_sz;
@@ -1197,6 +1603,116 @@ impl Inner {
                 last_touched: Instant::now(),
             },
         );
+        phase_timer.record_kv_commit(phase_timer.span_elapsed_ns(kv_commit_t0_ns));
+
+        let ms_to_ns = |ms: f64| -> u64 {
+            if ms.is_finite() && ms > 0.0 {
+                (ms * 1_000_000.0).round() as u64
+            } else {
+                0
+            }
+        };
+        phase_timer.record_kv_attn(ms_to_ns(req_profile.kv_attn_ms));
+        phase_timer.record_router_gate(ms_to_ns(req_profile.moe_router_ms));
+        let cpu_excl_ns = ms_to_ns(req_profile.moe_cpu_compute_exclusive_ms);
+        let gpu_excl_ns = ms_to_ns(req_profile.moe_gpu_compute_exclusive_ms);
+        let gguf_ns = ms_to_ns(req_profile.gguf_load_ms);
+        let h2d_ns = ms_to_ns(req_profile.h2d_ms);
+        let d2h_ns = ms_to_ns(req_profile.d2h_ms);
+        phase_timer.record_expert_exec(
+            crate::moe::ExpertExecBranch::CpuRam,
+            cpu_excl_ns.saturating_add(gguf_ns),
+            gguf_ns,
+            0,
+            0,
+        );
+        phase_timer.record_expert_exec(
+            crate::moe::ExpertExecBranch::ResidentGpu,
+            gpu_excl_ns.saturating_add(h2d_ns).saturating_add(d2h_ns),
+            0,
+            h2d_ns,
+            d2h_ns,
+        );
+        let phase_metrics = phase_timer.finalize_now();
+        self.last_phase_metrics = Some(phase_metrics);
+
+        if self.cfg.is_moe()
+            && self
+                .range
+                .is_some_and(|r| (r.start..r.end).any(|idx| self.cfg.is_moe_layer(idx as usize)))
+        {
+            if let Some(ext) = self.moe_ext.as_mut() {
+                ext.record_phase_metrics(&phase_metrics);
+            }
+            let total_req_ms = embed_t0.elapsed().as_secs_f64() * 1000.0;
+            let gpu_stats = self.gpu_expert_pool_stats().unwrap_or_default();
+            let gpu_cache_mb = gpu_stats.used_bytes as f64 / (1024.0 * 1024.0);
+            if std::env::var_os("HARMONY_PROFILE_MOE").is_some() {
+                tracing::info!(
+                    session,
+                    seq_offset = offset,
+                    tokens = t,
+                    total_ms = total_req_ms,
+                    attn_norm_ms = req_profile.attn_norm_ms,
+                    kv_attn_ms = phase_metrics.kv_attn_ms,
+                    moe_router_ms = req_profile.moe_router_ms,
+                    moe_gpu_expert_ms = req_profile.moe_gpu_expert_ms,
+                    moe_cpu_expert_ms = req_profile.moe_cpu_expert_ms,
+                    moe_gpu_compute_exclusive_ms = phase_metrics.moe_gpu_expert_compute_ms,
+                    moe_cpu_compute_exclusive_ms = phase_metrics.moe_cpu_expert_compute_ms,
+                    gguf_load_ms = req_profile.gguf_load_ms,
+                    h2d_ms = req_profile.h2d_ms,
+                    d2h_ms = req_profile.d2h_ms,
+                    embed_head_ms = req_profile.embed_head_ms,
+                    embed_or_wire_in_ms = phase_metrics.embed_or_wire_in_ms,
+                    lm_head_ms = phase_metrics.head_lm_ms,
+                    kv_commit_ms = phase_metrics.kv_commit_ms,
+                    wire_out_ms = phase_metrics.wire_out_ms,
+                    unaccounted_ms = phase_metrics.unaccounted_ms,
+                    cache_hits = req_profile.expert_cache_hits,
+                    cache_misses = req_profile.expert_cache_misses,
+                    cache_evictions = req_profile.expert_cache_evictions,
+                    gpu_cache_hits = gpu_stats.hits,
+                    gpu_cache_misses = gpu_stats.misses,
+                    gpu_cache_evictions = gpu_stats.evictions,
+                    gpu_cache_mb,
+                    oom_recoveries = req_profile.oom_recoveries,
+                    "MoE forward phase breakdown"
+                );
+            } else {
+                tracing::debug!(
+                    session,
+                    seq_offset = offset,
+                    tokens = t,
+                    total_ms = total_req_ms,
+                    attn_norm_ms = req_profile.attn_norm_ms,
+                    kv_attn_ms = phase_metrics.kv_attn_ms,
+                    moe_router_ms = req_profile.moe_router_ms,
+                    moe_gpu_expert_ms = req_profile.moe_gpu_expert_ms,
+                    moe_cpu_expert_ms = req_profile.moe_cpu_expert_ms,
+                    moe_gpu_compute_exclusive_ms = phase_metrics.moe_gpu_expert_compute_ms,
+                    moe_cpu_compute_exclusive_ms = phase_metrics.moe_cpu_expert_compute_ms,
+                    gguf_load_ms = req_profile.gguf_load_ms,
+                    h2d_ms = req_profile.h2d_ms,
+                    d2h_ms = req_profile.d2h_ms,
+                    embed_head_ms = req_profile.embed_head_ms,
+                    embed_or_wire_in_ms = phase_metrics.embed_or_wire_in_ms,
+                    lm_head_ms = phase_metrics.head_lm_ms,
+                    kv_commit_ms = phase_metrics.kv_commit_ms,
+                    wire_out_ms = phase_metrics.wire_out_ms,
+                    unaccounted_ms = phase_metrics.unaccounted_ms,
+                    cache_hits = req_profile.expert_cache_hits,
+                    cache_misses = req_profile.expert_cache_misses,
+                    cache_evictions = req_profile.expert_cache_evictions,
+                    gpu_cache_hits = gpu_stats.hits,
+                    gpu_cache_misses = gpu_stats.misses,
+                    gpu_cache_evictions = gpu_stats.evictions,
+                    gpu_cache_mb,
+                    oom_recoveries = req_profile.oom_recoveries,
+                    "MoE forward phase breakdown"
+                );
+            }
+        }
         if let Some((last_ms, total_transfers)) = updated_h2d {
             self.offload_telemetry.last_step_h2d_ms = last_ms;
             self.offload_telemetry.total_h2d_transfers = total_transfers;
@@ -1521,7 +2037,9 @@ impl Inner {
         let seq = hidden.shape[1] as usize;
         let t = full_t.narrow(1, seq - 1, 1)?.contiguous()?;
         let normed = rms_norm(&t, &exit_head.norm, self.cfg.rms_eps as f32)?;
-        let logits = exit_head.lm_head.forward(&normed)?;
+        let logits = exit_head
+            .lm_head
+            .forward_with_context(&normed, "op=exit_head")?;
         let logits_row = logits.flatten_all()?.to_vec1::<f32>()?;
         Ok(gate.evaluate(&logits_row, exited_at_layer, total_layers, threshold))
     }

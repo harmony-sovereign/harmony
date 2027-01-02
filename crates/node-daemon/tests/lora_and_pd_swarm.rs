@@ -124,6 +124,9 @@ async fn test_hot_swap_lora_quic_streaming_and_pd_kv_handoff_end_to_end() {
             lora_cache_mb: 64,
             probe_environment: false,
             generate_tokens: 0,
+            // Prefill and Decode intentionally serve the same `0..4` stage (PD
+            // disaggregation); overlapping manual `--layers` is an explicit opt-in.
+            allow_layer_overlap: true,
             ..Config::default()
         },
         Box::new(
@@ -150,6 +153,8 @@ async fn test_hot_swap_lora_quic_streaming_and_pd_kv_handoff_end_to_end() {
             lora_cache_mb: 64,
             probe_environment: false,
             generate_tokens: 0,
+            // Intentional PD replica of the `0..4` stage served by `prefill_worker`.
+            allow_layer_overlap: true,
             ..Config::default()
         },
         Box::new(
@@ -177,6 +182,9 @@ async fn test_hot_swap_lora_quic_streaming_and_pd_kv_handoff_end_to_end() {
         prefill_disagg_threshold: 128,
         probe_environment: false,
         generate_tokens: 6,
+        // The gateway must register both the Prefill and Decode replicas of the
+        // `0..4` stage, so it opts in to overlapping manual slices as well.
+        allow_layer_overlap: true,
         ..Config::default()
     })
     .await

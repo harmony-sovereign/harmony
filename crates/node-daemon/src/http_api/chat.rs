@@ -137,8 +137,16 @@ fn log_completion_telemetry(c: &CachedCompletion, cache_hit: CacheHitKind) {
         total_latency_ms = c.total_latency_ms,
         compute_latency_ms = c.compute_latency_ms,
         network_latency_ms = c.network_latency_ms,
+        prefill_latency_ms = c.prefill_latency_ms,
+        decode_latency_ms = c.decode_latency_ms,
+        queue_wait_ms = c.queue_wait_ms,
+        recovery_ms = c.recovery_ms,
+        recovery_reason = c.recovery_reason.as_deref().unwrap_or("none"),
+        replayed_tokens = c.replayed_tokens,
+        relay_fallback_used = c.relay_fallback_used,
         tokens_generated = c.tokens_generated,
         tokens_per_second = c.tokens_per_second,
+        decode_tokens_per_second = c.decode_tokens_per_second,
         stage_hops = c.stage_hops,
         cross_host_hops = c.cross_host_hops,
         wire_quant = c.wire_quant,
@@ -304,6 +312,7 @@ pub(super) async fn chat_completions(
 
     let id = completion_id();
     let created = unix_now();
+    let receipt_ctx = super::receipts::extract_receipt_context(&state, &headers);
     let bypass_cache = should_bypass_response_cache(&headers);
     let bypass_singleflight = should_bypass_singleflight(&headers);
     let store_in_cache = !has_no_store_directive(&headers);
@@ -315,8 +324,23 @@ pub(super) async fn chat_completions(
             state.record_cache_hit(CacheHitKind::Exact);
             state.record_active_adapter(cached.active_adapter.as_deref());
             log_completion_telemetry(&cached, CacheHitKind::Exact);
+            let receipt = super::receipts::build_completion_receipt(
+                &state,
+                &receipt_ctx,
+                &model,
+                &id,
+                &cached,
+            );
             return if stream {
-                cached_sse_response(model, id, created, cached, CacheHitKind::Exact, queue_tier)
+                cached_sse_response(
+                    model,
+                    id,
+                    created,
+                    cached,
+                    CacheHitKind::Exact,
+                    queue_tier,
+                    receipt,
+                )
             } else {
                 json_completion_response(
                     &model,
@@ -325,6 +349,7 @@ pub(super) async fn chat_completions(
                     &cached,
                     CacheHitKind::Exact,
                     queue_tier,
+                    receipt,
                 )
             };
         }
@@ -343,6 +368,13 @@ pub(super) async fn chat_completions(
                         state.record_cache_hit(CacheHitKind::Semantic);
                         state.record_active_adapter(cached.active_adapter.as_deref());
                         log_completion_telemetry(&cached, CacheHitKind::Semantic);
+                        let receipt = super::receipts::build_completion_receipt(
+                            &state,
+                            &receipt_ctx,
+                            &model,
+                            &id,
+                            &cached,
+                        );
                         return if stream {
                             cached_sse_response(
                                 model,
@@ -351,6 +383,7 @@ pub(super) async fn chat_completions(
                                 cached,
                                 CacheHitKind::Semantic,
                                 queue_tier,
+                                receipt,
                             )
                         } else {
                             json_completion_response(
@@ -360,6 +393,7 @@ pub(super) async fn chat_completions(
                                 &cached,
                                 CacheHitKind::Semantic,
                                 queue_tier,
+                                receipt,
                             )
                         };
                     }
@@ -414,6 +448,9 @@ pub(super) async fn chat_completions(
             id,
             created,
             queue_tier,
+            receipt_builder: receipt_ctx
+                .include_receipt
+                .then(|| (state.clone(), receipt_ctx.clone())),
         };
         let task = spawn_sse_follower(call, chunk_ctx, tx);
         let guarded = CancelOnDropStream {
@@ -459,7 +496,19 @@ pub(super) async fn chat_completions(
     let outcome = await_call_result(&call).await;
     drop(waiter);
     match outcome {
-        Ok(c) => json_completion_response(&model, &id, created, &c, CacheHitKind::None, queue_tier),
+        Ok(c) => {
+            let receipt =
+                super::receipts::build_completion_receipt(&state, &receipt_ctx, &model, &id, &c);
+            json_completion_response(
+                &model,
+                &id,
+                created,
+                &c,
+                CacheHitKind::None,
+                queue_tier,
+                receipt,
+            )
+        }
         Err(e) if e.unavailable => target_unavailable_response(&state.client(), anyhow!(e.message)),
         Err(e) => error_response(StatusCode::BAD_GATEWAY, e.message),
     }
@@ -663,7 +712,7 @@ fn spawn_singleflight_leader(
     store_in_cache: bool,
 ) {
     tokio::spawn(async move {
-        let cancel_target: Arc<std::sync::Mutex<Option<(GenerationTarget, SessionId)>>> =
+        let cancel_target: Arc<std::sync::Mutex<Option<Arc<crate::client::ActiveSessionHandle>>>> =
             Arc::new(std::sync::Mutex::new(None));
         let run = execute_swarm_generation(
             &state,
@@ -723,12 +772,16 @@ fn spawn_singleflight_leader(
                 if coalesced {
                     state.singleflight.finish(&req_hash, &call).await;
                 }
-                let maybe_target = cancel_target
+                let maybe_handle = cancel_target
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take();
-                if let Some((target, session_id)) = maybe_target {
-                    state.client().broadcast_cancel(&target, session_id).await;
+                if let Some(handle) = maybe_handle {
+                    if let Some((target, sessions)) = handle.take_for_cancel() {
+                        for session_id in sessions {
+                            state.client().broadcast_cancel(&target, session_id).await;
+                        }
+                    }
                 }
                 call.complete(Err(SingleflightError {
                     unavailable: false,
@@ -793,6 +846,10 @@ pub(super) async fn complete_once(
 ) -> Result<CachedCompletion> {
     let cancel_target = Arc::new(std::sync::Mutex::new(None));
     let resolution = ToolPromptResolution::default();
+    let reused = {
+        let mut cache = state.prefix_sessions.lock().await;
+        cache.checkout_best_match(state.tokenizer.vocab_fingerprint(), None, prompt_tokens)
+    };
     execute_swarm_generation_on_target(
         state,
         target,
@@ -805,6 +862,8 @@ pub(super) async fn complete_once(
         None,
         &cancel_target,
         &resolution,
+        reused,
+        0.0,
     )
     .await
     .map_err(|e| anyhow!(e.message))
@@ -820,7 +879,7 @@ async fn execute_swarm_generation(
     max_tokens: u32,
     repetition_penalty: f32,
     call: &InFlightCall,
-    cancel_target: &Arc<std::sync::Mutex<Option<(GenerationTarget, SessionId)>>>,
+    cancel_target: &Arc<std::sync::Mutex<Option<Arc<crate::client::ActiveSessionHandle>>>>,
     queue_tier: QueueTier,
     resolution: &ToolPromptResolution,
 ) -> std::result::Result<CachedCompletion, SingleflightError> {
@@ -831,10 +890,12 @@ async fn execute_swarm_generation(
         });
     }
 
+    let queue_started = std::time::Instant::now();
     let _permit = state
         .scheduler
         .acquire(queue_tier == QueueTier::Contributor)
         .await;
+    let queue_wait_ms = queue_started.elapsed().as_secs_f64() * 1000.0;
     let client = state.client_for_generation_with_options(
         repetition_penalty,
         stop_ids,
@@ -842,34 +903,31 @@ async fn execute_swarm_generation(
         resolution.grammar.clone(),
         prompt_tokens.len() as u32,
     );
-    let pinned_target = {
-        let pinned_route = {
-            let mut cache = state.prefix_sessions.lock().await;
-            cache
-                .best_match(vocab_fingerprint, adapter_id, prompt_tokens)
-                .map(|(_, _, route)| route)
-        };
-        match (pinned_route, client.total_layers()) {
-            (Some(route), Ok(total_layers)) => resolve_pinned_pipeline_target(
-                state,
-                &route,
-                total_layers,
-                state.client_cfg.spillover_policy,
-            ),
-            _ => None,
-        }
+    let checked_out = {
+        let mut cache = state.prefix_sessions.lock().await;
+        cache.checkout_best_match(vocab_fingerprint, adapter_id, prompt_tokens)
     };
-    let (target, _inflight_guard) = if let Some(target) = pinned_target {
+    let pinned_target = match (&checked_out, client.total_layers()) {
+        (Some((_, _, route)), Ok(total_layers)) => resolve_pinned_pipeline_target(
+            state,
+            route,
+            total_layers,
+            state.client_cfg.spillover_policy,
+        ),
+        _ => None,
+    };
+    let (target, _inflight_guard, reused) = if let Some(target) = pinned_target {
         let guard = client.acquire_inflight_guard(&target);
-        (target, guard)
+        (target, guard, checked_out)
     } else {
-        client
+        let (target, guard) = client
             .wait_for_target_for_prompt_guarded(state.swarm_wait, vocab_fingerprint, prompt_tokens)
             .await
             .map_err(|e| SingleflightError {
                 unavailable: true,
                 message: format!("{e:#}"),
-            })?
+            })?;
+        (target, guard, None)
     };
     execute_swarm_generation_on_target(
         state,
@@ -883,6 +941,8 @@ async fn execute_swarm_generation(
         Some(call),
         cancel_target,
         resolution,
+        reused,
+        queue_wait_ms,
     )
     .await
 }
@@ -985,8 +1045,10 @@ async fn execute_swarm_generation_on_target(
     max_tokens: u32,
     repetition_penalty: f32,
     call: Option<&InFlightCall>,
-    cancel_target: &Arc<std::sync::Mutex<Option<(GenerationTarget, SessionId)>>>,
+    cancel_target: &Arc<std::sync::Mutex<Option<Arc<crate::client::ActiveSessionHandle>>>>,
     resolution: &ToolPromptResolution,
+    reused: Option<(SessionId, usize, Vec<protocol::PeerId>)>,
+    queue_wait_ms: f64,
 ) -> std::result::Result<CachedCompletion, SingleflightError> {
     if prompt_tokens.is_empty() {
         return Err(SingleflightError {
@@ -1018,15 +1080,15 @@ async fn execute_swarm_generation_on_target(
         state.drafter.clone()
     };
 
-    let reused = {
-        let mut cache = state.prefix_sessions.lock().await;
-        cache.best_match(vocab_fingerprint, adapter_id, prompt_tokens)
-    };
     let mut used_session = reused
         .as_ref()
         .map_or_else(|| SessionId(session_seed()), |(sid, _, _)| *sid);
+    let session_handle = Arc::new(crate::client::ActiveSessionHandle::new(
+        target.clone(),
+        used_session,
+    ));
     if let Ok(mut guard) = cancel_target.lock() {
-        *guard = Some((target.clone(), used_session));
+        *guard = Some(session_handle.clone());
     }
 
     let mut emitter = StreamTokenEmitter {
@@ -1042,7 +1104,7 @@ async fn execute_swarm_generation_on_target(
     let report = if let Some((session_id, cached_prefix_tokens, _pinned_route)) = reused {
         let mut emit_reused = |committed: &[u32]| emitter.push(committed);
         match client
-            .generate_with_commit_hook_and_cached_prefix(
+            .generate_with_commit_hook_and_cached_prefix_tracked(
                 target,
                 session_id,
                 prompt_tokens,
@@ -1050,6 +1112,7 @@ async fn execute_swarm_generation_on_target(
                 max_tokens,
                 active_drafter.as_ref(),
                 emit_content_deltas.then_some(&mut emit_reused as &mut (dyn FnMut(&[u32]) + Send)),
+                Some(session_handle.clone()),
             )
             .await
         {
@@ -1057,20 +1120,20 @@ async fn execute_swarm_generation_on_target(
             Err(reuse_err) => {
                 warn!(error = %reuse_err, "reused KV session failed; retrying with a fresh session");
                 used_session = SessionId(session_seed());
-                if let Ok(mut guard) = cancel_target.lock() {
-                    *guard = Some((target.clone(), used_session));
-                }
+                session_handle.rotate_session(used_session);
                 emitter.reset();
                 let mut emit_fresh = |committed: &[u32]| emitter.push(committed);
                 client
-                    .generate_with_commit_hook(
+                    .generate_with_commit_hook_and_cached_prefix_tracked(
                         target,
                         used_session,
                         prompt_tokens,
+                        0,
                         max_tokens,
                         active_drafter.as_ref(),
                         emit_content_deltas
                             .then_some(&mut emit_fresh as &mut (dyn FnMut(&[u32]) + Send)),
+                        Some(session_handle.clone()),
                     )
                     .await
                     .map_err(|e| SingleflightError {
@@ -1082,13 +1145,15 @@ async fn execute_swarm_generation_on_target(
     } else {
         let mut emit_fresh = |committed: &[u32]| emitter.push(committed);
         client
-            .generate_with_commit_hook(
+            .generate_with_commit_hook_and_cached_prefix_tracked(
                 target,
                 used_session,
                 prompt_tokens,
+                0,
                 max_tokens,
                 active_drafter.as_ref(),
                 emit_content_deltas.then_some(&mut emit_fresh as &mut (dyn FnMut(&[u32]) + Send)),
+                Some(session_handle.clone()),
             )
             .await
             .map_err(|e| SingleflightError {
@@ -1213,6 +1278,14 @@ async fn execute_swarm_generation_on_target(
         draft_steps: report.draft_steps,
         draft_bypassed_steps: report.draft_bypassed_steps,
         hop_amortization_ratio: report.hop_amortization_ratio(),
-        moe_telemetry: compute_plane::MoeStepTelemetry::default(),
+        moe_telemetry: report.moe_telemetry,
+        queue_wait_ms,
+        recovery_ms: report.recovery_ms,
+        recovery_reason: report.recovery_reason,
+        replayed_tokens: report.replayed_tokens,
+        relay_fallback_used: report.relay_fallback_used,
+        prefill_latency_ms: report.prefill_latency_ms,
+        decode_latency_ms: report.decode_latency_ms,
+        decode_tokens_per_second: report.decode_tokens_per_second,
     })
 }

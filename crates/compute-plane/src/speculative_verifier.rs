@@ -247,12 +247,21 @@ impl SpeculativeVerifier {
         penalty_tokens: &[u32],
         accepted_prefix: &[u32],
     ) -> Result<Vec<f64>> {
+        let mut has_finite = false;
         for &v in row {
-            if !v.is_finite() {
+            if v.is_nan() || v == f32::INFINITY {
                 return Err(ComputeError::InferenceError(
                     "logits contain NaN or Inf".to_string(),
                 ));
             }
+            if v.is_finite() {
+                has_finite = true;
+            }
+        }
+        if !has_finite {
+            return Err(ComputeError::InferenceError(
+                "logits contain no finite entries".to_string(),
+            ));
         }
 
         let mut adjusted = row.to_vec();
@@ -318,6 +327,57 @@ impl SpeculativeVerifier {
         }
         Ok(probs)
     }
+}
+
+/// Sample a single token (and optional top-k logprobs) from a 1D vocabulary logits `row`
+/// using [`SamplingParams`], deterministic `seed`, and `penalty_tokens`.
+pub fn sample_terminal_row(
+    row: &[f32],
+    params: &SamplingParams,
+    seed: u64,
+    penalty_tokens: &[u32],
+    top_logprobs: Option<u8>,
+) -> Result<(u32, Vec<protocol::TokenLogprob>)> {
+    if row.is_empty() {
+        return Err(ComputeError::InferenceError("empty logits row".to_string()));
+    }
+    let mut verifier = SpeculativeVerifier::new(params.clone(), seed)?;
+    let scores = verifier.target_distribution(row, penalty_tokens, &[])?;
+    let token = if params.temperature == 0.0 {
+        argmax_probs(&scores)?
+    } else {
+        sample_from_probs(&scores, &mut verifier.rng)?
+    };
+    let logprobs = match top_logprobs {
+        Some(k) if k > 0 => {
+            let k = k as usize;
+            let mut items: Vec<(u32, f32)> = if params.temperature == 0.0 {
+                let max_logit = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let sum_exp: f64 = scores.iter().map(|&v| (v - max_logit).exp()).sum();
+                let lse = max_logit + sum_exp.ln();
+                scores
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| (i as u32, (v - lse) as f32))
+                    .collect()
+            } else {
+                scores
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &p)| p > 0.0)
+                    .map(|(i, &p)| (i as u32, p.ln() as f32))
+                    .collect()
+            };
+            items.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            items.truncate(k);
+            items
+                .into_iter()
+                .map(|(token_id, logprob)| protocol::TokenLogprob { token_id, logprob })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    Ok((token, logprobs))
 }
 
 fn argmax_probs(scores: &[f64]) -> Result<u32> {

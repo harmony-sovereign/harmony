@@ -75,7 +75,7 @@ export function appendResearchEvent(
   if (!listEl) return;
   const li = document.createElement("li");
   if (ev.type === "progress") {
-    li.textContent = ev.message || `${emptyLabel} — running parametric synthesis`;
+    li.textContent = ev.message || `${emptyLabel}: running parametric synthesis`;
   } else if (ev.type === "iteration_start") {
     const count = ev.sub_queries_planned;
     const noun = count === 1 ? "sub-query" : "sub-queries";

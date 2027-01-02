@@ -9,6 +9,7 @@
 use crate::disco_settlement::DraftReplyDeduplicator;
 use crate::lora_sync::AdapterStore;
 use crate::rag::KnowledgeState;
+use crate::rebalance_handler::SplitHandoffBook;
 use async_trait::async_trait;
 use compute_plane::KvCacheManager;
 use control_plane::{ControlPlaneNetwork, RequestHandler};
@@ -24,7 +25,7 @@ use protocol::{
     TensorPayload, VerifyBatchRequest, VerifyBatchResponse, WireDType, WireQuantMode,
     DEFAULT_WIRE_QUANT,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
@@ -76,6 +77,35 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
+struct ForwardCancelGuard {
+    session_id: SessionId,
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl ForwardCancelGuard {
+    fn new(session_id: SessionId, flag: Arc<AtomicBool>) -> Self {
+        Self {
+            session_id,
+            flag,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ForwardCancelGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::Release);
+            debug!(session = ?self.session_id, "forward dropped before completion; marked session as cancelled");
+        }
+    }
+}
+
 pub(crate) struct State {
     pub(crate) engine: SharedEngine,
     pub(crate) kv: KvCacheManager,
@@ -119,6 +149,11 @@ pub struct NodeHandler {
     rag_allowed_peers: HashSet<String>,
     /// Maximum context length (`sequence_offset + seq_len`) enforced on wire activations.
     max_context_len: AtomicU32,
+    /// Donor-side record of a live slice split awaiting the joining peer's
+    /// registration (`rebalance_handler::handle_split_slice_request`).
+    split_handoff: Arc<std::sync::Mutex<SplitHandoffBook>>,
+    /// Session-scoped cancellation flags set by timeout drop guards and cancel RPCs.
+    cancel_flags: Arc<std::sync::Mutex<HashMap<SessionId, Arc<AtomicBool>>>>,
 }
 
 fn normalize_rag_peer_id(raw: &str) -> Option<String> {
@@ -198,7 +233,38 @@ impl NodeHandler {
             rag_private: false,
             rag_allowed_peers: HashSet::new(),
             max_context_len: AtomicU32::new(protocol::MAX_WIRE_SEQ_LEN),
+            split_handoff: Arc::new(std::sync::Mutex::new(SplitHandoffBook::default())),
+            cancel_flags: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
+    }
+
+    fn session_cancel_flag(&self, session: SessionId) -> Arc<AtomicBool> {
+        let mut flags = self
+            .cancel_flags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            flags
+                .entry(session)
+                .or_insert_with(|| Arc::new(AtomicBool::new(false))),
+        )
+    }
+
+    fn clear_session_cancel_flag(&self, session: SessionId) {
+        let mut flags = self
+            .cancel_flags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        flags.remove(&session);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_cancelled(&self, session: SessionId) -> bool {
+        self.cancel_flags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&session)
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
     /// Configure the maximum context length (`sequence_offset + seq_len`, capped at `32_768`)
@@ -458,6 +524,11 @@ impl NodeHandler {
         &self.range
     }
 
+    /// Donor-side pending live-split handoff book (see `rebalance_handler`).
+    pub(crate) fn split_handoff(&self) -> &Arc<std::sync::Mutex<SplitHandoffBook>> {
+        &self.split_handoff
+    }
+
     /// Sessions with KV state on this node.
     pub async fn active_sessions(&self) -> usize {
         self.state.lock().await.kv.session_count()
@@ -542,18 +613,27 @@ impl NodeHandler {
         terminal: bool,
         wire_dtype: WireDType,
     ) -> Result<TensorPayload, Box<Message>> {
-        if terminal || payload.dtype != DataType::Fp32 || wire_dtype == WireDType::F32 {
+        if terminal || payload.dtype == wire_dtype.to_data_type() {
             return Ok(payload);
+        }
+        if wire_dtype == WireDType::F32 {
+            return self.to_engine_input(payload).await;
         }
         tokio::task::spawn_blocking(move || {
             let seq = payload.sequence_offset;
-            let values = payload.to_f32()?;
+            let f32_payload = if payload.dtype == DataType::Fp32 {
+                payload
+            } else {
+                ActivationQuantizer::dequantize_payload(&payload)
+                    .map_err(|e| ProtocolError::InvalidActivation(e.to_string()))?
+            };
+            let values = f32_payload.to_f32()?;
             let encoded = match wire_dtype {
-                WireDType::F32 => return Ok(payload),
-                WireDType::F16 => TensorPayload::from_f16(payload.shape, &values),
-                WireDType::Bf16 => TensorPayload::from_bf16(payload.shape, &values)?,
+                WireDType::F32 => return Ok(f32_payload),
+                WireDType::F16 => TensorPayload::from_f16(f32_payload.shape, &values),
+                WireDType::Bf16 => TensorPayload::from_bf16(f32_payload.shape, &values)?,
                 WireDType::Int8PerToken => {
-                    TensorPayload::from_int8_per_token(payload.shape, &values)?
+                    TensorPayload::from_int8_per_token(f32_payload.shape, &values)?
                 }
             };
             Ok::<_, ProtocolError>(encoded.with_sequence_offset(seq))
@@ -632,11 +712,14 @@ impl NodeHandler {
             grammar,
             prompt_token_len,
             wire_dtype,
+            terminal_sample,
         } = req;
         let target_peer_for_wire = remaining_hops
             .first()
             .map_or(from.as_str(), |hop| hop.peer_id.as_str());
         let target_wire_dtype = self.resolve_hop_wire_dtype(target_peer_for_wire, wire_dtype);
+        let cancel_flag = self.session_cancel_flag(session_id);
+        cancel_flag.store(false, Ordering::Release);
 
         if let Some(id) = draft_id {
             if let Some(cached) = self
@@ -787,28 +870,47 @@ impl NodeHandler {
         }
 
         let started = Instant::now();
+        let logits_mode = if terminal && terminal_sample.is_some() && verify_draft_tokens.is_none()
+        {
+            protocol::LogitsMode::LastTokenOnly
+        } else {
+            crate::client::session_gc::resolve_handler_logits_mode(
+                terminal,
+                discard_output,
+                verify_draft_tokens.as_deref(),
+                seq_len,
+            )
+        };
+        let exec_options = protocol::ForwardExecOptions {
+            adapter_id: adapter_id.clone(),
+            wire_dtype: self
+                .supports_native_wire_dtypes()
+                .then_some(target_wire_dtype),
+            logits_mode,
+        };
+        let mut cancel_guard = ForwardCancelGuard::new(session_id, Arc::clone(&cancel_flag));
         let output = {
             let mut engine = state.engine.lock().await;
-            if self.supports_native_wire_dtypes() {
-                engine
-                    .forward_activations_wire(
-                        input,
-                        session_id,
-                        adapter_id.as_deref(),
-                        target_wire_dtype,
-                    )
-                    .await
-            } else {
-                engine
-                    .forward_activations_with_adapter(input, session_id, adapter_id.as_deref())
-                    .await
-            }
+            engine
+                .forward_activations_with_options(input, session_id, exec_options)
+                .await
         };
+        cancel_guard.disarm();
         let compute_micros = started.elapsed().as_micros() as u64;
         let output = match output {
             Ok(o) => o,
-            Err(e) => return protocol_error(e),
+            Err(e) => {
+                self.clear_session_cancel_flag(session_id);
+                return protocol_error(e);
+            }
         };
+        if cancel_flag.load(Ordering::Acquire) {
+            self.clear_session_cancel_flag(session_id);
+            return Message::error(
+                RpcErrorCode::Internal,
+                "forward cancelled while awaiting backend execution",
+            );
+        }
         if tracks_kv {
             if let Err(e) = state.kv.append(session_id, seq_len) {
                 return Message::error(RpcErrorCode::Internal, e.to_string());
@@ -828,8 +930,9 @@ impl NodeHandler {
 
         // Fused verification: the terminal stage checks the drafts against its
         // own logits, which therefore never leave this node.
-        let verification = match (&verify_draft_tokens, terminal) {
-            (Some(tokens), true) => {
+        let mut terminal_logprobs = Vec::new();
+        let verification = match (&verify_draft_tokens, &terminal_sample, terminal) {
+            (Some(tokens), _, true) => {
                 let verify_input =
                     match crate::early_exit_handler::tail_verify_input(&output, tokens.len()) {
                         Ok(sliced) => sliced,
@@ -853,13 +956,42 @@ impl NodeHandler {
                     Err(e) => return protocol_error(e),
                 }
             }
+            (None, Some(sample_params), true) => {
+                let sampled = {
+                    let engine = state.engine.lock().await;
+                    engine
+                        .sample_terminal_logits(
+                            output.clone(),
+                            sample_params,
+                            repetition_penalty,
+                            penalty_tokens.clone(),
+                            grammar.as_ref(),
+                            prompt_token_len,
+                        )
+                        .await
+                };
+                match sampled {
+                    Ok((tok, top_lps)) => {
+                        terminal_logprobs = top_lps;
+                        Some(protocol::VerificationResult {
+                            accepted_count: 0,
+                            batch_size: 0,
+                            correction_token: Some(tok),
+                            output_activations: None,
+                        })
+                    }
+                    Err(ProtocolError::Unsupported(_)) => None,
+                    Err(e) => return protocol_error(e),
+                }
+            }
             _ => None,
         };
-        let (local_kv, (ram_offloaded_layers, offload_h2d_ms)) = {
+        let (local_kv, (ram_offloaded_layers, offload_h2d_ms), local_moe) = {
             let engine = state.engine.lock().await;
             (
                 engine.kv_memory_stats(),
                 engine.offload_telemetry_snapshot(),
+                engine.moe_telemetry_snapshot(),
             )
         };
         drop(state);
@@ -923,6 +1055,8 @@ impl NodeHandler {
                 stage_kv_stored_bytes: local_kv.stored_bytes,
                 stage_kv_fp16_bytes: local_kv.fp16_equivalent_bytes,
                 stage_telemetry: vec![stage_hop],
+                moe_telemetry: local_moe,
+                terminal_logprobs,
             });
             if let Some(id) = draft_id {
                 self.dedup
@@ -930,6 +1064,7 @@ impl NodeHandler {
                     .await
                     .insert(session_id, id, sequence_offset.0, reply.clone());
             }
+            self.clear_session_cancel_flag(session_id);
             return reply;
         }
 
@@ -952,6 +1087,14 @@ impl NodeHandler {
         } else if self.wire_quant_mode == WireQuantMode::Int8 {
             match self
                 .to_explicit_wire(output, terminal, WireDType::Int8PerToken)
+                .await
+            {
+                Ok(a) => a,
+                Err(e) => return *e,
+            }
+        } else if self.network().is_some() {
+            match self
+                .to_explicit_wire(output, terminal, target_wire_dtype)
                 .await
             {
                 Ok(a) => a,
@@ -1003,6 +1146,8 @@ impl NodeHandler {
                 stage_kv_stored_bytes: local_kv.stored_bytes,
                 stage_kv_fp16_bytes: local_kv.fp16_equivalent_bytes,
                 stage_telemetry: vec![stage_hop],
+                moe_telemetry: local_moe,
+                terminal_logprobs: Vec::new(),
             });
             if let Some(id) = draft_id {
                 self.dedup
@@ -1010,6 +1155,7 @@ impl NodeHandler {
                     .await
                     .insert(session_id, id, sequence_offset.0, reply.clone());
             }
+            self.clear_session_cancel_flag(session_id);
             return reply;
         }
         self.stats.chained_forwards.fetch_add(1, Ordering::Relaxed);
@@ -1032,6 +1178,7 @@ impl NodeHandler {
                 grammar,
                 prompt_token_len,
                 wire_dtype,
+                terminal_sample,
             )
             .await;
         let downstream_elapsed_micros = downstream_started.elapsed().as_micros() as u64;
@@ -1066,6 +1213,16 @@ impl NodeHandler {
             merged.append(&mut resp.stage_telemetry);
             resp.stage_telemetry = merged;
             resp.compute_micros = resp.compute_micros.saturating_add(compute_micros);
+            if let Some(local) = local_moe {
+                match resp.moe_telemetry {
+                    Some(ref mut downstream) => {
+                        let mut combined = local;
+                        combined.merge_stage(downstream);
+                        *downstream = combined;
+                    }
+                    None => resp.moe_telemetry = Some(local),
+                }
+            }
         }
         if let (Some(id), Message::ForwardResponse(_)) = (draft_id, &reply) {
             self.dedup
@@ -1084,6 +1241,7 @@ impl NodeHandler {
                 let _ = state.kv.evict_before(session_id, sequence_offset.0);
             }
         }
+        self.clear_session_cancel_flag(session_id);
         reply
     }
 
@@ -1114,6 +1272,7 @@ impl NodeHandler {
         grammar: Option<GrammarConstraint>,
         prompt_token_len: u32,
         wire_dtype: Option<WireDType>,
+        terminal_sample: Option<protocol::TerminalSampleParams>,
     ) -> Message {
         crate::stage_chain::StageChainTransport::forward_next_hop(
             self.network().as_ref(),
@@ -1134,6 +1293,7 @@ impl NodeHandler {
                 grammar,
                 prompt_token_len,
                 wire_dtype,
+                terminal_sample,
             },
         )
         .await
@@ -1473,10 +1633,19 @@ impl NodeHandler {
         let _ = state.kv.remove_session(session);
         drop(state);
         self.dedup.lock().await.clear_session(session);
+        self.clear_session_cancel_flag(session);
     }
 
     async fn cancel_session(&self, req: CancelSessionRequest) -> Message {
-        self.end_session(req.session_id).await;
+        self.session_cancel_flag(req.session_id)
+            .store(true, Ordering::Release);
+        if let Ok(mut state) = self.state.try_lock() {
+            if let Ok(mut engine) = state.engine.try_lock() {
+                let _ = engine.evict_kv_cache(req.session_id, 0).await;
+            }
+            let _ = state.kv.remove_session(req.session_id);
+        }
+        self.dedup.lock().await.clear_session(req.session_id);
         self.stats.evicts.fetch_add(1, Ordering::Relaxed);
         debug!(session = ?req.session_id, "cancelled session and reclaimed KV cache");
         Message::Ack(protocol::Ack)

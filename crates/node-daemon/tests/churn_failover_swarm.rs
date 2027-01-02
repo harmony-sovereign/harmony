@@ -41,6 +41,10 @@ fn node_config(mode: NodeMode) -> Config {
         total_layers: Some(32),
         generate_tokens: 0,
         audit_rate: 0.0,
+        // Warm standby/replica peers intentionally serve the same `8..16`
+        // slice; overlapping manual `--layers` is an explicit opt-in
+        // (`--allow-layer-overlap`), otherwise the coordinator fails closed.
+        allow_layer_overlap: true,
         ..Config::default()
     }
 }

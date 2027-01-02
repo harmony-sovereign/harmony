@@ -32,10 +32,22 @@ fn node_config(mode: NodeMode, quantize: bool) -> Config {
         mode,
         listen_addr: "127.0.0.1:0".into(),
         enable_quantization: quantize,
+        // INT8 block-scaled activations are an explicit `--wire-quant aswt-int8`
+        // opt-in; the default policy keeps loopback hops in `fp16`, which caps the
+        // bandwidth cut at 50% and cannot satisfy the >70% assertions below.
+        wire_quant_mode: if quantize {
+            protocol::WireQuantMode::Int8
+        } else {
+            protocol::WireQuantMode::Fp16
+        },
+        wire_quant_explicit: quantize,
         ping_interval_ms: 100,
         quic_timeout_ms: 2000,
         probe_environment: false,
-        contribute_ram_gb: Some(1.0),
+        // 8 layers x 16 MB = 128 MB per stage. Several simulated nodes share this
+        // host's RAM-pledge ledger, so ask for a slice-sized budget instead of 1 GiB
+        // (which starves the later joiners when the tests run in parallel).
+        contribute_ram_gb: Some(0.25),
         layer_mem_mb: 16,
         total_layers: Some(TOTAL_LAYERS),
         generate_tokens: 0,
@@ -293,8 +305,13 @@ async fn int8_cuts_real_quic_bytes_versus_fp32_with_identical_output() {
     );
 }
 
+/// Decided swarm policy: disjoint active slices with `Standby(AllLayersCovered)`
+/// redundancy is the default for `--layers auto`. Active overlapping replicas are an
+/// explicit `--allow-layer-overlap` opt-in (covered by
+/// `hardware_planner_and_telemetry_swarm::scenario_1_two_gpu_hot_path_excludes_cpu_standby_and_promotes_on_gpu_failure`,
+/// where a CPU worker and a GPU worker both serve `[0, 12)`).
 #[tokio::test]
-async fn auto_assign_fills_redundancy_and_still_rejects_too_small_budgets() {
+async fn auto_assign_parks_late_joiner_in_standby_and_still_rejects_too_small_budgets() {
     let swarm = Swarm::spawn(true).await;
     let bootstrap = format!(
         "{}@{}",
@@ -302,17 +319,32 @@ async fn auto_assign_fills_redundancy_and_still_rejects_too_small_budgets() {
         swarm.coordinator.local_addr().expect("addr")
     );
 
-    // Swarm already covers every layer, so a late joiner receives a
-    // redundancy slice instead of being refused.
+    // The swarm already covers every layer. The coordinator owns the plan and keeps
+    // stage slices disjoint, so a late `--layers auto` peer is accepted as a healthy
+    // standby replica (promoted when an active stage fails) instead of being handed
+    // a duplicate slice or refused outright.
     let mut late = node_config(NodeMode::SwarmNode, true);
     late.bootstrap_peers = vec![bootstrap.clone()];
     late.auto_assign_layers = true;
     late.rebalance_on_join = false;
     let late = Orchestrator::start(late)
         .await
-        .expect("full swarm accepts redundancy contributor");
-    let assigned = late.assigned_layers().expect("assigned redundancy slice");
-    assert_eq!((assigned.start, assigned.end), (0, 8));
+        .expect("full swarm accepts a standby contributor");
+    assert_eq!(
+        late.assigned_layers(),
+        None,
+        "a converged swarm parks the late joiner in standby instead of double-serving a slice"
+    );
+    assert!(
+        swarm
+            .coordinator
+            .network()
+            .registry()
+            .registered()
+            .iter()
+            .any(|p| p.peer_id == *late.peer_id()),
+        "the standby contributor must stay registered with the coordinator"
+    );
     late.shutdown().await;
 
     swarm.shutdown().await;
