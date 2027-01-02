@@ -222,18 +222,28 @@ impl RequestHandler for ControlHandler {
                     );
                 }
                 let observed = net.as_ref().and_then(|n| n.transport.remote_addr(from));
+                // The wire-quant policy binds activation transfer between
+                // *layer-hosting* stages. A gateway/client advertises an empty layer
+                // range and negotiates its hop dtype per request (with automatic
+                // fp16 fallback), so enforcing the cluster policy on it would reject
+                // valid front-ends that deliberately differ from the stage hops.
+                let joiner_hosts_layers = reg.capability.execution_mode
+                    == protocol::ExecutionMode::WholeModelToken
+                    || reg.capability.layer_range.start < reg.capability.layer_range.end;
                 let cluster_wire_quant = net.as_ref().and_then(|n| n.cfg.wire_quant);
-                if let (Some(expected), Some(actual)) = (cluster_wire_quant, reg.wire_quant) {
-                    if expected != actual {
-                        return Message::error(
-                            RpcErrorCode::Rejected,
-                            format!(
-                                "wire_quant policy mismatch: cluster uses '{}', but joining peer requested '{}'. Restart with `--wire-quant {}`.",
-                                expected.canonical_wire_label(),
-                                actual.canonical_wire_label(),
-                                expected.canonical_wire_label(),
-                            ),
-                        );
+                if joiner_hosts_layers {
+                    if let (Some(expected), Some(actual)) = (cluster_wire_quant, reg.wire_quant) {
+                        if expected != actual {
+                            return Message::error(
+                                RpcErrorCode::Rejected,
+                                format!(
+                                    "wire_quant policy mismatch: cluster uses '{}', but joining peer requested '{}'. Restart with `--wire-quant {}`.",
+                                    expected.canonical_wire_label(),
+                                    actual.canonical_wire_label(),
+                                    expected.canonical_wire_label(),
+                                ),
+                            );
+                        }
                     }
                 }
                 reg.capability.listen_addr =

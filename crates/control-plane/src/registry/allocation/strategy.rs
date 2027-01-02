@@ -251,6 +251,56 @@ struct GapAssignmentParams<'a> {
     estimator: &'a dyn LayerCostEstimator,
 }
 
+/// Largest prefix of `wanted` that respects both the node's slice cap
+/// (`NodeCapacityProfile::max_slice_layers`) and its memory budget.
+///
+/// Returns `(fitted_range, estimated_bytes)`, or `None` when not even a single
+/// layer fits — only then is the node rejected as `InsufficientMemory`. Trimming
+/// instead of rejecting keeps a low-RAM or capped peer in the pipeline (the old
+/// `HardwareAwarePlanner::plan_slice` contract: "the run that fits").
+fn fit_slice_to_capacity(
+    estimator: &dyn LayerCostEstimator,
+    model: &ModelLayerProfile,
+    node: &NodeCapacityProfile,
+    wanted: LayerRange,
+    mem_cap_bytes: u64,
+) -> Option<(LayerRange, u64)> {
+    if mem_cap_bytes == 0 || wanted.start >= wanted.end {
+        return None;
+    }
+    let wanted_len = usize::from(wanted.end - wanted.start);
+    let cap_len = node
+        .max_slice_layers
+        .filter(|cap| *cap > 0)
+        .map_or(wanted_len, |cap| wanted_len.min(usize::from(cap)));
+    let capped = LayerRange {
+        start: wanted.start,
+        end: wanted.start + u16::try_from(cap_len).unwrap_or(u16::MAX),
+    };
+    // A `GpuPrimary` node is one whose operator forced `gpu-only`: it must hold its
+    // whole share inside VRAM. Trimming it would silently downgrade that policy
+    // into partial coverage, so keep the loud `InsufficientMemory` rejection.
+    let trimmable = node.role != NodeRoleClass::GpuPrimary;
+    let mut len = if trimmable {
+        cap_len
+    } else {
+        let needed = estimator.estimate_slice_bytes(model, node, capped);
+        return (needed <= mem_cap_bytes).then_some((capped, needed));
+    };
+    while len > 0 {
+        let candidate = LayerRange {
+            start: wanted.start,
+            end: wanted.start + u16::try_from(len).unwrap_or(u16::MAX),
+        };
+        let needed = estimator.estimate_slice_bytes(model, node, candidate);
+        if needed <= mem_cap_bytes {
+            return Some((candidate, needed));
+        }
+        len -= 1;
+    }
+    None
+}
+
 fn assign_gaps_across_candidates(
     params: GapAssignmentParams<'_>,
     mut decisions_by_id: BTreeMap<PeerId, NodeDecision>,
@@ -303,37 +353,65 @@ fn assign_gaps_across_candidates(
         let sub_cands = &candidates[cursor..cursor + share];
         let sub_weights: Vec<u64> = sub_cands.iter().map(|&(_, w, _)| w.max(1)).collect();
         let parts = partition_gap_proportionally(*gap, &sub_weights);
+        // Layers dropped from one candidate's share (slice cap or memory budget)
+        // roll forward to the next candidate so the stage stays contiguous; any
+        // remainder at the end of the gap is left for later joiners.
+        let mut next_start = gap.start;
         for (local_i, range) in parts {
             let (node, _, mem_cap_bytes) = sub_cands[local_i];
-            let needed = estimator.estimate_slice_bytes(model, node, range);
-            if mem_cap_bytes > 0 && needed <= mem_cap_bytes {
-                let stage_ms = estimator.estimate_stage_ms(model, node, range);
-                all_slices.push((node.peer_id.clone(), range));
-                decisions_by_id.insert(
-                    node.peer_id.clone(),
-                    NodeDecision::Active(LayerAssignment {
-                        peer_id: node.peer_id.clone(),
-                        range,
-                        mode: AssignmentMode::Auto,
-                        estimated_mem_bytes: needed,
-                        estimated_stage_ms: stage_ms,
-                    }),
-                );
-            } else {
-                rejected_peers.push((
-                    node.peer_id.clone(),
-                    format!(
-                        "slice [{}, {}) requires {} bytes, exceeding budget {} bytes",
-                        range.start, range.end, needed, mem_cap_bytes
-                    ),
-                ));
+            let start = next_start;
+            if start >= range.end {
                 decisions_by_id.insert(
                     node.peer_id.clone(),
                     NodeDecision::Standby {
                         peer_id: node.peer_id.clone(),
-                        reason: StandbyReason::InsufficientMemory,
+                        reason: StandbyReason::AllLayersCovered,
                     },
                 );
+                continue;
+            }
+            match fit_slice_to_capacity(
+                estimator,
+                model,
+                node,
+                LayerRange {
+                    start,
+                    end: range.end,
+                },
+                mem_cap_bytes,
+            ) {
+                Some((fitted, needed)) => {
+                    let stage_ms = estimator.estimate_stage_ms(model, node, fitted);
+                    all_slices.push((node.peer_id.clone(), fitted));
+                    decisions_by_id.insert(
+                        node.peer_id.clone(),
+                        NodeDecision::Active(LayerAssignment {
+                            peer_id: node.peer_id.clone(),
+                            range: fitted,
+                            mode: AssignmentMode::Auto,
+                            estimated_mem_bytes: needed,
+                            estimated_stage_ms: stage_ms,
+                        }),
+                    );
+                    next_start = fitted.end;
+                }
+                None => {
+                    let needed = estimator.estimate_slice_bytes(model, node, range);
+                    rejected_peers.push((
+                        node.peer_id.clone(),
+                        format!(
+                            "slice [{}, {}) requires {} bytes, exceeding budget {} bytes",
+                            range.start, range.end, needed, mem_cap_bytes
+                        ),
+                    ));
+                    decisions_by_id.insert(
+                        node.peer_id.clone(),
+                        NodeDecision::Standby {
+                            peer_id: node.peer_id.clone(),
+                            reason: StandbyReason::InsufficientMemory,
+                        },
+                    );
+                }
             }
         }
         for &(node, _, _) in sub_cands {

@@ -10,10 +10,94 @@ use protocol::{
 };
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::PoisonError;
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
+
+/// How long a donor keeps a live-split reservation open before it re-widens.
+///
+/// The joining peer narrows the donor by sending `SplitSliceRequest` *before* it
+/// publishes its own registration, so the delegated span is briefly advertised by
+/// nobody. Without a bound, a joiner that dies in that window leaves `[mid..end)`
+/// unowned forever.
+pub(crate) const SPLIT_HANDOFF_TTL: Duration = Duration::from_secs(30);
 
 fn short(peer: &str) -> &str {
     &peer[..peer.len().min(8)]
+}
+
+/// Donor-side reservation recorded when a [`SplitSliceRequest`] narrows this node's
+/// slice to `retained_range` and delegates the rest to `new_peer_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingSplitHandoff {
+    pub new_peer_id: PeerId,
+    pub delegated_range: LayerRange,
+    pub retained_range: LayerRange,
+    pub deadline: Instant,
+}
+
+impl PendingSplitHandoff {
+    /// The donor's range *before* the split: what a rollback has to restore.
+    pub(crate) fn full_range(&self) -> LayerRange {
+        LayerRange {
+            start: self.retained_range.start,
+            end: self.delegated_range.end,
+        }
+    }
+}
+
+/// Resolution of a pending live-split handoff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SplitHandoffOutcome {
+    /// No handoff recorded, still inside the TTL, or already resolved.
+    Idle,
+    /// The joining peer published its registration: the split is committed.
+    Confirmed(PendingSplitHandoff),
+    /// The joining peer never registered before the deadline: re-widen the donor.
+    Rollback(PendingSplitHandoff),
+}
+
+/// At most one in-flight live-split handoff per donor.
+#[derive(Debug, Default)]
+pub(crate) struct SplitHandoffBook {
+    pending: Option<PendingSplitHandoff>,
+}
+
+impl SplitHandoffBook {
+    /// Record a handoff reservation, replacing any stale one.
+    pub(crate) fn record(&mut self, pending: PendingSplitHandoff) {
+        self.pending = Some(pending);
+    }
+
+    /// The reservation currently awaiting resolution, if any.
+    pub(crate) fn pending(&self) -> Option<&PendingSplitHandoff> {
+        self.pending.as_ref()
+    }
+
+    /// Resolve the reservation at `now`: `Confirmed` once the joining peer is
+    /// registered, `Rollback` when the deadline passes without it.
+    pub(crate) fn sweep(
+        &mut self,
+        now: Instant,
+        joiner_registered: impl Fn(&str) -> bool,
+    ) -> SplitHandoffOutcome {
+        let Some(pending) = self.pending.as_ref() else {
+            return SplitHandoffOutcome::Idle;
+        };
+        if joiner_registered(&pending.new_peer_id) {
+            return self
+                .pending
+                .take()
+                .map_or(SplitHandoffOutcome::Idle, SplitHandoffOutcome::Confirmed);
+        }
+        if now >= pending.deadline {
+            return self
+                .pending
+                .take()
+                .map_or(SplitHandoffOutcome::Idle, SplitHandoffOutcome::Rollback);
+        }
+        SplitHandoffOutcome::Idle
+    }
 }
 
 fn split_err(reason: impl Into<String>, retained_range: LayerRange) -> Message {
@@ -153,15 +237,11 @@ pub(crate) async fn complete_live_split_join(
             .await
             .with_context(|| format!("connecting to split donor {}", short(donor_peer)))?;
     }
-    if !net.mesh_peers().iter().any(|p| p == donor_peer) {
-        net.register_with(donor_peer).await.with_context(|| {
-            format!(
-                "registering delegated slice with donor {}",
-                short(donor_peer)
-            )
-        })?;
-    }
 
+    // Hand the delegated span over *before* publishing this node's own registration:
+    // `SplitSliceRequest` narrows the donor's advertised range to `retained_range`, so
+    // the delegated range no longer collides with the donor under the coordinator's
+    // overlap guard. Registering first would be rejected as an overlap.
     let new_peer_addr = net.local_addr()?.to_string();
     let req = Message::SplitSliceRequest(SplitSliceRequest {
         new_peer_id: net.local_peer_id().clone(),
@@ -188,7 +268,12 @@ pub(crate) async fn complete_live_split_join(
             resp.reason
         );
     }
-    let _ = net.register_with(donor_peer).await;
+    net.register_with(donor_peer).await.with_context(|| {
+        format!(
+            "registering delegated slice with donor {}",
+            short(donor_peer)
+        )
+    })?;
     info!(
         donor = %short(donor_peer),
         retained = ?resp.retained_range,
@@ -334,6 +419,18 @@ pub(crate) async fn handle_split_slice_request(
         let _ = net.broadcast_updated_registration().await;
     }
 
+    // The delegated span is now advertised by nobody until the joining peer
+    // registers. Reserve it here so a joiner that dies before registering cannot
+    // leave `[mid..end)` permanently unowned (`sweep_pending_split_handoff` re-widens).
+    if let Ok(mut book) = handler.split_handoff().lock() {
+        book.record(PendingSplitHandoff {
+            new_peer_id: req.new_peer_id.clone(),
+            delegated_range: req.delegated_range,
+            retained_range: req.retained_range,
+            deadline: Instant::now() + SPLIT_HANDOFF_TTL,
+        });
+    }
+
     Message::SplitSliceResponse(SplitSliceResponse {
         accepted: true,
         reason: String::new(),
@@ -341,3 +438,101 @@ pub(crate) async fn handle_split_slice_request(
         retained_range: req.retained_range,
     })
 }
+
+/// Sweep this donor's pending live-split handoff at `now`.
+///
+/// `Confirmed` once the joining peer is registered with the delegated span,
+/// `Rollback` when [`SPLIT_HANDOFF_TTL`] elapses first (the donor then re-widens so
+/// the orphaned span is owned again), `Idle` otherwise.
+pub(crate) async fn sweep_pending_split_handoff(
+    net: &std::sync::Arc<ControlPlaneNetwork>,
+    handler: &NodeHandler,
+    now: Instant,
+) {
+    let outcome = {
+        let mut book = handler
+            .split_handoff()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let expected = book.pending().map(|p| p.delegated_range);
+        book.sweep(now, |peer_id| {
+            expected.is_some_and(|range| {
+                net.registry()
+                    .capability_of(peer_id)
+                    .is_some_and(|cap| cap.layer_range == range)
+            })
+        })
+    };
+    match outcome {
+        SplitHandoffOutcome::Idle => {}
+        SplitHandoffOutcome::Confirmed(pending) => info!(
+            donor = %short(net.local_peer_id()),
+            joiner = %short(&pending.new_peer_id),
+            delegated = ?pending.delegated_range,
+            "live slice split handoff confirmed by joiner registration"
+        ),
+        SplitHandoffOutcome::Rollback(pending) => {
+            warn!(
+                donor = %short(net.local_peer_id()),
+                joiner = %short(&pending.new_peer_id),
+                delegated = ?pending.delegated_range,
+                "joining peer never registered after live split handoff; re-widening donor slice"
+            );
+            restore_donor_slice(net, handler, &pending).await;
+        }
+    }
+}
+
+/// Re-widen a donor whose delegated span was never picked up: reload the full slice
+/// on the engine, restore the assigned range slot, and re-publish the capability so
+/// the coordinator sees `[start..end)` owned again.
+async fn restore_donor_slice(
+    net: &std::sync::Arc<ControlPlaneNetwork>,
+    handler: &NodeHandler,
+    pending: &PendingSplitHandoff,
+) {
+    let full = pending.full_range();
+    if let Err(err) = apply_donor_restore(handler, full).await {
+        warn!(
+            donor = %short(net.local_peer_id()),
+            range = ?full,
+            error = %err,
+            "could not reload the full donor slice during live split rollback"
+        );
+        return;
+    }
+    if let Some(mut record) = net.local_record() {
+        record.capability.layer_range = full;
+        record.capability.token_input = full.start == 0;
+        net.set_local_capability(record.capability);
+        let _ = net.enable_local_hosting();
+        let _ = net.broadcast_updated_registration().await;
+    }
+    info!(
+        donor = %short(net.local_peer_id()),
+        range = ?full,
+        "restored donor slice after aborted live split handoff"
+    );
+}
+
+/// Reload the donor's pre-split slice on the engine (`narrow_layer_slice` falls back
+/// to a full `load_layer_slice` when widening) and restore its assigned range slot.
+async fn apply_donor_restore(handler: &NodeHandler, full: LayerRange) -> protocol::Result<()> {
+    {
+        let state = handler.state().lock().await;
+        state
+            .engine
+            .lock()
+            .await
+            .load_layer_slice(full.start, full.end)
+            .await?;
+    }
+    if let Ok(mut slot) = handler.range_slot().write() {
+        *slot = Some(full);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "rebalance_handler_tests.rs"]
+mod tests;

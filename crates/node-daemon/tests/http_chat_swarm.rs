@@ -36,6 +36,10 @@ fn node_config(mode: NodeMode, layers: Option<(u16, u16)>) -> Config {
         probe_environment: false,
         total_layers: Some(TOTAL_LAYERS),
         generate_tokens: 0,
+        // Mock swarms run many simulated nodes on one host and share its RAM-pledge
+        // ledger; a small explicit pledge keeps every test self-sufficient instead of
+        // halving whatever the concurrently running tests have left.
+        contribute_ram_gb: Some(0.06),
         ..Config::default()
     }
 }
@@ -234,7 +238,7 @@ async fn http_chat_endpoints_and_streaming_work_against_live_swarm() {
         .expect("GET /");
     assert!(root.status().is_success());
     let html = root.text().await.expect("html body");
-    assert!(html.contains("Harmony Sovereign Console"));
+    assert!(html.contains("Harmony Console"));
 
     let models: Value = client
         .get(format!("{base_url}/v1/models"))
@@ -396,11 +400,15 @@ async fn serve_without_total_layers_and_two_zero_flag_contributors_auto_split_28
     serve_cfg.ping_interval_ms = 100;
     serve_cfg.quic_timeout_ms = 2000;
     serve_cfg.max_slice_layers = 14;
-    serve_cfg.layer_mem_mb = 16;
+    serve_cfg.layer_mem_mb = 1;
     serve_cfg.total_layers = None;
     serve_cfg.generate_tokens = 0;
     serve_cfg.probe_environment = false;
     serve_cfg.tokenizer_path = Some(tokenizer_path.clone());
+    // Simulated nodes share this host's RAM-pledge ledger; ask for slice-sized
+    // budgets instead of the default half-of-what-is-left (which starves when the
+    // whole test binary runs in parallel).
+    serve_cfg.contribute_ram_gb = Some(0.02);
     let serve = Orchestrator::start_with_engine(
         serve_cfg,
         Box::new(MockBackend::new().with_reference_target()),
@@ -427,12 +435,13 @@ async fn serve_without_total_layers_and_two_zero_flag_contributors_auto_split_28
     )];
     c1_cfg.total_layers = Some(28);
     c1_cfg.max_slice_layers = 14;
-    c1_cfg.layer_mem_mb = 16;
+    c1_cfg.layer_mem_mb = 1;
     c1_cfg.generate_tokens = 0;
     c1_cfg.ping_interval_ms = 100;
     c1_cfg.quic_timeout_ms = 2000;
     c1_cfg.probe_environment = false;
     c1_cfg.tokenizer_path = Some(tokenizer_path.clone());
+    c1_cfg.contribute_ram_gb = Some(0.04);
     assert!(
         c1_cfg.auto_assign_layers,
         "zero-flag contribute should auto-enable auto-layers"
@@ -457,12 +466,13 @@ async fn serve_without_total_layers_and_two_zero_flag_contributors_auto_split_28
     )];
     c2_cfg.total_layers = Some(28);
     c2_cfg.max_slice_layers = 14;
-    c2_cfg.layer_mem_mb = 16;
+    c2_cfg.layer_mem_mb = 1;
     c2_cfg.generate_tokens = 0;
     c2_cfg.ping_interval_ms = 100;
     c2_cfg.quic_timeout_ms = 2000;
     c2_cfg.probe_environment = false;
     c2_cfg.tokenizer_path = Some(tokenizer_path.clone());
+    c2_cfg.contribute_ram_gb = Some(0.04);
     assert!(
         c2_cfg.auto_assign_layers,
         "zero-flag contribute should auto-enable auto-layers"
@@ -1034,15 +1044,25 @@ async fn test_web_ui_uses_flat_dark_palette_zero_gradients_and_exposes_multimoda
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
     let html = resp.text().await.expect("GET / html body");
 
-    assert!(html.contains("<title>Harmony Sovereign Console</title>"));
-    assert!(html.contains("<h1>Harmony Sovereign Console</h1>"));
+    assert!(html.contains("<title>Harmony Console</title>"));
+    assert!(html.contains(">Harmony Console</h1>"));
+    // The flat dark palette is served from the shared theme stylesheet rather than
+    // inlined into the chat HTML: dark surfaces plus one green accent.
+    let theme_css = client
+        .get(format!("{base_url}/assets/shared/theme.css"))
+        .send()
+        .await
+        .expect("GET /assets/shared/theme.css")
+        .text()
+        .await
+        .expect("theme.css body");
+    for token in ["#0b1116", "#111920", "#17212a", "#e6edf3", "#22b573"] {
+        assert!(
+            theme_css.contains(token),
+            "expected shared/theme.css to contain {token}"
+        );
+    }
     for token in [
-        "#0b0f14",
-        "#11161d",
-        "#1e293b",
-        "#e2e8f0",
-        "#10b981",
-        "#06b6d4",
         "new-chat-btn",
         "context-dropzone",
         "paste-snippet-btn",
@@ -1116,10 +1136,26 @@ async fn test_modular_chat_assets_include_auto_document_ids_context_routing() {
         .await
         .expect("chat.css text");
     assert!(chat_css.contains(".thinking-loader"));
-    assert!(chat_css.contains(".stream-caret"));
-    assert!(chat_css.contains("prefers-reduced-motion"));
     assert!(!chat_css.contains("linear-gradient"));
     assert!(!chat_css.contains("radial-gradient"));
+    // The streaming caret is rendered by `message-list.ts` (bundled into chat.js)
+    // and the reduced-motion rule lives in the shared theme stylesheet.
+    assert!(
+        body.contains("stream-caret"),
+        "chat.js must render the streaming caret"
+    );
+    let theme_css = client
+        .get(format!("{base_url}/assets/shared/theme.css"))
+        .send()
+        .await
+        .expect("GET /assets/shared/theme.css")
+        .text()
+        .await
+        .expect("theme.css text");
+    assert!(
+        theme_css.contains("prefers-reduced-motion"),
+        "shared theme must honour reduced-motion"
+    );
 
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(5), http_task).await;
@@ -1175,10 +1211,12 @@ async fn test_modular_web_assets_routes_and_strict_content_types() {
     }
 
     let dash_js = &bodies["/assets/dashboard.js"];
+    // The topology view was reworked: live hop animation is gone, but the stage
+    // telemetry (`host_ip`, `forward_steps`), the connection badge and the RAG
+    // document route must all still be bundled.
     assert!(
         dash_js.contains("host_ip")
             && dash_js.contains("forward_steps")
-            && dash_js.contains("animateMotion")
             && dash_js.contains("connection-badge")
             && dash_js.contains("/v1/rag/documents")
     );
@@ -2118,8 +2156,15 @@ async fn test_dashboard_setup_wizard_assets_and_zero_gradients() {
         .await
         .expect("dashboard.css");
     assert!(dash_css.contains("overflow-y: auto"));
-    assert!(!dash_css.contains("linear-gradient"));
     assert!(!dash_css.contains("radial-gradient"));
+    // Flat dark palette: the only gradient left is the repeating hatch that marks
+    // overlapping layer coverage on the pipeline bar — never a decorative fill.
+    for (idx, _) in dash_css.match_indices("linear-gradient") {
+        assert!(
+            dash_css[..idx].ends_with("repeating-"),
+            "dashboard.css may only use repeating-linear-gradient for the overlap hatch"
+        );
+    }
 
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(5), http_task).await;

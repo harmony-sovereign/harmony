@@ -66,6 +66,10 @@ pub struct NodeCapacityProfile {
     pub manual_range: Option<LayerRange>,
     pub healthy: bool,
     pub kv_quant: KvQuantMode,
+    /// Largest slice this node may be assigned in one stage (`None` = uncapped).
+    /// Mirrors `LayerPlan::max_slice_layers` so a lone auto peer cannot swallow a
+    /// whole model and starve later joiners.
+    pub max_slice_layers: Option<u16>,
 }
 
 impl NodeCapacityProfile {

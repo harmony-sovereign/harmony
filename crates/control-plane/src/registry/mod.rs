@@ -261,6 +261,11 @@ impl PeerRegistry {
         lock(&self.coordinator).set_wire_quant(wire_quant);
     }
 
+    /// Cap how many layers the coordinator may assign to a single stage.
+    pub fn set_coordinator_max_slice_layers(&self, max_slice_layers: u16) {
+        lock(&self.coordinator).set_max_slice_layers(max_slice_layers);
+    }
+
     pub fn handle_cluster_assignment(
         &self,
         req: GetClusterAssignmentRequest,

@@ -10,11 +10,48 @@ use protocol::{
     GetClusterAssignmentRequest, LayerRange, PeerId, PeerLayerAssignment, PlannerState,
     SpilloverPolicy,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// Default join debounce window (5 seconds).
 pub const DEFAULT_PLAN_DEBOUNCE_MS: u64 = 5000;
+
+/// True when the cluster's published model identity and a joining peer's identity
+/// describe the same model.
+///
+/// `--p2p-weights` workers fill their model directory from mesh peers, so they cannot
+/// hash a complete shard inventory up front. They anchor on the model's architecture
+/// plus shard-index digest (`local:p2p:<digest>`); a peer holding the complete local
+/// weights publishes the same digest as the second segment of
+/// `local:<name>:<digest>:<inventory>`. Every other shape still requires an exact
+/// string match so a mismatched local model fails closed.
+fn model_identity_matches(cluster: &str, peer: &str) -> bool {
+    if cluster == peer {
+        return true;
+    }
+    fn segments(identity: &str) -> Vec<&str> {
+        identity.split(':').collect()
+    }
+    fn p2p_anchor<'a>(segs: &[&'a str]) -> Option<&'a str> {
+        match segs {
+            ["local", "p2p", anchor] => Some(*anchor),
+            _ => None,
+        }
+    }
+    fn local_anchor<'a>(segs: &[&'a str]) -> Option<&'a str> {
+        match segs {
+            ["local", _name, anchor, _inventory] => Some(*anchor),
+            _ => None,
+        }
+    }
+    let cluster_segs = segments(cluster);
+    let peer_segs = segments(peer);
+    match (p2p_anchor(&cluster_segs), p2p_anchor(&peer_segs)) {
+        (Some(cluster_anchor), _) => local_anchor(&peer_segs) == Some(cluster_anchor),
+        (_, Some(peer_anchor)) => local_anchor(&cluster_segs) == Some(peer_anchor),
+        (None, None) => false,
+    }
+}
 
 fn generate_boot_id() -> String {
     let mut bytes = [0u8; 16];
@@ -112,6 +149,11 @@ impl ClusterPlanCoordinator {
 
     pub fn set_wire_quant(&mut self, wire_quant: Option<protocol::WireQuantMode>) {
         self.wire_quant = wire_quant;
+    }
+
+    /// Cap how many layers a single stage may hold (`0` = uncapped).
+    pub fn set_max_slice_layers(&mut self, max_slice_layers: u16) {
+        self.options.max_slice_layers = max_slice_layers;
     }
 
     pub fn configure(
@@ -234,8 +276,75 @@ impl ClusterPlanCoordinator {
     }
 
     fn finalize_plan_now(&mut self) -> ClusterPlan {
-        let inputs: Vec<PlannerPeerInput> = self.peers.values().cloned().collect();
-        let plan = compute_cluster_plan(&self.model_spec, &inputs, &self.options);
+        // A worker that already holds a slice from the previous plan cannot move it
+        // mid-flight, so pin those spans as manual reservations unless live
+        // rebalancing is enabled. Without this, a newly joined peer would reshuffle
+        // every existing peer's range instead of filling the remaining gap.
+        let manual_claims: Vec<(String, LayerRange)> = self
+            .peers
+            .iter()
+            .filter_map(|(id, p)| match p.allocation_request {
+                AllocationRequest::Manual { start, end } => {
+                    Some((id.clone(), LayerRange { start, end }))
+                }
+                AllocationRequest::Auto => None,
+            })
+            .collect();
+        let pinned: HashMap<String, LayerRange> = if self.rebalance_on_join {
+            HashMap::new()
+        } else {
+            self.last_plan
+                .as_ref()
+                .map(|plan| {
+                    plan.assignments
+                        .iter()
+                        .filter(|a| a.mode != AssignmentMode::Standby)
+                        .filter_map(|a| {
+                            let range = a.range?;
+                            // An explicit `--layers` claim always wins over a pinned
+                            // slice; only non-conflicting slices stay put.
+                            let superseded = manual_claims.iter().any(|(id, m)| {
+                                id != &a.peer_id && m.start < range.end && range.start < m.end
+                            });
+                            (self.peers.contains_key(&a.peer_id) && !superseded)
+                                .then(|| (a.peer_id.clone(), range))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        // A pinned span is fed to the planner as a `Manual` reservation (the planner
+        // has no "keep my current slice" input), but it keeps its `Auto` provenance in
+        // the emitted plan. Collapsing it into a user `Manual` claim would make
+        // `registry::register` reject the very peer that is preempting it under
+        // `allow_layer_overlap = false`: only `Auto`/`Standby` plan entries are
+        // relieved, everything else hits the hard overlap guard.
+        let mut pinned_auto: HashSet<String> = HashSet::new();
+        let inputs: Vec<PlannerPeerInput> = self
+            .peers
+            .values()
+            .cloned()
+            .map(|mut peer| {
+                if let Some(range) = pinned.get(&peer.peer_id) {
+                    if peer.allocation_request == AllocationRequest::Auto {
+                        pinned_auto.insert(peer.peer_id.clone());
+                    }
+                    peer.allocation_request = AllocationRequest::Manual {
+                        start: range.start,
+                        end: range.end,
+                    };
+                }
+                peer
+            })
+            .collect();
+        let mut plan = compute_cluster_plan(&self.model_spec, &inputs, &self.options);
+        for assignment in plan.assignments.iter_mut() {
+            if assignment.mode == AssignmentMode::Manual
+                && pinned_auto.contains(&assignment.peer_id)
+            {
+                assignment.mode = AssignmentMode::Auto;
+            }
+        }
         self.plan_epoch = self.plan_epoch.saturating_add(1);
         self.planner_state = plan.planner_state;
         self.debounce_started_at = None;
@@ -300,7 +409,9 @@ impl ClusterPlanCoordinator {
 
         if !self.model_spec.model_hash.is_empty() {
             if let Some(ref req_hash) = req.model_hash {
-                if !req_hash.is_empty() && req_hash != &self.model_spec.model_hash {
+                if !req_hash.is_empty()
+                    && !model_identity_matches(&self.model_spec.model_hash, req_hash)
+                {
                     return ClusterAssignmentResponse {
                         gateway_boot_id: self.gateway_boot_id.clone(),
                         plan_epoch: self.plan_epoch,
@@ -490,6 +601,7 @@ impl ClusterPlanCoordinator {
             && self.planner_state == PlannerState::Converged
             && !is_new_peer
             && !self.rebalance_on_join
+            && !is_manual
         {
             self.last_plan
                 .clone()

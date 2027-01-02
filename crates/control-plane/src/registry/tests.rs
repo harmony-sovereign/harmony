@@ -1045,3 +1045,93 @@ fn standby_demotion_clears_local_slice_and_accepts_new_active_gossip() {
     reg.register("node-c", register_msg_total("node-c", 31, 48, 48))
         .expect("node-c [31, 48) must be accepted after node-a standby demotion");
 }
+
+#[test]
+fn manual_claim_preempts_a_pinned_auto_holder_without_hitting_the_overlap_guard() {
+    use protocol::{AllocationRequest, AssignmentMode, ClusterModelSpec};
+
+    let reg = PeerRegistry::new(LayerPlan {
+        total_layers: 48,
+        layer_mem_mb: 16,
+        max_slice_layers: 0,
+        ..LayerPlan::default()
+    });
+    // Disjoint default: `allow_layer_overlap = false`, no rebalance-on-join (so the
+    // coordinator pins existing slices), zero debounce.
+    reg.configure_coordinator(None, 0, false, false);
+    reg.set_coordinator_model_spec(ClusterModelSpec {
+        total_layers: 48,
+        tie_word_embeddings: false,
+        embed_bytes: 0,
+        head_bytes: 0,
+        per_layer_pinned_bytes: vec![16 * 1024 * 1024; 48],
+        per_layer_expert_bytes: vec![0; 48],
+        kv_bytes_per_token_per_layer_fp16: 0,
+        model_hash: "test-model".into(),
+    });
+
+    let assignment_req =
+        |peer_id: &str, vram_mb: u32, allocation_request| protocol::GetClusterAssignmentRequest {
+            peer_id: peer_id.into(),
+            allocation_request,
+            hardware: protocol::WorkerHardwareTelemetry {
+                backend: if vram_mb > 0 { "cuda" } else { "cpu" }.into(),
+                vram_usable_mb: vram_mb,
+                vram_total_mb: vram_mb,
+                vram_free_mb: vram_mb,
+                ram_usable_mb: 16_384,
+                ram_total_mb: 16_384,
+                ram_free_mb: 16_384,
+                ..Default::default()
+            },
+            link_rtt_ms: Some(0.5),
+            total_layers_hint: Some(48),
+            model_hash: Some("test-model".into()),
+            currently_loaded_range: None,
+            model_spec_hint: None,
+        };
+
+    // A CPU `--layers auto` peer takes the whole model and registers it.
+    let cpu = reg.handle_cluster_assignment(
+        assignment_req("cpu-auto", 0, AllocationRequest::Auto),
+        "10.0.0.1".into(),
+    );
+    assert_eq!(
+        cpu.assignment.expect("cpu assignment").range,
+        Some(LayerRange { start: 0, end: 48 })
+    );
+    let mut cpu_reg = register_msg_total("cpu-auto", 0, 48, 48);
+    cpu_reg.capability.listen_addr = "10.0.0.1:7777".into();
+    reg.register("cpu-auto", cpu_reg).unwrap();
+
+    // A GPU worker holding `--layers 0-48` preempts the pinned auto holder.
+    let manual = AllocationRequest::Manual { start: 0, end: 48 };
+    let gpu = reg.handle_cluster_assignment(
+        assignment_req("gpu-manual", 8000, manual),
+        "10.0.0.2".into(),
+    );
+    let gpu_assignment = gpu.assignment.expect("gpu assignment");
+    assert_eq!(gpu_assignment.mode, AssignmentMode::Manual);
+    assert_eq!(gpu_assignment.range, Some(LayerRange { start: 0, end: 48 }));
+
+    let mut gpu_reg = register_msg_total("gpu-manual", 0, 48, 48);
+    gpu_reg.capability.available_vram_mb = 8000;
+    gpu_reg.capability.listen_addr = "10.0.0.2:7777".into();
+    gpu_reg.allocation_request = manual;
+    reg.register("gpu-manual", gpu_reg)
+        .expect("a manual claim must preempt a pinned auto holder instead of deadlocking");
+
+    assert_eq!(
+        reg.capability_of("cpu-auto")
+            .expect("cpu-auto registered")
+            .layer_range,
+        LayerRange { start: 0, end: 0 },
+        "the preempted auto holder must be shrunk/parked, not left active"
+    );
+    assert_eq!(
+        reg.capability_of("gpu-manual")
+            .expect("gpu registered")
+            .layer_range,
+        LayerRange { start: 0, end: 48 }
+    );
+}

@@ -52,6 +52,9 @@ async fn seed_auto_generates_256_bit_key_admits_2nd_and_3rd_nodes_and_rejects_mi
         serve_http: true,
         http_listen_addr: http_addr.clone(),
         data_dir: Some(seed_dir.clone()),
+        // 32 MB per layer keeps the 8-layer auto slices inside the default RAM
+        // pledge regardless of how much RAM the host happens to advertise.
+        layer_mem_mb: 32,
         probe_environment: true,
         generate_tokens: 0,
         ..Config::default()
@@ -154,6 +157,8 @@ async fn seed_auto_generates_256_bit_key_admits_2nd_and_3rd_nodes_and_rejects_mi
         "auto",
         "--total-layers",
         "32",
+        "--layer-mem-mb",
+        "32",
         "--join",
         &join_uri,
         "contribute",
@@ -179,6 +184,7 @@ async fn seed_auto_generates_256_bit_key_admits_2nd_and_3rd_nodes_and_rejects_mi
         listen_addr: "127.0.0.1:0".into(),
         bootstrap_peers: vec![seed_spec.clone()],
         cluster_secret: Some(secret.clone().into()),
+        layer_mem_mb: 32,
         data_dir: Some(w3_dir.clone()),
         probe_environment: true,
         ..Config::default()

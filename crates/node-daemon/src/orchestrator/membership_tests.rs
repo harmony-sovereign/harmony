@@ -683,6 +683,52 @@ fn evaluate_manual_assignment_response_fails_closed_on_conflict_and_respects_sta
         "converged",
     );
     assert!(evaluate_manual_assignment_response(&ok_resp, 0, 28, false).unwrap());
+
+    // 5. Version-skewed coordinator reporting an overlap count without span detail
+    //    must fail closed: the scoped sum cannot be trusted when there is nothing to sum.
+    let count_only_resp = base_resp(
+        PlannerState::Conflict,
+        Vec::new(),
+        28,
+        Some(PeerLayerAssignment {
+            peer_id: "9b9b336f".into(),
+            mode: AssignmentMode::Manual,
+            range: Some(LayerRange { start: 0, end: 28 }),
+            recommended_spillover: SpilloverPolicy::GpuPreferred,
+            recommended_ram_offload_mb: 0,
+            standby_reason: None,
+            standby_reason_code: None,
+        }),
+        "overlap conflict",
+    );
+    let err = evaluate_manual_assignment_response(&count_only_resp, 0, 28, false)
+        .expect_err("an unverifiable overlap report must fail closed");
+    assert!(err.to_string().contains("overlapping_layers=28"), "{err}");
+    // An explicit `--allow-layer-overlap` opt-in still proceeds (and warns).
+    assert!(evaluate_manual_assignment_response(&count_only_resp, 0, 28, true).unwrap());
+
+    // 6. A reported overlap that does not touch this worker's claim is not a conflict.
+    let elsewhere_resp = base_resp(
+        PlannerState::Converged,
+        vec![LayerOverlap {
+            start: 0,
+            end: 8,
+            peers: vec!["a".into(), "b".into()],
+            host_ips: vec!["10.0.0.1".into(), "10.0.0.2".into()],
+        }],
+        8,
+        Some(PeerLayerAssignment {
+            peer_id: "9b9b336f".into(),
+            mode: AssignmentMode::Manual,
+            range: Some(LayerRange { start: 28, end: 48 }),
+            recommended_spillover: SpilloverPolicy::GpuPreferred,
+            recommended_ram_offload_mb: 0,
+            standby_reason: None,
+            standby_reason_code: None,
+        }),
+        "converged",
+    );
+    assert!(evaluate_manual_assignment_response(&elsewhere_resp, 28, 48, false).unwrap());
 }
 
 #[test]
@@ -826,6 +872,77 @@ fn auto_poll_response_handles_resize_standby_and_promotion_across_epochs() {
         update5,
         Some(AutoPlanUpdate::Assign(LayerRange { start: 28, end: 48 }))
     );
+}
+
+#[test]
+fn compute_join_model_hash_anchors_p2p_weights_on_the_architecture_digest() {
+    let root = std::env::temp_dir().join(format!("harmony_p2p_hash_{}", std::process::id()));
+    let dir_full = root.join("qwen-full");
+    let dir_dest = root.join("qwen-p2p-dest");
+    for dir in [&dir_full, &dir_dest] {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let config = r#"{"num_hidden_layers":28}"#;
+    let index =
+        r#"{"weight_map":{"model.embed_tokens.weight":"model-00001-of-00002.safetensors"}}"#;
+    for dir in [&dir_full, &dir_dest] {
+        std::fs::write(dir.join("config.json"), config).unwrap();
+        std::fs::write(dir.join("model.safetensors.index.json"), index).unwrap();
+    }
+    // Only the complete node holds shards; the `--candle-model` name also differs, which
+    // is exactly the live split shape (one donor directory per node).
+    std::fs::write(
+        dir_full.join("model-00001-of-00002.safetensors"),
+        b"shard-1",
+    )
+    .unwrap();
+
+    let full_cfg = crate::cli::Config {
+        candle_model: Some(dir_full.clone()),
+        ..Default::default()
+    };
+    let p2p_cfg = crate::cli::Config {
+        candle_model: Some(dir_dest.clone()),
+        p2p_weights: true,
+        ..Default::default()
+    };
+
+    let full_hash = super::compute_join_model_hash(&full_cfg).unwrap();
+    let p2p_hash = super::compute_join_model_hash(&p2p_cfg).unwrap();
+
+    // `--p2p-weights` must not drop the identity to `None` (which let the coordinator
+    // advertise `"swarm-auto"` and stopped authenticating local models).
+    assert!(
+        p2p_hash.starts_with("local:p2p:"),
+        "p2p joiners must publish an anchored identity, got '{p2p_hash}'"
+    );
+    let full_anchor = full_hash
+        .split(':')
+        .nth(2)
+        .expect("local:<name>:<anchor>:<inventory>");
+    assert_eq!(
+        p2p_hash,
+        format!("local:p2p:{full_anchor}"),
+        "the p2p anchor must be the architecture digest of the complete local identity"
+    );
+
+    // Streaming a shard into the p2p destination must not change its identity.
+    std::fs::write(
+        dir_dest.join("model-00001-of-00002.safetensors"),
+        b"shard-1",
+    )
+    .unwrap();
+    assert_eq!(
+        super::compute_join_model_hash(&p2p_cfg).unwrap(),
+        p2p_hash,
+        "a p2p identity must survive shard streaming"
+    );
+
+    // A different architecture (different config.json) must yield a different anchor.
+    std::fs::write(dir_dest.join("config.json"), r#"{"num_hidden_layers":32}"#).unwrap();
+    assert_ne!(super::compute_join_model_hash(&p2p_cfg).unwrap(), p2p_hash);
+
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

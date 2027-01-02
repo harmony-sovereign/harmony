@@ -9,6 +9,7 @@
 use crate::disco_settlement::DraftReplyDeduplicator;
 use crate::lora_sync::AdapterStore;
 use crate::rag::KnowledgeState;
+use crate::rebalance_handler::SplitHandoffBook;
 use async_trait::async_trait;
 use compute_plane::KvCacheManager;
 use control_plane::{ControlPlaneNetwork, RequestHandler};
@@ -119,6 +120,9 @@ pub struct NodeHandler {
     rag_allowed_peers: HashSet<String>,
     /// Maximum context length (`sequence_offset + seq_len`) enforced on wire activations.
     max_context_len: AtomicU32,
+    /// Donor-side record of a live slice split awaiting the joining peer's
+    /// registration (`rebalance_handler::handle_split_slice_request`).
+    split_handoff: Arc<std::sync::Mutex<SplitHandoffBook>>,
 }
 
 fn normalize_rag_peer_id(raw: &str) -> Option<String> {
@@ -198,6 +202,7 @@ impl NodeHandler {
             rag_private: false,
             rag_allowed_peers: HashSet::new(),
             max_context_len: AtomicU32::new(protocol::MAX_WIRE_SEQ_LEN),
+            split_handoff: Arc::new(std::sync::Mutex::new(SplitHandoffBook::default())),
         }
     }
 
@@ -456,6 +461,11 @@ impl NodeHandler {
 
     pub(crate) fn range_slot(&self) -> &Arc<RwLock<Option<LayerRange>>> {
         &self.range
+    }
+
+    /// Donor-side pending live-split handoff book (see `rebalance_handler`).
+    pub(crate) fn split_handoff(&self) -> &Arc<std::sync::Mutex<SplitHandoffBook>> {
+        &self.split_handoff
     }
 
     /// Sessions with KV state on this node.

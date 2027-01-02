@@ -147,6 +147,7 @@ fn repeated_oom_and_elevated_unaccounted_ms_trigger_rebalance_and_cooldown_preve
         manual_range: None,
         healthy: true,
         kv_quant: KvQuantMode::Auto,
+        max_slice_layers: None,
     };
     reb.apply_to_node_profile(&mut node);
     assert_eq!(node.est_bw_gbps, 100.0);
@@ -180,6 +181,7 @@ fn sanitizes_nan_config_holds_already_degraded_and_skips_healthy_profile_scaling
         manual_range: None,
         healthy: true,
         kv_quant: KvQuantMode::Auto,
+        max_slice_layers: None,
     };
 
     // Healthy peer profile is untouched

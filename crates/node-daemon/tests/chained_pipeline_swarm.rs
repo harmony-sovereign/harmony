@@ -30,6 +30,11 @@ fn node_config(mode: NodeMode, rtt_ms: u64) -> Config {
     Config {
         mode,
         listen_addr: "127.0.0.1:0".into(),
+        // The bandwidth assertions below measure INT8 block-scaled activations
+        // against the FP32 reference; `--wire-quant aswt-int8` is an explicit
+        // opt-in (the default policy keeps hops in `fp16`).
+        wire_quant_mode: protocol::WireQuantMode::Int8,
+        wire_quant_explicit: true,
         ping_interval_ms: 200,
         quic_timeout_ms: 4000,
         probe_environment: false,

@@ -380,3 +380,125 @@ fn coordinator_rejects_mismatched_model_hash_and_carries_wire_quant() {
     assert_eq!(good_resp.wire_quant, Some(protocol::WireQuantMode::Fp16));
     assert!(!good_resp.reason.contains("model_hash mismatch"));
 }
+
+#[test]
+fn pinned_auto_slice_keeps_auto_provenance_so_a_manual_claim_can_preempt_it() {
+    let mut coord = ClusterPlanCoordinator::new(
+        test_model(48),
+        ClusterPlanOptions::default(),
+        None,
+        0,
+        false,
+    );
+    let t0 = Instant::now();
+
+    let first = coord.handle_assignment_request(auto_req("cpu-auto", 0), "10.0.0.1".into(), t0);
+    assert_eq!(first.planner_state, PlannerState::Converged);
+    assert_eq!(
+        first.assignment.unwrap().range,
+        Some(LayerRange { start: 0, end: 48 })
+    );
+
+    // A second peer forces a re-plan: `cpu-auto` is pinned to the span it already holds.
+    let second = coord.handle_assignment_request(auto_req("cpu-2", 0), "10.0.0.2".into(), t0);
+    assert_eq!(second.planner_state, PlannerState::Converged);
+
+    let pinned = coord
+        .latest_assignments()
+        .expect("plan finalized")
+        .iter()
+        .find(|a| a.peer_id == "cpu-auto")
+        .cloned()
+        .expect("cpu-auto assignment");
+    assert_eq!(pinned.range, Some(LayerRange { start: 0, end: 48 }));
+    assert_eq!(
+        pinned.mode,
+        AssignmentMode::Auto,
+        "a pinned auto slice must not collapse into an indistinguishable user `--layers` claim"
+    );
+}
+
+#[test]
+fn persistent_peer_id_manual_reconnect_parks_the_pinned_auto_holder_instead_of_deadlocking() {
+    let mut coord = ClusterPlanCoordinator::new(
+        test_model(48),
+        ClusterPlanOptions::default(),
+        None,
+        0,
+        false,
+    );
+    let t0 = Instant::now();
+
+    // A CPU auto peer covers the whole model.
+    let cpu = coord.handle_assignment_request(auto_req("cpu-auto", 0), "10.0.0.1".into(), t0);
+    assert_eq!(
+        cpu.assignment.unwrap().range,
+        Some(LayerRange { start: 0, end: 48 })
+    );
+
+    // The GPU worker's `PeerId` is `SHA-256(DER)`, so the coordinator still knows it
+    // from an earlier auto join, where it was parked in standby.
+    let parked =
+        coord.handle_assignment_request(auto_req("gpu-manual", 8000), "10.0.0.2".into(), t0);
+    assert_eq!(
+        parked.assignment.expect("standby assignment").mode,
+        AssignmentMode::Standby
+    );
+
+    // Reconnecting with an explicit `--layers 0-48` claim must re-plan. Replaying the
+    // cached plan would hand the known peer no range at all and deadlock the join.
+    let mut manual = auto_req("gpu-manual", 8000);
+    manual.allocation_request = AllocationRequest::Manual { start: 0, end: 48 };
+    let resp = coord.handle_assignment_request(manual, "10.0.0.2".into(), t0);
+
+    assert_eq!(resp.planner_state, PlannerState::Converged);
+    let assignment = resp.assignment.expect("manual GPU assignment");
+    assert_eq!(assignment.mode, AssignmentMode::Manual);
+    assert_eq!(assignment.range, Some(LayerRange { start: 0, end: 48 }));
+
+    let cpu_after = coord
+        .latest_assignments()
+        .expect("plan finalized")
+        .iter()
+        .find(|a| a.peer_id == "cpu-auto")
+        .cloned()
+        .expect("cpu-auto assignment");
+    assert_eq!(
+        cpu_after.mode,
+        AssignmentMode::Standby,
+        "the pinned auto holder must be parked rather than left active on the preempted span"
+    );
+    assert_eq!(cpu_after.range, None);
+    assert!(coord.snapshot().layer_gaps.is_empty());
+}
+
+#[test]
+fn coordinator_accepts_a_p2p_architecture_anchor_against_a_complete_local_identity() {
+    let t0 = Instant::now();
+    let mut spec = test_model(28);
+    spec.model_hash = "local:qwen3-30b:0123456789abcdef:fedcba9876543210".to_string();
+    let mut coord =
+        ClusterPlanCoordinator::new(spec, ClusterPlanOptions::default(), Some(2), 0, true);
+
+    // A `--p2p-weights` joiner anchors on the architecture digest: same model.
+    let mut p2p_req = auto_req("p2p-joiner", 16000);
+    p2p_req.model_hash = Some("local:p2p:0123456789abcdef".to_string());
+    let p2p_resp = coord.handle_assignment_request(p2p_req, "10.0.0.2".into(), t0);
+    assert!(
+        !p2p_resp.reason.contains("model_hash mismatch"),
+        "a p2p joiner with the same architecture digest must be accepted: {}",
+        p2p_resp.reason
+    );
+
+    // A different architecture digest is still refused.
+    let mut other_p2p = auto_req("other-p2p", 16000);
+    other_p2p.model_hash = Some("local:p2p:9999999999999999".to_string());
+    let other_p2p_resp = coord.handle_assignment_request(other_p2p, "10.0.0.3".into(), t0);
+    assert!(other_p2p_resp.reason.contains("model_hash mismatch"));
+
+    // Two complete local models with different weight inventories still fail closed.
+    let mut other_local = auto_req("other-local", 16000);
+    other_local.model_hash = Some("local:qwen3-30b:0123456789abcdef:0000000000000000".to_string());
+    let other_local_resp = coord.handle_assignment_request(other_local, "10.0.0.4".into(), t0);
+    assert!(other_local_resp.reason.contains("model_hash mismatch"));
+}

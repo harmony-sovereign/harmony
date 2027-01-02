@@ -37,7 +37,9 @@ fn base_node_cfg(mode: NodeMode, layers: Option<(u16, u16)>, total_layers: u16) 
         ping_interval_ms: 100,
         quic_timeout_ms: 3000,
         probe_environment: false,
-        contribute_ram_gb: Some(8.0),
+        // 16 MB per layer: 1 GiB covers every simulated slice while keeping the
+        // host-wide RAM-pledge ledger affordable for several concurrent swarms.
+        contribute_ram_gb: Some(1.0),
         contribute_vram_gb: Some(0.0),
         layer_mem_mb: 16,
         total_layers: Some(total_layers),
@@ -113,7 +115,10 @@ async fn scenario_1_two_gpu_hot_path_excludes_cpu_standby_and_promotes_on_gpu_fa
     let mut cpu_cfg = base_node_cfg(NodeMode::SwarmNode, Some((0, 12)), QWEN_TOTAL_LAYERS);
     cpu_cfg.ping_interval_ms = 60_000;
     cpu_cfg.contribute_vram_gb = Some(0.0);
-    cpu_cfg.contribute_ram_gb = Some(8.0);
+    cpu_cfg.contribute_ram_gb = Some(1.0);
+    // `gpu0` takes over the same `0..12` stage from this CPU standby worker;
+    // overlapping manual `--layers` is an explicit `--allow-layer-overlap` opt-in.
+    cpu_cfg.allow_layer_overlap = true;
     let cpu_worker = Orchestrator::start_with_engine(
         cpu_cfg,
         Box::new(MockBackend::new().with_reference_target()),
@@ -126,6 +131,8 @@ async fn scenario_1_two_gpu_hot_path_excludes_cpu_standby_and_promotes_on_gpu_fa
     gpu0_cfg.ping_interval_ms = 60_000;
     gpu0_cfg.contribute_vram_gb = Some(6.0);
     gpu0_cfg.bootstrap_peers = vec![pinned(&cpu_worker)];
+    // Hot-path GPU replica of the CPU standby worker's `0..12` stage.
+    gpu0_cfg.allow_layer_overlap = true;
     let gpu0 = Orchestrator::start_with_engine(
         gpu0_cfg,
         Box::new(MockBackend::new().with_reference_target()),
@@ -152,6 +159,9 @@ async fn scenario_1_two_gpu_hot_path_excludes_cpu_standby_and_promotes_on_gpu_fa
     gw_cfg.wire_quant_explicit = true;
     gw_cfg.spillover_policy = SpilloverPolicy::GpuPreferred;
     gw_cfg.bootstrap_peers = vec![pinned(&cpu_worker), pinned(&gpu0), pinned(&gpu1)];
+    // The gateway must observe both the CPU standby and the GPU hot-path replica of
+    // the `0..12` stage, so it accepts overlapping manual slices too.
+    gw_cfg.allow_layer_overlap = true;
     let gateway = Orchestrator::start(gw_cfg).await.expect("start gateway");
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -303,6 +313,9 @@ async fn scenario_2_three_low_memory_laptops_split_and_allow_cpu_override() {
     l0_cfg.auto_assign_layers = true;
     l0_cfg.contribute_ram_gb = Some(0.19);
     l0_cfg.contribute_vram_gb = Some(0.0);
+    // FP16 KV: 0.19 GB of weights holds 12 layers of 16 MB without relying on
+    // the TurboQuant KV-capacity multiplier, so three laptops split 28 layers.
+    l0_cfg.kv_quant = protocol::KvQuantMode::Fp16;
     let l0 = Orchestrator::start_with_engine(
         l0_cfg,
         Box::new(MockBackend::new().with_reference_target()),
@@ -315,6 +328,9 @@ async fn scenario_2_three_low_memory_laptops_split_and_allow_cpu_override() {
     l1_cfg.auto_assign_layers = true;
     l1_cfg.contribute_ram_gb = Some(0.19);
     l1_cfg.contribute_vram_gb = Some(0.0);
+    // FP16 KV: 0.19 GB of weights holds 12 layers of 16 MB without relying on
+    // the TurboQuant KV-capacity multiplier, so three laptops split 28 layers.
+    l1_cfg.kv_quant = protocol::KvQuantMode::Fp16;
     l1_cfg.bootstrap_peers = vec![pinned(&l0)];
     let l1 = Orchestrator::start_with_engine(
         l1_cfg,
@@ -328,6 +344,9 @@ async fn scenario_2_three_low_memory_laptops_split_and_allow_cpu_override() {
     l2_cfg.auto_assign_layers = true;
     l2_cfg.contribute_ram_gb = Some(0.19);
     l2_cfg.contribute_vram_gb = Some(0.0);
+    // FP16 KV: 0.19 GB of weights holds 12 layers of 16 MB without relying on
+    // the TurboQuant KV-capacity multiplier, so three laptops split 28 layers.
+    l2_cfg.kv_quant = protocol::KvQuantMode::Fp16;
     l2_cfg.bootstrap_peers = vec![pinned(&l0), pinned(&l1)];
     let l2 = Orchestrator::start_with_engine(
         l2_cfg,

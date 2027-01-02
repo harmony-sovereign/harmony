@@ -799,6 +799,8 @@ impl Orchestrator {
         );
         net.registry()
             .set_coordinator_wire_quant(Some(config.wire_quant_mode));
+        net.registry()
+            .set_coordinator_max_slice_layers(config.max_slice_layers);
         let coord_objective = match config.planner_objective {
             protocol::AllocationObjective::Latency => {
                 control_plane::registry::allocation::AllocationObjective::Latency

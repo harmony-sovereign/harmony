@@ -37,6 +37,10 @@ pub struct ClusterPlanOptions {
     pub kv_quant: KvQuantMode,
     pub target_ctx: usize,
     pub gpu_headroom_mb: u64,
+    /// Maximum layers any single node may hold in one stage (`0` = uncapped).
+    /// Keeps a lone auto peer from swallowing the whole model so later joiners
+    /// still get a slice.
+    pub max_slice_layers: u16,
 }
 
 impl Default for ClusterPlanOptions {
@@ -47,6 +51,10 @@ impl Default for ClusterPlanOptions {
             kv_quant: KvQuantMode::Auto,
             target_ctx: DEFAULT_PLANNER_KV_CTX,
             gpu_headroom_mb: DEFAULT_GPU_HEADROOM_MB,
+            // Uncapped unless the caller wires `LayerPlan::max_slice_layers` in
+            // (the live coordinator does; pure planner callers stay free to split
+            // a whole model across as few stages as they like).
+            max_slice_layers: 0,
         }
     }
 }
@@ -257,6 +265,7 @@ fn compute_cluster_plan_internal(
             manual_range,
             healthy: true,
             kv_quant: options.kv_quant,
+            max_slice_layers: (options.max_slice_layers > 0).then_some(options.max_slice_layers),
         };
         if let Some(reb) = rebalancer {
             reb.apply_to_node_profile(&mut node);

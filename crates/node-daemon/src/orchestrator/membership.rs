@@ -145,6 +145,10 @@ pub(super) fn spawn_load_reporter(
                 process_commit_mb,
                 host_ram_used_mb,
             });
+            // Bound live-split handoffs: a donor whose joining peer never registered
+            // re-widens after `SPLIT_HANDOFF_TTL` so the delegated span is owned again.
+            crate::rebalance_handler::sweep_pending_split_handoff(&net, &handler, Instant::now())
+                .await;
         }
     })
 }
@@ -565,6 +569,33 @@ impl Orchestrator {
             compiled_backends: crate::cli::compiled_backends_list(),
         };
         self.net.set_local_capability(capability);
+        // Publish this node's own slice to the coordinator planner. A hybrid seed
+        // hosting `--layers 0-16` must appear in the plan as a manual reservation,
+        // otherwise the coordinator hands those layers to a joining worker and the
+        // overlap guard rejects that worker's registration.
+        if let Some(local_range) = assigned {
+            let hardware = super::builders::build_worker_hardware_telemetry_with_topology(
+                &self.profile,
+                &self.pledge,
+                &self.config,
+                self.resolved_gpu_target.as_ref(),
+                self.startup_calibration.as_ref(),
+            );
+            let allocation = match self.config.layers {
+                Some((start, end)) => protocol::AllocationRequest::Manual { start, end },
+                // A node that has already picked its span (standalone seed or a
+                // coordinator assignment it just loaded) hosts exactly that slice:
+                // advertise it as a manual reservation so later joiners fill the
+                // remaining gap instead of reshuffling live stages. `rebalance-on-join`
+                // explicitly opts back into being re-planned.
+                None if self.config.rebalance_on_join => protocol::AllocationRequest::Auto,
+                None => protocol::AllocationRequest::Manual {
+                    start: local_range.start,
+                    end: local_range.end,
+                },
+            };
+            self.net.set_local_plan_context(Some(hardware), allocation);
+        }
         if !self.config.rag_private {
             if let Some(knowledge) = &self.knowledge {
                 if !knowledge.is_empty() {
@@ -577,6 +608,17 @@ impl Orchestrator {
             self.net
                 .enable_local_hosting()
                 .context("registering local layers")?;
+        }
+        // Complete a negotiated live slice split *before* publishing this node's own
+        // registration: the handoff narrows the donor to its retained range, so the
+        // delegated range no longer collides with the donor under the overlap guard.
+        if let Some(ref c) = claim {
+            if let (Some(donor), Some(retained)) = (&c.split_donor_peer, c.split_donor_retained) {
+                crate::rebalance_handler::complete_live_split_join(
+                    &self.net, donor, retained, c.range,
+                )
+                .await?;
+            }
         }
         if connected > 0 {
             let accepted = match self.net.register_with_bootstrap().await {
@@ -598,15 +640,6 @@ impl Orchestrator {
             if !self.config.rag_private && self.knowledge.as_ref().is_some_and(|k| !k.is_empty()) {
                 let acked = self.net.publish_knowledge().await.unwrap_or(0);
                 info!(peers = acked, "published knowledge centroids");
-            }
-            if let Some(ref c) = claim {
-                if let (Some(donor), Some(retained)) = (&c.split_donor_peer, c.split_donor_retained)
-                {
-                    crate::rebalance_handler::complete_live_split_join(
-                        &self.net, donor, retained, c.range,
-                    )
-                    .await?;
-                }
             }
         } else if !self.net.transport().connected_peers().is_empty() {
             let _ = self.net.broadcast_updated_registration().await;
@@ -920,6 +953,31 @@ impl Orchestrator {
                         }
                         if let Some(assign) = resp.assignment {
                             if assign.mode == protocol::AssignmentMode::Standby {
+                                // A standby peer is a healthy replica that takes over
+                                // when the active stage fails — but only when it could
+                                // actually host a slice. Parking a node that cannot hold
+                                // even one layer would leave the operator with a silent
+                                // no-op contributor, so fail loudly with the reason.
+                                if assign.standby_reason_code
+                                    == Some(protocol::StandbyReason::InsufficientMemory)
+                                {
+                                    bail!(
+                                        "could not auto-assign a layer slice: {}",
+                                        assign
+                                            .standby_reason
+                                            .unwrap_or_else(|| "insufficient memory".into())
+                                    );
+                                }
+                                // A converged cluster that cannot place this peer can
+                                // still donate part of an overloaded stage when the
+                                // operator asked for live rebalancing
+                                // (`--rebalance-on-join`): negotiate a slice split with
+                                // a bootstrap peer so the newcomer joins instead of idling.
+                                if self.config.rebalance_on_join {
+                                    if let Some(split) = self.try_live_slice_split().await {
+                                        return Ok(Some(split));
+                                    }
+                                }
                                 self.net.disable_local_hosting();
                                 info!(
                                     plan_epoch = resp.plan_epoch,
@@ -987,12 +1045,68 @@ impl Orchestrator {
             wait_timeout.as_secs()
         )
     }
+
+    /// Negotiate a live slice split with a bootstrap peer when the coordinator has no
+    /// free layers left.
+    ///
+    /// Returns the donated half-range plus the donor bookkeeping so
+    /// `complete_live_split_join` can migrate KV state and shrink the donor. `None`
+    /// when no peer can donate (the caller then falls back to standing by).
+    async fn try_live_slice_split(&mut self) -> Option<ClaimedLayers> {
+        let gpu_resident = self.pledge.vram_mb > 0;
+        let capacity_mult = self.config.kv_quant.capacity_multiplier(gpu_resident);
+        let effective_ram_mb = ((self.pledge.ram_mb as f32) * capacity_mult)
+            .round()
+            .min(u32::MAX as f32) as u32;
+        let effective_vram_mb = if gpu_resident && self.config.kv_quant == KvQuantMode::TurboQuant {
+            ((self.pledge.vram_mb as f32) * capacity_mult)
+                .round()
+                .min(u32::MAX as f32) as u32
+        } else {
+            self.pledge.vram_mb
+        };
+        for peer in self.net.bootstrap_peers() {
+            match self
+                .net
+                .claim_layers_with_rebalance(
+                    &peer,
+                    effective_ram_mb,
+                    effective_vram_mb,
+                    self.kind.execution_mode(),
+                    true,
+                )
+                .await
+            {
+                Ok(claim) => {
+                    if let Some(range) = claim.range {
+                        info!(
+                            start = range.start,
+                            end = range.end,
+                            donor = ?claim.split_donor_peer,
+                            retained = ?claim.split_donor_retained,
+                            "live slice split accepted from bootstrap peer"
+                        );
+                        return Some(ClaimedLayers {
+                            range,
+                            split_donor_peer: claim.split_donor_peer,
+                            split_donor_retained: claim.split_donor_retained,
+                        });
+                    }
+                }
+                Err(e) => {
+                    warn!(peer = %short(&peer), error = %e, "live slice split request failed")
+                }
+            }
+        }
+        None
+    }
 }
 
 /// Compute the join fingerprint (`model_hash`) for coordinator drift checks.
 ///
 /// Includes `hf_revision` when `--hf-model` is used, or a deterministic BLAKE3
-/// weight-manifest digest when `--candle-model` / `--model-path` points to local files.
+/// architecture + weight-manifest digest when `--candle-model` / `--model-path`
+/// points to local files.
 pub(crate) fn compute_join_model_hash(config: &crate::cli::Config) -> Option<String> {
     if let Some(repo) = config
         .hf_model
@@ -1019,6 +1133,32 @@ pub(crate) fn compute_join_model_hash(config: &crate::cli::Config) -> Option<Str
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("local-model");
+
+    // Architecture anchor: `config.json` and `model.safetensors.index.json` describe
+    // *which* model is served (tensor→shard map + hyper-parameters) and exist in a
+    // complete local directory as well as in a `--p2p-weights` destination that has
+    // not fetched its shards yet. Hashing only these keeps the identity stable across
+    // P2P shard streaming and independent of the directory path.
+    let mut anchor = blake3::Hasher::new();
+    if local_path.is_dir() {
+        for anchor_name in ["config.json", "model.safetensors.index.json"] {
+            if let Ok(bytes) = std::fs::read(local_path.join(anchor_name)) {
+                anchor.update(anchor_name.as_bytes());
+                anchor.update(&bytes);
+            }
+        }
+    }
+    let anchor_hex = anchor.finalize().to_hex();
+    let anchor = &anchor_hex[..16];
+
+    // With `--p2p-weights` the local directory is a *destination* filled from mesh
+    // peers (live slice split / shard streaming), so a shard inventory differs on
+    // every node. Anchor on the architecture digest rather than dropping the identity
+    // (`None` weakened local-model P2P authentication and forced the coordinator to
+    // advertise `"swarm-auto"`, breaking mixed local + P2P joins).
+    if config.p2p_weights {
+        return Some(format!("local:p2p:{anchor}"));
+    }
 
     let mut hasher = blake3::Hasher::new();
     hasher.update(name.as_bytes());
@@ -1057,7 +1197,7 @@ pub(crate) fn compute_join_model_hash(config: &crate::cli::Config) -> Option<Str
         hasher.update(&meta.len().to_le_bytes());
     }
     let hex = hasher.finalize().to_hex();
-    Some(format!("local:{name}:{}", &hex[..16]))
+    Some(format!("local:{name}:{anchor}:{}", &hex[..16]))
 }
 
 /// Build a [`protocol::GetClusterAssignmentRequest`] with topology-aware GPU hardware telemetry.
@@ -1105,11 +1245,24 @@ pub(super) fn evaluate_manual_assignment_response(
     end: u16,
     allow_layer_overlap: bool,
 ) -> Result<bool> {
-    if !allow_layer_overlap
-        && (resp.planner_state == protocol::PlannerState::Conflict
-            || !resp.layer_overlaps.is_empty()
-            || resp.overlapping_layer_count > 0)
-    {
+    // Fail closed only on overlaps that actually touch *this* worker's claim. Two
+    // other peers may intentionally replicate a stage elsewhere in the plan
+    // (`--allow-layer-overlap`); that must not block an unrelated manual worker.
+    let claim_overlap_layers: u16 = resp
+        .layer_overlaps
+        .iter()
+        .map(|o| o.end.min(end).saturating_sub(o.start.max(start)))
+        .sum();
+    if !allow_layer_overlap && claim_overlap_layers > 0 {
+        bail!(
+            "coordinator rejected manual --layers {start}-{end} due to layer overlap conflict (overlapping_layers={claim_overlap_layers}, reason={})",
+            resp.reason
+        );
+    }
+    // A version-skewed coordinator may report an overlap count without a span
+    // breakdown. Never trust the scoped sum in that case: an unverifiable overlap
+    // report with `--allow-layer-overlap` off is a conflict until proven local.
+    if !allow_layer_overlap && resp.overlapping_layer_count > 0 && resp.layer_overlaps.is_empty() {
         bail!(
             "coordinator rejected manual --layers {start}-{end} due to layer overlap conflict (overlapping_layers={}, reason={})",
             resp.overlapping_layer_count,

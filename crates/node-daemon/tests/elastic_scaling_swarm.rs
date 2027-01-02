@@ -75,6 +75,10 @@ async fn test_concurrent_gateway_requests_fan_out_across_equal_slice_replicas() 
             listen_addr: "127.0.0.1:0".into(),
             total_layers: Some(32),
             layer_mem_mb: 16,
+            // Explicit slice-sized pledge: several simulated nodes share this host's
+            // RAM-pledge ledger, and a default (half-of-what-is-left) request would
+            // starve the concurrent test's nodes.
+            contribute_ram_gb: Some(0.25),
             ping_interval_ms: 100,
             probe_environment: false,
             generate_tokens: 0,
@@ -101,6 +105,10 @@ async fn test_concurrent_gateway_requests_fan_out_across_equal_slice_replicas() 
             bootstrap_peers: vec![pinned(&stage0_a)],
             total_layers: Some(32),
             layer_mem_mb: 16,
+            // Explicit slice-sized pledge: several simulated nodes share this host's
+            // RAM-pledge ledger, and a default (half-of-what-is-left) request would
+            // starve the concurrent test's nodes.
+            contribute_ram_gb: Some(0.25),
             ping_interval_ms: 100,
             probe_environment: false,
             generate_tokens: 0,
@@ -125,6 +133,10 @@ async fn test_concurrent_gateway_requests_fan_out_across_equal_slice_replicas() 
             bootstrap_peers: vec![pinned(&stage0_a)],
             total_layers: Some(32),
             layer_mem_mb: 16,
+            // Explicit slice-sized pledge: several simulated nodes share this host's
+            // RAM-pledge ledger, and a default (half-of-what-is-left) request would
+            // starve the concurrent test's nodes.
+            contribute_ram_gb: Some(0.25),
             ping_interval_ms: 100,
             probe_environment: false,
             generate_tokens: 0,
@@ -365,7 +377,7 @@ async fn test_live_slice_splitting_transfers_p2p_shards_and_migrates_turboquant_
         p2p_weights: true,
         listen_addr: "127.0.0.1:0".into(),
         ping_interval_ms: 100,
-        contribute_ram_gb: Some(4.0),
+        contribute_ram_gb: Some(0.25),
         layer_mem_mb: 16,
         probe_environment: false,
         generate_tokens: 0,
@@ -433,7 +445,7 @@ async fn test_live_slice_splitting_transfers_p2p_shards_and_migrates_turboquant_
         bootstrap_peers: vec![pinned(&worker1)],
         listen_addr: "127.0.0.1:0".into(),
         ping_interval_ms: 100,
-        contribute_ram_gb: Some(4.0),
+        contribute_ram_gb: Some(0.25),
         layer_mem_mb: 16,
         probe_environment: false,
         generate_tokens: 0,

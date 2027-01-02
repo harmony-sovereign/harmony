@@ -41,6 +41,7 @@ fn node(
         manual_range: None,
         healthy: true,
         kv_quant: KvQuantMode::Auto,
+        max_slice_layers: None,
     }
 }
 

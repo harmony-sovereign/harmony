@@ -198,6 +198,15 @@ pub(super) struct LocalState {
     pub(super) load: LoadMetrics,
     pub(super) kv_prefix_bloom: Vec<u64>,
     pub(super) kv_block_tokens: u16,
+    /// Hardware telemetry advertised on this node's own registration.
+    ///
+    /// The coordinator only learns a peer's capacity from the registration
+    /// payload, so a node that hosts layers locally must publish its own
+    /// telemetry or the cluster plan will not reserve (or size) its slice.
+    pub(super) hardware: Option<protocol::WorkerHardwareTelemetry>,
+    /// Allocation request this node advertises for its own slice
+    /// (`Manual { start, end }` for an explicit `--layers` reservation).
+    pub(super) allocation_request: protocol::AllocationRequest,
 }
 
 /// Self-organizing P2P mesh network managing peer discovery, capability registration,
@@ -329,6 +338,8 @@ impl ControlPlaneNetwork {
                 load: LoadMetrics::default(),
                 kv_prefix_bloom: Vec::new(),
                 kv_block_tokens: 0,
+                hardware: None,
+                allocation_request: protocol::AllocationRequest::Auto,
             }),
             rtts: RwLock::new(HashMap::new()),
             bootstrap: Mutex::new(Vec::new()),
@@ -658,15 +669,17 @@ impl ControlPlaneNetwork {
                     self.transport.disconnect(peer);
                     return Err(DiscoveryError::Rejected(reason));
                 }
-                if let (Some(local), Some(remote)) = (self.cfg.wire_quant, ack.wire_quant) {
-                    if local != remote {
-                        self.transport.disconnect(peer);
-                        return Err(DiscoveryError::Rejected(format!(
-                            "wire_quant policy mismatch: cluster uses '{}', but this node requested '{}'. Restart with `--wire-quant {}`.",
-                            remote.canonical_wire_label(),
-                            local.canonical_wire_label(),
-                            remote.canonical_wire_label(),
-                        )));
+                if self.local_hosts_layers() {
+                    if let (Some(local), Some(remote)) = (self.cfg.wire_quant, ack.wire_quant) {
+                        if local != remote {
+                            self.transport.disconnect(peer);
+                            return Err(DiscoveryError::Rejected(format!(
+                                "wire_quant policy mismatch: cluster uses '{}', but this node requested '{}'. Restart with `--wire-quant {}`.",
+                                remote.canonical_wire_label(),
+                                local.canonical_wire_label(),
+                                remote.canonical_wire_label(),
+                            )));
+                        }
                     }
                 }
                 self.mark_peer_admitted(peer);
@@ -745,6 +758,25 @@ impl ControlPlaneNetwork {
         }
     }
 
+    /// Declare how this node's own slice should be planned: its hardware telemetry
+    /// and the allocation request advertised in its self-registration.
+    ///
+    /// A node that hosts layers locally is a first-class input to the cluster plan.
+    /// Without this, the coordinator plans from remote workers only and will hand a
+    /// joining worker layers that this node already serves (rejected by the
+    /// overlap guard). Passing [`AllocationRequest::Manual`] pins the exact
+    /// `--layers` span so the planner reserves it instead of re-partitioning it.
+    pub fn set_local_plan_context(
+        &self,
+        hardware: Option<protocol::WorkerHardwareTelemetry>,
+        allocation_request: protocol::AllocationRequest,
+    ) {
+        if let Ok(mut local) = self.local.write() {
+            local.hardware = hardware;
+            local.allocation_request = allocation_request;
+        }
+    }
+
     /// Update the advertised `KVCompass` 1024-bit PrefixKV Bloom filter and block token size.
     pub fn set_local_kv_prefix_bloom(&self, kv_prefix_bloom: Vec<u64>, kv_block_tokens: u16) {
         if let Ok(mut local) = self.local.write() {
@@ -771,6 +803,18 @@ impl ControlPlaneNetwork {
         })
     }
 
+    /// `true` when this node's advertised capability serves layers (and therefore
+    /// takes part in the cluster's inter-stage wire-quant contract).
+    ///
+    /// Gateways and clients advertise an empty range: their hop dtype is negotiated
+    /// per request, so the cluster policy does not bind them.
+    fn local_hosts_layers(&self) -> bool {
+        self.local_capability().is_some_and(|cap| {
+            cap.execution_mode == protocol::ExecutionMode::WholeModelToken
+                || cap.layer_range.start < cap.layer_range.end
+        })
+    }
+
     pub(super) fn local_register(&self) -> Option<PeerRegister> {
         let local = self.local.read().ok()?;
         let capability = local.capability.clone()?;
@@ -786,8 +830,8 @@ impl ControlPlaneNetwork {
             knowledge: local.knowledge.clone(),
             kv_prefix_bloom: local.kv_prefix_bloom.clone(),
             kv_block_tokens: local.kv_block_tokens,
-            allocation_request: protocol::AllocationRequest::Auto,
-            hardware: None,
+            allocation_request: local.allocation_request,
+            hardware: local.hardware.clone(),
             link_rtt_ms: None,
             wire_quant: self.cfg.wire_quant,
         })
@@ -852,16 +896,18 @@ impl ControlPlaneNetwork {
                     self.transport.disconnect(peer);
                     return Err(DiscoveryError::Rejected(reason));
                 }
-                if let (Some(local), Some(remote)) = (self.cfg.wire_quant, ack.wire_quant) {
-                    if local != remote {
-                        self.revoke_peer_admission(peer);
-                        self.transport.disconnect(peer);
-                        return Err(DiscoveryError::Rejected(format!(
-                            "wire_quant policy mismatch: cluster uses '{}', but this node requested '{}'. Restart with `--wire-quant {}`.",
-                            remote.canonical_wire_label(),
-                            local.canonical_wire_label(),
-                            remote.canonical_wire_label(),
-                        )));
+                if self.local_hosts_layers() {
+                    if let (Some(local), Some(remote)) = (self.cfg.wire_quant, ack.wire_quant) {
+                        if local != remote {
+                            self.revoke_peer_admission(peer);
+                            self.transport.disconnect(peer);
+                            return Err(DiscoveryError::Rejected(format!(
+                                "wire_quant policy mismatch: cluster uses '{}', but this node requested '{}'. Restart with `--wire-quant {}`.",
+                                remote.canonical_wire_label(),
+                                local.canonical_wire_label(),
+                                remote.canonical_wire_label(),
+                            )));
+                        }
                     }
                 }
                 self.mark_peer_admitted(peer);
