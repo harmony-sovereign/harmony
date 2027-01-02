@@ -572,15 +572,6 @@ pub(super) fn select_default_cuda_ordinal(
     None
 }
 
-/// Build [`protocol::WorkerHardwareTelemetry`] from probed hardware, pledge, and CLI overrides.
-pub(super) fn build_worker_hardware_telemetry(
-    profile: &HardwareProfile,
-    pledge: &ResourcePledge,
-    config: &Config,
-) -> protocol::WorkerHardwareTelemetry {
-    build_worker_hardware_telemetry_with_topology(profile, pledge, config, None, None)
-}
-
 /// Build [`protocol::WorkerHardwareTelemetry`] enriched with normalized GPU topology and
 /// optional startup micro-calibration metrics.
 pub(super) fn build_worker_hardware_telemetry_with_topology(
@@ -1275,7 +1266,13 @@ impl Orchestrator {
 
     pub(super) async fn detect_environment(
         config: &Config,
-    ) -> (HardwareProfile, ResourcePledge, Option<OwnedResourceLease>) {
+    ) -> (
+        HardwareProfile,
+        ResourcePledge,
+        Option<OwnedResourceLease>,
+        Option<ResolvedGpuTarget>,
+        Option<crate::gpu_topology::CalibrationMetrics>,
+    ) {
         crate::gpu_topology::ensure_pci_bus_id_order_if_unset();
         const GPU_BACKEND_COMPILED: bool = cfg!(any(feature = "cuda", feature = "metal"));
         let probe = ProbeOptions {
@@ -1284,6 +1281,18 @@ impl Orchestrator {
             runtime_timeout: Duration::from_millis(250),
         };
         let mut profile = profiler::detect(probe).await;
+        let raw_gpus = if config.probe_environment {
+            use crate::gpu_topology::GpuTopologyProbe as _;
+            crate::gpu_topology::OsGpuTopologyProbe
+                .probe_physical_gpus()
+                .await
+        } else {
+            Vec::new()
+        };
+        let cuda_env = crate::gpu_topology::read_cuda_env();
+        let resolved_gpu_target =
+            resolve_gpu_target_from_topology(&profile, &raw_gpus, config, &cuda_env);
+        let startup_calibration = None;
         let effective_cores =
             super::scanner::detect_effective_cpu_cores(profile.cpu_cores.max(1) as usize);
         profile.cpu_cores = u32::try_from(effective_cores)
@@ -1324,6 +1333,12 @@ impl Orchestrator {
         if pledge.vram_mb == 0 && profile.gpus.iter().any(|g| !g.unified_memory) {
             info!("GPU detected; pass --contribute-vram-gb <N> to donate VRAM");
         }
-        (profile, pledge, lease)
+        (
+            profile,
+            pledge,
+            lease,
+            resolved_gpu_target,
+            startup_calibration,
+        )
     }
 }

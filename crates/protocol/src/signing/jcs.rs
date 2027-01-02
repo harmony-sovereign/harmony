@@ -113,6 +113,25 @@ impl<'de> Visitor<'de> for NoDupVisitor {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
         let mut obj = serde_json::Map::new();
         while let Some(key) = map.next_key::<String>()? {
+            if obj.is_empty() && key == "$serde_json::private::Number" {
+                let num_str: String = map.next_value()?;
+                if map.next_key::<String>()?.is_some() {
+                    return Err(de::Error::custom(
+                        "unexpected extra key in serde_json arbitrary_precision number",
+                    ));
+                }
+                if num_str.contains(['.', 'e', 'E']) {
+                    let f: f64 = serde_json::from_str(&num_str)
+                        .map_err(|_| de::Error::custom("non-finite JSON number"))?;
+                    let num = serde_json::Number::from_f64(f)
+                        .ok_or_else(|| de::Error::custom("non-finite JSON number"))?;
+                    return Ok(Value::Number(num));
+                }
+                let num: serde_json::Number = num_str
+                    .parse()
+                    .map_err(|_| de::Error::custom("invalid JSON number"))?;
+                return Ok(Value::Number(num));
+            }
             if obj.contains_key(&key) {
                 return Err(de::Error::custom(format!("{DUP_KEY_PREFIX}{key}")));
             }
@@ -446,11 +465,13 @@ impl Serializer for FiniteValueSerializer {
     }
     fn serialize_struct(
         self,
-        _name: &'static str,
+        name: &'static str,
         _len: usize,
     ) -> Result<Self::SerializeStruct, Self::Error> {
         Ok(FiniteStructSerializer {
             map: serde_json::Map::new(),
+            is_arbitrary_precision_number: name == "$serde_json::private::Number",
+            arbitrary_number: None,
         })
     }
     fn serialize_struct_variant(
@@ -558,6 +579,8 @@ impl SerializeMap for FiniteMapSerializer {
 
 struct FiniteStructSerializer {
     map: serde_json::Map<String, Value>,
+    is_arbitrary_precision_number: bool,
+    arbitrary_number: Option<serde_json::Number>,
 }
 
 impl SerializeStruct for FiniteStructSerializer {
@@ -568,11 +591,33 @@ impl SerializeStruct for FiniteStructSerializer {
         key: &'static str,
         value: &T,
     ) -> Result<(), Self::Error> {
+        if self.is_arbitrary_precision_number && key == "$serde_json::private::Number" {
+            let val = value.serialize(FiniteValueSerializer)?;
+            let Value::String(s) = val else {
+                return Err(FiniteSerError::Message(
+                    "expected string for arbitrary_precision number".to_string(),
+                ));
+            };
+            let num: serde_json::Number = s
+                .parse()
+                .map_err(|e| FiniteSerError::Message(format!("invalid JSON number: {e}")))?;
+            if num.as_u64().is_none()
+                && num.as_i64().is_none()
+                && !num.as_f64().is_some_and(f64::is_finite)
+            {
+                return Err(FiniteSerError::NonFinite);
+            }
+            self.arbitrary_number = Some(num);
+            return Ok(());
+        }
         self.map
             .insert(key.to_string(), value.serialize(FiniteValueSerializer)?);
         Ok(())
     }
     fn end(self) -> Result<Value, Self::Error> {
+        if let Some(num) = self.arbitrary_number {
+            return Ok(Value::Number(num));
+        }
         Ok(Value::Object(self.map))
     }
 }

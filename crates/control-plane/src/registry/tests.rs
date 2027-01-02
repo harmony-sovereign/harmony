@@ -1017,3 +1017,31 @@ fn manual_registration_preempts_stale_auto_range_from_newer_plan_epoch() {
     assert!(err.contains("overlaps active peer 9b9b336f"));
     assert!(err.contains("allow_layer_overlap=false"));
 }
+
+#[test]
+fn standby_demotion_clears_local_slice_and_accepts_new_active_gossip() {
+    let reg = PeerRegistry::new(LayerPlan {
+        total_layers: 48,
+        ..LayerPlan::default()
+    });
+    // Node A starts hosting [0, 48).
+    reg.register("node-a", register_msg_total("node-a", 0, 48, 48))
+        .unwrap();
+
+    // Node A is demoted to Standby ([0, 0)).
+    reg.set_local_standby("node-a");
+    let a_cap = reg
+        .registered()
+        .into_iter()
+        .find(|c| c.peer_id == "node-a")
+        .expect("node-a still registered");
+    assert_eq!(a_cap.layer_range, LayerRange { start: 0, end: 0 });
+    assert!(!a_cap.token_input);
+    assert_eq!(a_cap.total_layers, None);
+
+    // Gossip PeerRecords for B [0, 31) and C [31, 48) arrive with allow_layer_overlap = false.
+    reg.register("node-b", register_msg_total("node-b", 0, 31, 48))
+        .expect("node-b [0, 31) must be accepted after node-a standby demotion");
+    reg.register("node-c", register_msg_total("node-c", 31, 48, 48))
+        .expect("node-c [31, 48) must be accepted after node-a standby demotion");
+}

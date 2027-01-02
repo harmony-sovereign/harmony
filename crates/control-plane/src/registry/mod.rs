@@ -1094,6 +1094,17 @@ impl PeerRegistry {
         rep
     }
 
+    /// Update `peer_id`'s local registry entry to Standby (`[0, 0)`) so
+    /// incoming gossip slices never collide with a stale pre-demotion self-slice.
+    pub fn set_local_standby(&self, peer_id: &str) {
+        let mut peers = lock(&self.peers);
+        if let Some(entry) = peers.get_mut(peer_id) {
+            entry.capability.layer_range = LayerRange { start: 0, end: 0 };
+            entry.capability.token_input = false;
+            entry.capability.total_layers = None;
+        }
+    }
+
     /// Record a clean shadow audit pass for `peer_id`.
     pub fn record_clean_audit(&self, peer_id: &str) {
         let mut reps = lock(&self.reputations);

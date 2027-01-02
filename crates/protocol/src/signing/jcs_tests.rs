@@ -262,3 +262,25 @@ fn jcs_raw_rejects_duplicate_keys_and_canonicalizes_nested_values() {
         Err(SigningError::InvalidHeader(_))
     ));
 }
+
+#[test]
+fn jcs_workspace_arbitrary_precision_floats_and_nested_maps() {
+    assert_eq!(to_jcs_bytes(&1.5_f64).unwrap(), b"1.5");
+    assert_eq!(to_jcs_bytes(&serde_json::json!(1.5_f64)).unwrap(), b"1.5");
+    assert_eq!(
+        to_jcs_bytes(&serde_json::json!({"b": 1.5_f64, "a": -0.0_f64})).unwrap(),
+        br#"{"a":0,"b":1.5}"#
+    );
+    assert_eq!(
+        to_jcs_bytes(&f64::NAN),
+        Err(SigningError::JcsNonFiniteNumber)
+    );
+    assert_eq!(
+        to_jcs_bytes(&f64::INFINITY),
+        Err(SigningError::JcsNonFiniteNumber)
+    );
+    assert_eq!(
+        super::canonicalize_jcs_raw(br#"{"b":1.5,"a":-0.0}"#).unwrap(),
+        br#"{"a":0,"b":1.5}"#
+    );
+}

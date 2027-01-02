@@ -709,22 +709,22 @@ impl Orchestrator {
     async fn choose_layers(&mut self) -> Result<Option<ClaimedLayers>> {
         if let Some((start, end)) = self.config.layers {
             let range = LayerRange::new(start, end).context("invalid --layers")?;
-            let hw = super::builders::build_worker_hardware_telemetry(
-                &self.profile,
-                &self.pledge,
-                &self.config,
-            );
+            let model_hash = compute_join_model_hash(&self.config);
+            let total_layers_hint = (self.total_layers > 0).then_some(self.total_layers);
             for peer in self.net.bootstrap_peers() {
-                let req = protocol::GetClusterAssignmentRequest {
-                    peer_id: self.net.local_peer_id().clone(),
-                    allocation_request: protocol::AllocationRequest::Manual { start, end },
-                    hardware: hw.clone(),
-                    link_rtt_ms: None,
-                    total_layers_hint: (self.total_layers > 0).then_some(self.total_layers),
-                    model_hash: compute_join_model_hash(&self.config),
-                    currently_loaded_range: self.loaded_range,
-                    model_spec_hint: self.cluster_model_spec.clone(),
-                };
+                let req = build_cluster_assignment_request(
+                    self.net.local_peer_id(),
+                    protocol::AllocationRequest::Manual { start, end },
+                    &self.profile,
+                    &self.pledge,
+                    &self.config,
+                    self.resolved_gpu_target.as_ref(),
+                    self.startup_calibration.as_ref(),
+                    total_layers_hint,
+                    model_hash.clone(),
+                    self.loaded_range,
+                    self.cluster_model_spec.clone(),
+                );
                 if let Ok(resp) = self.net.request_cluster_assignment(&peer, req).await {
                     if let Some(remote_wq) = resp.wire_quant {
                         if remote_wq != self.config.wire_quant_mode {
@@ -837,10 +837,12 @@ impl Orchestrator {
         }
 
         // Coordinator-owned global assignment gate (never silently grab [0, 8) locally).
-        let hw = super::builders::build_worker_hardware_telemetry(
+        let hw = super::builders::build_worker_hardware_telemetry_with_topology(
             &self.profile,
             &self.pledge,
             &self.config,
+            self.resolved_gpu_target.as_ref(),
+            self.startup_calibration.as_ref(),
         );
         let wait_timeout = Duration::from_secs(self.config.plan_wait_timeout_secs.max(1));
         let deadline = Instant::now() + wait_timeout;
@@ -918,6 +920,7 @@ impl Orchestrator {
                         }
                         if let Some(assign) = resp.assignment {
                             if assign.mode == protocol::AssignmentMode::Standby {
+                                self.net.disable_local_hosting();
                                 info!(
                                     plan_epoch = resp.plan_epoch,
                                     reason = ?assign.standby_reason,
@@ -1055,6 +1058,40 @@ pub(crate) fn compute_join_model_hash(config: &crate::cli::Config) -> Option<Str
     }
     let hex = hasher.finalize().to_hex();
     Some(format!("local:{name}:{}", &hex[..16]))
+}
+
+/// Build a [`protocol::GetClusterAssignmentRequest`] with topology-aware GPU hardware telemetry.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_cluster_assignment_request(
+    peer_id: &str,
+    allocation_request: protocol::AllocationRequest,
+    profile: &super::HardwareProfile,
+    pledge: &super::ResourcePledge,
+    config: &super::Config,
+    resolved_gpu_target: Option<&super::builders::ResolvedGpuTarget>,
+    startup_calibration: Option<&crate::gpu_topology::CalibrationMetrics>,
+    total_layers_hint: Option<u16>,
+    model_hash: Option<String>,
+    currently_loaded_range: Option<LayerRange>,
+    model_spec_hint: Option<protocol::ClusterModelSpec>,
+) -> protocol::GetClusterAssignmentRequest {
+    let hardware = super::builders::build_worker_hardware_telemetry_with_topology(
+        profile,
+        pledge,
+        config,
+        resolved_gpu_target,
+        startup_calibration,
+    );
+    protocol::GetClusterAssignmentRequest {
+        peer_id: peer_id.to_string(),
+        allocation_request,
+        hardware,
+        link_rtt_ms: None,
+        total_layers_hint,
+        model_hash,
+        currently_loaded_range,
+        model_spec_hint,
+    }
 }
 
 /// Fail-closed gate for manual `--layers start-end` against coordinator replies.

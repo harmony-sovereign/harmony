@@ -160,6 +160,8 @@ pub struct Orchestrator {
     loaded_range: Option<LayerRange>,
     cluster_model_spec: Option<protocol::ClusterModelSpec>,
     resource_lease: Option<builders::OwnedResourceLease>,
+    resolved_gpu_target: Option<builders::ResolvedGpuTarget>,
+    startup_calibration: Option<crate::gpu_topology::CalibrationMetrics>,
 }
 
 fn validate(config: &Config) -> Result<()> {
@@ -383,7 +385,8 @@ impl Orchestrator {
         {
             config.initial_credentials_reveal = true;
         }
-        let (profile, pledge, resource_lease) = Self::detect_environment(&config).await;
+        let (profile, pledge, resource_lease, resolved_gpu_target, startup_calibration) =
+            Self::detect_environment(&config).await;
         let embedder = rag::build_embedder(&config).await?;
         if config.tokenizer_path.is_none() {
             if let Some(repo_id) = &config.hf_model {
@@ -416,6 +419,8 @@ impl Orchestrator {
             profile,
             pledge,
             resource_lease,
+            resolved_gpu_target,
+            startup_calibration,
             built,
             embedder,
             knowledge,
@@ -446,7 +451,8 @@ impl Orchestrator {
     ) -> Result<Self> {
         resolve_rag_privacy_defaults(&mut config);
         validate(&config)?;
-        let (profile, pledge, resource_lease) = Self::detect_environment(&config).await;
+        let (profile, pledge, resource_lease, resolved_gpu_target, startup_calibration) =
+            Self::detect_environment(&config).await;
         let embedder = rag::build_embedder(&config).await?;
         let knowledge = Self::load_knowledge(&config, embedder.as_ref(), answerer.as_ref()).await?;
         let tokenizer = Self::load_tokenizer(&config).await?;
@@ -469,6 +475,8 @@ impl Orchestrator {
             profile,
             pledge,
             resource_lease,
+            resolved_gpu_target,
+            startup_calibration,
             built,
             embedder,
             knowledge,
@@ -484,6 +492,8 @@ impl Orchestrator {
         profile: HardwareProfile,
         pledge: ResourcePledge,
         resource_lease: Option<builders::OwnedResourceLease>,
+        resolved_gpu_target: Option<builders::ResolvedGpuTarget>,
+        startup_calibration: Option<crate::gpu_topology::CalibrationMetrics>,
         built: BuiltEngine,
         embedder: Arc<dyn EmbeddingProvider>,
         knowledge: Option<Arc<KnowledgeState>>,
@@ -857,6 +867,8 @@ impl Orchestrator {
             loaded_range: None,
             cluster_model_spec: effective_cluster_spec,
             resource_lease,
+            resolved_gpu_target,
+            startup_calibration,
         };
         if let Some(path) = node.config.audit_log_path.clone() {
             let (tx, rx) = mpsc::unbounded_channel();
@@ -955,12 +967,7 @@ impl Orchestrator {
                                     if let Ok(mut slot) = range_arc.write() {
                                         *slot = None;
                                     }
-                                    if let Some(mut cap) = net.local_capability() {
-                                        cap.layer_range = protocol::LayerRange { start: 0, end: 0 };
-                                        cap.token_input = false;
-                                        cap.total_layers = None;
-                                        net.set_local_capability(cap);
-                                    }
+                                    net.disable_local_hosting();
                                     let _ = net.register_with_bootstrap().await;
                                     info!(
                                         old_start = old.start,
@@ -977,10 +984,12 @@ impl Orchestrator {
                 }
             }));
             Some(membership::StandbyPollContext {
-                hardware: builders::build_worker_hardware_telemetry(
+                hardware: builders::build_worker_hardware_telemetry_with_topology(
                     &node.profile,
                     &node.pledge,
                     &node.config,
+                    node.resolved_gpu_target.as_ref(),
+                    node.startup_calibration.as_ref(),
                 ),
                 total_layers_hint: (node.total_layers > 0).then_some(node.total_layers),
                 model_hash: node.config.hf_model.clone(),

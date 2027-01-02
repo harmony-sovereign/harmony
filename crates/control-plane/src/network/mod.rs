@@ -806,6 +806,20 @@ impl ControlPlaneNetwork {
         Ok(())
     }
 
+    /// Transition this node out of active layer hosting (e.g. when demoted to
+    /// `Standby`), clearing its local registry slice to `[0, 0)` so incoming
+    /// gossip slices never collide with a stale pre-demotion self-entry.
+    pub fn disable_local_hosting(&self) {
+        self.host_locally.store(false, Ordering::Relaxed);
+        if let Some(mut cap) = self.local_capability() {
+            cap.layer_range = LayerRange { start: 0, end: 0 };
+            cap.token_input = false;
+            cap.total_layers = None;
+            self.set_local_capability(cap);
+        }
+        self.registry.set_local_standby(self.local_peer_id());
+    }
+
     /// Register with `peer` (must be connected), absorb its directory, and
     /// remember it as a mesh member.
     pub async fn register_with(self: &Arc<Self>, peer: &str) -> DiscoveryResult<()> {

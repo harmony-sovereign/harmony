@@ -639,3 +639,107 @@ fn ram_page_cache_reserve_mb_flows_from_cli_env_and_toml_to_resource_ledger() {
         let _ = std::fs::remove_dir_all(&dir);
     });
 }
+
+#[test]
+fn choose_layers_sends_resolved_gpu_uuid_and_ordinal_for_second_gpu() {
+    let raw_gpus = vec![
+        crate::gpu_topology::RawGpuDevice {
+            pci_ordinal: 0,
+            pci_bus_id: "0000:01:00.0".to_string(),
+            uuid: "GPU-1660-aaaa-1111".to_string(),
+            name: "NVIDIA GeForce GTX 1660".to_string(),
+            sm_arch: 75,
+            total_vram_mb: 6144,
+            free_vram_mb: 5024,
+        },
+        crate::gpu_topology::RawGpuDevice {
+            pci_ordinal: 1,
+            pci_bus_id: "0000:02:00.0".to_string(),
+            uuid: "GPU-1070-bbbb-2222".to_string(),
+            name: "NVIDIA GeForce GTX 1070".to_string(),
+            sm_arch: 61,
+            total_vram_mb: 8192,
+            free_vram_mb: 7900,
+        },
+    ];
+    let profile = HardwareProfile {
+        cpu_cores: 12,
+        total_ram_mb: 36_330,
+        available_ram_mb: 32_000,
+        gpus: vec![],
+        runtimes: vec![],
+    };
+    let cuda_env = crate::gpu_topology::CudaEnvConfig {
+        cuda_visible_devices: None,
+        cuda_device_order: Some("PCI_BUS_ID".to_string()),
+    };
+
+    let cfg0 = Config {
+        gpu_index: Some(vec![0]),
+        ..Default::default()
+    };
+    let cfg1 = Config {
+        gpu_index: Some(vec![1]),
+        ..Default::default()
+    };
+    let target0 = resolve_gpu_target_from_topology(&profile, &raw_gpus, &cfg0, &cuda_env)
+        .expect("GPU 0 should resolve");
+    let target1 = resolve_gpu_target_from_topology(&profile, &raw_gpus, &cfg1, &cuda_env)
+        .expect("GPU 1 should resolve");
+
+    let pledge0 = ResourcePledge {
+        ram_mb: 14_000,
+        vram_mb: 4_674,
+    };
+    let pledge1 = ResourcePledge {
+        ram_mb: 14_000,
+        vram_mb: 7_550,
+    };
+
+    let req0 = super::membership::build_cluster_assignment_request(
+        "peer-gpu0",
+        protocol::AllocationRequest::Manual { start: 0, end: 31 },
+        &profile,
+        &pledge0,
+        &cfg0,
+        Some(&target0),
+        None,
+        Some(48),
+        Some("qwen3-30b".to_string()),
+        None,
+        None,
+    );
+    let req1 = super::membership::build_cluster_assignment_request(
+        "peer-gpu1",
+        protocol::AllocationRequest::Manual { start: 31, end: 48 },
+        &profile,
+        &pledge1,
+        &cfg1,
+        Some(&target1),
+        None,
+        Some(48),
+        Some("qwen3-30b".to_string()),
+        None,
+        None,
+    );
+
+    assert_eq!(
+        req0.hardware.gpu_name.as_deref(),
+        Some("NVIDIA GeForce GTX 1660")
+    );
+    assert_eq!(req0.hardware.gpu_ordinal, Some(0));
+    assert_eq!(
+        req0.hardware.gpu_uuid.as_deref(),
+        Some("GPU-1660-aaaa-1111")
+    );
+
+    assert_eq!(
+        req1.hardware.gpu_name.as_deref(),
+        Some("NVIDIA GeForce GTX 1070")
+    );
+    assert_eq!(req1.hardware.gpu_ordinal, Some(1));
+    assert_eq!(
+        req1.hardware.gpu_uuid.as_deref(),
+        Some("GPU-1070-bbbb-2222")
+    );
+}
