@@ -50,6 +50,10 @@ fn node_config(mode: NodeMode, layers: Option<(u16, u16)>, total_layers: u16) ->
         total_layers: Some(total_layers),
         generate_tokens: 0,
         audit_rate: 0.0,
+        // History-primed audits run shadow replicas of the `8..16` stage, so
+        // this swarm intentionally overlaps manual `--layers` slices
+        // (`--allow-layer-overlap`); the coordinator otherwise fails closed.
+        allow_layer_overlap: true,
         ..Config::default()
     }
 }

@@ -78,6 +78,10 @@ async fn test_concurrent_gateway_requests_fan_out_across_equal_slice_replicas() 
             ping_interval_ms: 100,
             probe_environment: false,
             generate_tokens: 0,
+            // Both Stage-0 peers intentionally serve `0..16` so concurrent
+            // requests fan out across equal-slice replicas; overlapping manual
+            // `--layers` requires the explicit `--allow-layer-overlap` opt-in.
+            allow_layer_overlap: true,
             ..Config::default()
         },
         Box::new(DelayedMockEngine {
@@ -100,6 +104,8 @@ async fn test_concurrent_gateway_requests_fan_out_across_equal_slice_replicas() 
             ping_interval_ms: 100,
             probe_environment: false,
             generate_tokens: 0,
+            // Intentional replica of Stage-0 (`0..16`); see `stage0_a`.
+            allow_layer_overlap: true,
             ..Config::default()
         },
         Box::new(DelayedMockEngine {
@@ -122,6 +128,9 @@ async fn test_concurrent_gateway_requests_fan_out_across_equal_slice_replicas() 
             ping_interval_ms: 100,
             probe_environment: false,
             generate_tokens: 0,
+            // The swarm plan carries the intentional `0..16` replica overlap,
+            // so manual workers must opt in to it as well.
+            allow_layer_overlap: true,
             ..Config::default()
         },
         Box::new(MockBackend::new().with_reference_target()),
@@ -145,6 +154,8 @@ async fn test_concurrent_gateway_requests_fan_out_across_equal_slice_replicas() 
         max_concurrent_generations: 4,
         probe_environment: false,
         generate_tokens: 4,
+        // The gateway must accept both `0..16` replicas into its registry.
+        allow_layer_overlap: true,
         ..Config::default()
     })
     .await

@@ -23,6 +23,10 @@ fn node_config(mode: NodeMode) -> Config {
         layer_mem_mb: 16,
         total_layers: Some(32),
         generate_tokens: 0,
+        // The mismatched-vocabulary peer re-registers the same `16..32` slice as
+        // its honest twin, so this swarm needs the overlap opt-in to reach the
+        // `vocab_fingerprint` refusal the test asserts.
+        allow_layer_overlap: true,
         ..Config::default()
     }
 }

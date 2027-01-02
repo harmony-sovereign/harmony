@@ -106,6 +106,7 @@ harmony --hf-model Qwen/Qwen2.5-7B-Instruct --listen-addr 0.0.0.0:7777 --layers 
 | `--trusted-providers <PROVIDER,...>` | — | `huggingface` | Comma-separated allowlist (`huggingface`, `local-mirror`, `ollama`, `nvidia-ngc`). |
 | `--p2p-weights` | — | `false` | Streams `.safetensors` and `.gguf` shards from mesh peers over QUIC with per-chunk + root BLAKE3/SHA-256 verification before Hugging Face HTTP fallback. |
 | `--layers <START-END\|auto>` | — | Unset | Half-open transformer layer slice (`0-14`) or `auto`. |
+| `--allow-layer-overlap` | `HARMONY_ALLOW_LAYER_OVERLAP` | `false` | Opt-in for overlapping manual `--layers` slices (intentional replicas / standbys / shadow-audit peers). Without it, the coordinator fails closed with `PlannerState::Conflict` and rejects the colliding registration. |
 | `--auto-layers` (`--auto-assign-layers`) | — | `false` | Requests highest-priority uncovered slice fitting memory budget (conflicts with `--layers`). |
 | `--total-layers <N>` | — | Inferred from model/peers | Explicit model layer count (must be `>= 1`). |
 | `--contribute-ram-gb <GB>` | — | 50% available RAM | Pledged system RAM budget in GB. |
